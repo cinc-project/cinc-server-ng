@@ -63,7 +63,23 @@ type Store struct {
 	counts *Counts
 	// now is the clock writes are stamped with (see Meta).
 	now func() time.Time
+	// gate orders writes against TxExclusive (see writeGate). It is nil on a
+	// transaction's view, whose writes are covered by the transaction's hold.
+	gate *sync.RWMutex
 }
+
+// The write gate.
+//
+// A write is committed to the backend first and reported to observers after,
+// so for a moment a derived index lacks a write the store already holds. A
+// reader that must not act on a stale index (a rename, which rewrites every
+// reference to a name and finds them through one) needs that moment closed.
+// Every write that reports events therefore holds the gate shared from before
+// its backend write through its observers (a transaction, from before it
+// begins through the release of its buffered events), and TxExclusive holds
+// it exclusively: inside it, every committed write has been observed and no
+// other write can commit. Observers run inside the shared hold, so they must
+// not write to the store, which they never may anyway.
 
 // Counts tallies store operations since start.
 type Counts struct {
@@ -88,6 +104,7 @@ func NewWithBackend(b Backend) *Store {
 	return &Store{
 		backend: b, groupsGens: &genTable{m: map[string]*atomic.Uint64{}},
 		watch: w, events: w, counts: &Counts{}, now: time.Now,
+		gate: new(sync.RWMutex),
 	}
 }
 
@@ -98,7 +115,7 @@ func (s *Store) SetClock(now func() time.Time) { s.now = now }
 
 // org returns a handle on the named org (or the global space for "").
 func (s *Store) org(name string) *Org {
-	return &Org{backend: s.backend, name: name, groupsGen: s.groupsGens.get(name), txGroups: s.txGroups, events: s.events, counts: s.counts, now: s.now}
+	return &Org{backend: s.backend, name: name, groupsGen: s.groupsGens.get(name), txGroups: s.txGroups, events: s.events, counts: s.counts, now: s.now, gate: s.gate}
 }
 
 // Backend returns the underlying Backend, for callers (e.g. the server) that need
@@ -130,6 +147,10 @@ func (s *Store) Global() *Org {
 // the backend discards any such rows, and derived indexes are told to drop
 // anything they hold for it, with the same org-wide event a deletion sends.
 func (s *Store) CreateOrg(name string) (*Org, error) {
+	if s.gate != nil {
+		s.gate.RLock()
+		defer s.gate.RUnlock()
+	}
 	if err := s.backend.CreateOrg(name); err != nil {
 		return nil, err
 	}
@@ -153,6 +174,10 @@ func (s *Store) Org(name string) (*Org, bool, error) {
 
 // DeleteOrg removes an organization, reporting whether it existed.
 func (s *Store) DeleteOrg(name string) (bool, error) {
+	if s.gate != nil {
+		s.gate.RLock()
+		defer s.gate.RUnlock()
+	}
 	existed, err := s.backend.DeleteOrg(name)
 	if err == nil && existed && s.events != nil {
 		// An org-wide drop, reported with no collection: derived indexes must
@@ -175,6 +200,26 @@ func (s *Store) ListOrgs() ([]string, error) {
 // (e.g. creating an organization). The *Store passed to fn must not be used after
 // fn returns.
 func (s *Store) Tx(fn func(tx *Store) error) error {
+	if s.gate != nil {
+		s.gate.RLock()
+		defer s.gate.RUnlock()
+	}
+	return s.tx(fn)
+}
+
+// TxExclusive is Tx with every other write held off (see the write gate):
+// when fn runs, every write committed before it has been reported to the
+// observers, and none can commit until it returns. fn must not write through
+// any handle but its own transaction's, which would wait on itself.
+func (s *Store) TxExclusive(fn func(tx *Store) error) error {
+	if s.gate != nil {
+		s.gate.Lock()
+		defer s.gate.Unlock()
+	}
+	return s.tx(fn)
+}
+
+func (s *Store) tx(fn func(tx *Store) error) error {
 	// The transaction view shares the generation counter, so a group written
 	// inside a transaction still invalidates the cached index. Its events are
 	// buffered and only released if the transaction commits, so an index never
@@ -258,6 +303,8 @@ type Org struct {
 	// the actor set with As.
 	now func() time.Time
 	by  string
+	// gate is the store's write gate, or nil on a transaction's view.
+	gate *sync.RWMutex
 }
 
 // As returns a handle on the same org whose writes record actor (such as
@@ -343,6 +390,10 @@ func (o *Org) Create(coll, key string, val []byte) error {
 	if o.counts != nil {
 		o.counts.Writes.Add(1)
 	}
+	if o.gate != nil {
+		o.gate.RLock()
+		defer o.gate.RUnlock()
+	}
 	err := o.backend.Create(o.name, coll, key, val, o.stamp())
 	if err == nil {
 		o.note(coll, key, val, false)
@@ -354,6 +405,10 @@ func (o *Org) Create(coll, key string, val []byte) error {
 func (o *Org) Put(coll, key string, val []byte) error {
 	if o.counts != nil {
 		o.counts.Writes.Add(1)
+	}
+	if o.gate != nil {
+		o.gate.RLock()
+		defer o.gate.RUnlock()
 	}
 	err := o.backend.Put(o.name, coll, key, val, o.stamp())
 	if err == nil {
@@ -409,6 +464,10 @@ func (o *Org) Range(coll string, fn func(key string, raw []byte) bool) error {
 func (o *Org) Delete(coll, key string) ([]byte, bool, error) {
 	if o.counts != nil {
 		o.counts.Deletes.Add(1)
+	}
+	if o.gate != nil {
+		o.gate.RLock()
+		defer o.gate.RUnlock()
 	}
 	old, existed, err := o.backend.Delete(o.name, coll, key)
 	if err == nil && existed {

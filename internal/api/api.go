@@ -34,6 +34,9 @@ type API struct {
 	// groups memoizes the reverse index of group membership, rebuilt only when
 	// the store reports that groups changed.
 	groups *groupIndexCache
+	// refs indexes which ACLs and groups name each actor and group, for
+	// renames (see refindex.go).
+	refs *refIndexCache
 	// searchIdx holds the inverted index for each searched collection, built on
 	// first use and kept current from the store's write stream.
 	searchIdx *searchIndexes
@@ -107,6 +110,7 @@ func New(st *store.Store, opts ...Option) *API {
 		store:     st,
 		search:    newSearchCache(),
 		groups:    newGroupIndexCache(),
+		refs:      newRefIndexCache(),
 		searchIdx: newSearchIndexes(),
 		now:       time.Now,
 
@@ -122,6 +126,7 @@ func New(st *store.Store, opts ...Option) *API {
 	// Keep the derived indexes current as data changes beneath us.
 	st.Watch(a.searchIdx.observe)
 	st.Watch(a.groups.observe)
+	st.Watch(a.refs.observe)
 	return a
 }
 

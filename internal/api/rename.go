@@ -26,7 +26,10 @@ import (
 // password, server-admins membership, org associations and invitations. Left
 // behind, they would be grants waiting for the next object created under the
 // old name. It all happens in one store transaction, under the exclusive
-// membership lock a revocation takes (see groupmembers.go).
+// membership lock a revocation takes (see groupmembers.go). The ACLs and
+// groups to rewrite come from a reference index (refindex.go), so a rename
+// costs what refers to the object, not what the org (or, for a user, the
+// server) holds.
 //
 // erchef keeps a renamed client's keys only in principle: a client created at
 // API v1 has no public_key column, and the clients update trigger
@@ -42,20 +45,16 @@ func renamedLocation(w http.ResponseWriter, url string) int {
 	return http.StatusCreated
 }
 
-// renameTx runs a rename's transaction, retrying it a few times when it fails
-// with store.ErrConflict. A rename reads and rewrites documents (ACLs, groups)
-// that other requests may change while it runs; the memory backend then
-// refuses the commit rather than overwrite their change, and a fresh attempt
-// reads it. A conflict that persists, such as the new name being taken, is
-// returned.
+// renameTx runs a rename's transaction with every other write held off
+// (store.TxExclusive). The rename finds what to rewrite through the reference
+// index, which learns of a write only after it commits: in an ordinary
+// transaction it could read the index while a committed ACL naming the old
+// name was not yet in it, and leave that name behind. Held off, every earlier
+// write is indexed and none lands mid-rename, so the documents it reads and
+// rewrites cannot change under it either; store.ErrConflict means the new
+// name is taken.
 func renameTx(st *store.Store, fn func(tx *store.Store) error) error {
-	var err error
-	for range 3 {
-		if err = st.Tx(fn); !errors.Is(err, store.ErrConflict) {
-			return err
-		}
-	}
-	return err
+	return st.TxExclusive(fn)
 }
 
 // txScope returns the transaction's handle on the space named like scope: the
@@ -114,8 +113,9 @@ func moveACL(org *store.Org, typ, oldName, newName string) error {
 }
 
 // mayName reports whether raw, a stored JSON document, can hold name as a
-// string. A rename scans every document of a kind, and decoding is what costs:
-// one that cannot name the renamed object is skipped unread. A name is ruled
+// string. A rename reads documents that may name the renamed object (every
+// invitation of an org, the reference index's candidates), and decoding is
+// what costs: one that cannot name it is skipped unread. A name is ruled
 // out only when JSON writes it literally (no character an encoder escapes) and
 // neither its quoted form nor any \u escape, which could spell it another way,
 // appears in raw.
@@ -128,44 +128,62 @@ func mayName(raw []byte, name string) bool {
 	return bytes.Contains(raw, []byte(`"`+name+`"`)) || bytes.Contains(raw, []byte(`\u`))
 }
 
-// renameInACLs replaces oldName with newName in the actors or groups (kind) of
-// every ACE of every ACL stored in org, as erchef's authz ids follow a renamed
-// object. ACLs are collected during the scan and rewritten after it, since a
-// Range callback must not write back into the store.
-func renameInACLs(org *store.Org, kind, oldName, newName string) error {
-	changed := map[string][]byte{}
-	if err := org.Range("acls", func(key string, raw []byte) bool {
-		if !mayName(raw, oldName) {
-			return true
-		}
-		var acl map[string]any
-		if json.Unmarshal(raw, &acl) != nil {
-			return true
-		}
-		var dirty bool
-		for _, perm := range aclPerms {
-			ace, ok := acl[perm].(map[string]any)
-			if !ok {
-				continue
-			}
-			if names, renamed := renamedIn(anyStrings(ace[kind]), oldName, newName); renamed {
-				ace[kind] = names
-				dirty = true
-			}
-		}
-		if dirty {
-			changed[key] = mustEncode(acl)
-		}
-		return true
-	}); err != nil {
-		return err
+// renamedACL returns raw, a stored ACL, with oldName replaced by newName in the
+// actors or groups (kind) of every ACE, and whether it named oldName there.
+// aclRefs decodes the same way, so the reference index offers every ACL this
+// would change.
+func renamedACL(raw []byte, kind, oldName, newName string) ([]byte, bool) {
+	if !mayName(raw, oldName) {
+		return nil, false
 	}
-	for key, raw := range changed {
-		if err := org.Put("acls", key, raw); err != nil {
+	var acl map[string]any
+	if json.Unmarshal(raw, &acl) != nil {
+		return nil, false
+	}
+	var dirty bool
+	for _, perm := range aclPerms {
+		ace, ok := acl[perm].(map[string]any)
+		if !ok {
+			continue
+		}
+		if names, renamed := renamedIn(anyStrings(ace[kind]), oldName, newName); renamed {
+			ace[kind] = names
+			dirty = true
+		}
+	}
+	if !dirty {
+		return nil, false
+	}
+	return mustEncode(acl), true
+}
+
+// renameInACLs replaces oldName with newName in the actors or groups (kind) of
+// every ACE of the ACLs at keys in org, as erchef's authz ids follow a renamed
+// object. keys are the reference index's candidates (see refindex.go), plus
+// any key the transaction itself moved an ACL naming oldName to.
+func renameInACLs(org *store.Org, keys []string, kind, oldName, newName string) error {
+	for _, key := range dedupe(keys) {
+		raw, ok, err := org.Get("acls", key)
+		if err != nil {
 			return err
+		}
+		if !ok {
+			continue
+		}
+		if out, renamed := renamedACL(raw, kind, oldName, newName); renamed {
+			if err := org.Put("acls", key, out); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// dedupe returns s sorted without repeats.
+func dedupe(s []string) []string {
+	out := slices.Clone(s)
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // renamedIn returns names with oldName replaced by newName, in its place, or
@@ -188,60 +206,84 @@ func renamedIn(names []string, oldName, newName string) ([]string, bool) {
 	return out, true
 }
 
-// renameInGroups renames a member of kind in every group of org: both halves
-// of membership, the group documents and the incremental rows (see
-// groupMembership).
-func renameInGroups(org *store.Org, kind, oldName, newName string) error {
-	suffix := "\x00" + kind + "\x00" + oldName
-	var groups []string
-	if err := org.Range(groupMembersColl, func(key string, _ []byte) bool {
-		if strings.HasSuffix(key, suffix) {
-			groups = append(groups, strings.TrimSuffix(key, suffix))
-		}
-		return true
-	}); err != nil {
-		return err
+// renamedGroupDoc returns raw, group name's stored document, with member
+// oldName of kind replaced by newName, and whether it listed oldName.
+// groupDocRefs decodes the same way, so the reference index offers every
+// group this would change.
+func renamedGroupDoc(name string, raw []byte, kind, oldName, newName string) ([]byte, bool) {
+	if !mayName(raw, oldName) {
+		return nil, false
 	}
-	for _, g := range groups {
-		if _, _, err := org.Delete(groupMembersColl, memberKey(g, kind, oldName)); err != nil {
+	var g map[string]any
+	if json.Unmarshal(raw, &g) != nil {
+		return nil, false
+	}
+	users, clients, groups := groupMembers(g)
+	var renamed bool
+	switch kind {
+	case memberUsers:
+		users, renamed = renamedIn(users, oldName, newName)
+	case memberClients:
+		clients, renamed = renamedIn(clients, oldName, newName)
+	case memberGroups:
+		groups, renamed = renamedIn(groups, oldName, newName)
+	}
+	if !renamed {
+		return nil, false
+	}
+	return groupJSON(name, "", users, clients, groups), true
+}
+
+// renameInGroups renames a member of kind in the groups of org that may list
+// it: both halves of membership, the group documents and the incremental rows
+// (see groupMembership). refs are the reference index's candidates (see
+// refindex.go), plus any group the transaction itself wrote listing oldName.
+func renameInGroups(org *store.Org, refs refCandidates, kind, oldName, newName string) error {
+	for _, g := range dedupe(refs.rows) {
+		_, ok, err := org.Delete(groupMembersColl, memberKey(g, kind, oldName))
+		if err != nil {
 			return err
+		}
+		if !ok {
+			continue
 		}
 		if err := addMember(org, g, kind, newName); err != nil {
 			return err
 		}
 	}
-	changed := map[string][]byte{}
-	if err := org.Range("groups", func(name string, raw []byte) bool {
-		if !mayName(raw, oldName) {
-			return true
-		}
-		var g map[string]any
-		if json.Unmarshal(raw, &g) != nil {
-			return true
-		}
-		users, clients, groups := groupMembers(g)
-		var renamed bool
-		switch kind {
-		case memberUsers:
-			users, renamed = renamedIn(users, oldName, newName)
-		case memberClients:
-			clients, renamed = renamedIn(clients, oldName, newName)
-		case memberGroups:
-			groups, renamed = renamedIn(groups, oldName, newName)
-		}
-		if renamed {
-			changed[name] = groupJSON(name, "", users, clients, groups)
-		}
-		return true
-	}); err != nil {
-		return err
-	}
-	for name, raw := range changed {
-		if err := org.Put("groups", name, raw); err != nil {
+	for _, name := range dedupe(refs.docs) {
+		raw, ok, err := org.Get("groups", name)
+		if err != nil {
 			return err
+		}
+		if !ok {
+			continue
+		}
+		if out, renamed := renamedGroupDoc(name, raw, kind, oldName, newName); renamed {
+			if err := org.Put("groups", name, out); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// renameRefs returns the documents of org that may name kind/oldName, from
+// the reference index. org is a transaction's handle; the index is read
+// through the store's handle on the same space.
+func (a *API) renameRefs(org *store.Org, kind, oldName string) (refCandidates, error) {
+	space := a.store.Global()
+	if org.Name() != "" {
+		o, ok, err := a.store.Org(org.Name())
+		if err != nil {
+			return refCandidates{}, err
+		}
+		if !ok {
+			return refCandidates{}, errors.New("organization " + org.Name() + " disappeared")
+		}
+		space = o
+	}
+	return a.refs.candidates(space, kind, oldName)
 }
 
 // renameInviter rewrites the inviter recorded on org's pending invitations
@@ -323,10 +365,17 @@ func (a *API) renameClient(r *http.Request, scope *store.Org, oldName, newName s
 		if _, _, err := org.Delete("clients", oldName); err != nil {
 			return err
 		}
+		refs, err := a.renameRefs(org, memberClients, oldName)
+		if err != nil {
+			return err
+		}
 		for _, step := range []func() error{
 			func() error { return moveACL(org, "clients", oldName, newName) },
-			func() error { return renameInACLs(org, memberClients, oldName, newName) },
-			func() error { return renameInGroups(org, memberClients, oldName, newName) },
+			// The client's own ACL, which names it, has just moved.
+			func() error {
+				return renameInACLs(org, append(refs.acls, aclKey("clients", newName)), memberClients, oldName, newName)
+			},
+			func() error { return renameInGroups(org, refs, memberClients, oldName, newName) },
 			func() error { return renameInviter(org, true, oldName, newName) },
 			func() error { return moveActorKeys(org, "clients", oldName, newName, true) },
 		} {
@@ -350,9 +399,16 @@ func (a *API) renameUser(r *http.Request, oldName, newName string, doc []byte, o
 		if _, _, err := global.Delete("users", oldName); err != nil {
 			return err
 		}
+		refs, err := a.renameRefs(global, memberUsers, oldName)
+		if err != nil {
+			return err
+		}
 		for _, step := range []func() error{
 			func() error { return moveACL(global, "users", oldName, newName) },
-			func() error { return renameInACLs(global, memberUsers, oldName, newName) },
+			// The user's own ACL has just moved.
+			func() error {
+				return renameInACLs(global, append(refs.acls, aclKey("users", newName)), memberUsers, oldName, newName)
+			},
 			func() error { return movePassword(global, oldName, newName) },
 			func() error { return moveKey(global, serverAdminsColl, oldName, newName) },
 			func() error { return moveActorKeys(global, "users", oldName, newName, false) },
@@ -376,7 +432,11 @@ func (a *API) renameUser(r *http.Request, oldName, newName string, doc []byte, o
 			if !ok {
 				continue
 			}
-			if err := renameUserInOrg(org, oldName, newName); err != nil {
+			orgRefs, err := a.renameRefs(org, memberUsers, oldName)
+			if err != nil {
+				return err
+			}
+			if err := renameUserInOrg(org, orgRefs, oldName, newName); err != nil {
 				return err
 			}
 		}
@@ -387,7 +447,7 @@ func (a *API) renameUser(r *http.Request, oldName, newName string, doc []byte, o
 // renameUserInOrg rewrites one organization's references to a renamed user:
 // its association, its pending invitation, the invitations it issued, its
 // group memberships and its ACL entries.
-func renameUserInOrg(org *store.Org, oldName, newName string) error {
+func renameUserInOrg(org *store.Org, refs refCandidates, oldName, newName string) error {
 	if _, ok, err := org.Get(assocColl, oldName); err != nil {
 		return err
 	} else if ok {
@@ -417,10 +477,10 @@ func renameUserInOrg(org *store.Org, oldName, newName string) error {
 	if err := renameInviter(org, false, oldName, newName); err != nil {
 		return err
 	}
-	if err := renameInGroups(org, memberUsers, oldName, newName); err != nil {
+	if err := renameInGroups(org, refs, memberUsers, oldName, newName); err != nil {
 		return err
 	}
-	return renameInACLs(org, memberUsers, oldName, newName)
+	return renameInACLs(org, refs.acls, memberUsers, oldName, newName)
 }
 
 // renameGroup moves group oldName of org to newName, with doc (holding its
@@ -435,14 +495,22 @@ func (a *API) renameGroup(r *http.Request, scope *store.Org, oldName, newName st
 		if err := org.As(actorID(r)).Create("groups", newName, doc); err != nil {
 			return err
 		}
+		refs, err := a.renameRefs(org, memberGroups, oldName)
+		if err != nil {
+			return err
+		}
+		// The group's own ACL moves below, and its new document, written
+		// above, may list it.
+		refs.acls = append(refs.acls, aclKey("groups", newName))
+		refs.docs = append(refs.docs, newName)
 		for _, step := range []func() error{
 			func() error { _, _, err := org.Delete("groups", oldName); return err },
 			// The new document records the whole membership.
 			func() error { return clearMembers(org, oldName) },
 			func() error { return clearMembers(org, newName) },
 			func() error { return moveACL(org, "groups", oldName, newName) },
-			func() error { return renameInACLs(org, memberGroups, oldName, newName) },
-			func() error { return renameInGroups(org, memberGroups, oldName, newName) },
+			func() error { return renameInACLs(org, refs.acls, memberGroups, oldName, newName) },
+			func() error { return renameInGroups(org, refs, memberGroups, oldName, newName) },
 		} {
 			if err := step(); err != nil {
 				return err
