@@ -29,10 +29,15 @@ import (
 //
 // What a rename rewrites is decided by the same decoding the index uses
 // (aclRefs, groupDocRefs, splitMemberKey), so the index cannot miss a document
-// the rewrite would change. Like the scan it replaces, it does not see a write
-// still in flight when the rename runs (a request authenticated under the old
-// name that has yet to commit, or whose observer has yet to run): that write
-// can leave the old name behind, as it could before.
+// the rewrite would change.
+//
+// The index learns of a write only after the write commits. A rename that read
+// it in between would miss a committed ACL naming the old name and leave it
+// there for the next actor created under that name, so a rename reads the
+// index and runs its transaction inside store.TxExclusive: every write that
+// committed before it has been observed, and none can commit until it ends
+// (see renameTx). A request authenticated under the old name that writes
+// after the rename can still name it, as with the scan this replaced.
 
 // refKey is a name as ACLs and groups list it: kind is memberUsers,
 // memberClients or memberGroups.

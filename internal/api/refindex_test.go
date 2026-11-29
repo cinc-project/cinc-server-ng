@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 	"github.com/cinc-project/cinc-server-ng/internal/store/sqlite"
@@ -305,4 +306,90 @@ func TestRenameFindsReferencesWrittenSinceIndexBuilt(t *testing.T) {
 			t.Errorf("membership rows = %q, want only web03's", keys)
 		}
 	})
+}
+
+// A write whose commit has landed but whose observers have not yet run is not
+// in the reference index. A rename must not run in that window: it would miss
+// the write, leaving the old name in an ACL for whatever is created under it
+// next. The rename has to wait for the write's observers, then rewrite it.
+func TestRenameWaitsForUnobservedWrite(t *testing.T) {
+	for _, via := range []string{"put", "tx"} {
+		t.Run(via, func(t *testing.T) {
+			refBackends(t, func(t *testing.T, st *store.Store) {
+				org, err := st.CreateOrg("acme")
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Registered ahead of the API's observers, so it holds the
+				// write between its commit and the reference index.
+				// Only the first write blocks; the rename rewrites it later.
+				landed, release := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				st.Watch(func(ev store.Event) {
+					if ev.Collection == "acls" && ev.Key == aclKey("nodes", "n") {
+						once.Do(func() {
+							close(landed)
+							<-release
+						})
+					}
+				})
+				a := New(st)
+				rec := func(n string) []byte { return mustEncode(map[string]any{"name": n, "clientname": n}) }
+				if err := org.Put("clients", "web01", rec("web01")); err != nil {
+					t.Fatal(err)
+				}
+				// Build the index, so the rename relies on it.
+				if _, err := a.refs.candidates(org, memberClients, "web01"); err != nil {
+					t.Fatal(err)
+				}
+
+				acl := benchACL([]string{"web01"}, nil)
+				written := make(chan error, 1)
+				go func() {
+					if via == "tx" {
+						written <- st.Tx(func(tx *store.Store) error {
+							o, _, err := tx.Org("acme")
+							if err != nil {
+								return err
+							}
+							return o.Put("acls", aclKey("nodes", "n"), acl)
+						})
+						return
+					}
+					written <- org.Put("acls", aclKey("nodes", "n"), acl)
+				}()
+				<-landed
+				// Baseline: the write has committed.
+				if raw, ok, _ := org.Get("acls", aclKey("nodes", "n")); !ok || !strings.Contains(string(raw), `"web01"`) {
+					t.Fatalf("baseline: node ACL = %s, want it committed naming web01", raw)
+				}
+
+				r := httptest.NewRequest("PUT", "http://127.0.0.1/organizations/acme/clients/web01", nil)
+				renamed := make(chan error, 1)
+				go func() { renamed <- a.renameClient(r, org, "web01", "web02", rec("web02")) }()
+				select {
+				case err := <-renamed:
+					close(release)
+					<-written
+					if err != nil {
+						t.Fatal(err)
+					}
+					raw, _, _ := org.Get("acls", aclKey("nodes", "n"))
+					t.Fatalf("rename finished while a committed write was unobserved; node ACL = %s", raw)
+				case <-time.After(200 * time.Millisecond):
+				}
+				close(release)
+				if err := <-written; err != nil {
+					t.Fatal(err)
+				}
+				if err := <-renamed; err != nil {
+					t.Fatal(err)
+				}
+				raw, _, _ := org.Get("acls", aclKey("nodes", "n"))
+				if strings.Contains(string(raw), `"web01"`) || !strings.Contains(string(raw), `"web02"`) {
+					t.Errorf("node ACL = %s, want web02 in place of web01", raw)
+				}
+			})
+		})
+	}
 }

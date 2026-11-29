@@ -45,20 +45,16 @@ func renamedLocation(w http.ResponseWriter, url string) int {
 	return http.StatusCreated
 }
 
-// renameTx runs a rename's transaction, retrying it a few times when it fails
-// with store.ErrConflict. A rename reads and rewrites documents (ACLs, groups)
-// that other requests may change while it runs; the memory backend then
-// refuses the commit rather than overwrite their change, and a fresh attempt
-// reads it. A conflict that persists, such as the new name being taken, is
-// returned.
+// renameTx runs a rename's transaction with every other write held off
+// (store.TxExclusive). The rename finds what to rewrite through the reference
+// index, which learns of a write only after it commits: in an ordinary
+// transaction it could read the index while a committed ACL naming the old
+// name was not yet in it, and leave that name behind. Held off, every earlier
+// write is indexed and none lands mid-rename, so the documents it reads and
+// rewrites cannot change under it either; store.ErrConflict means the new
+// name is taken.
 func renameTx(st *store.Store, fn func(tx *store.Store) error) error {
-	var err error
-	for range 3 {
-		if err = st.Tx(fn); !errors.Is(err, store.ErrConflict) {
-			return err
-		}
-	}
-	return err
+	return st.TxExclusive(fn)
 }
 
 // txScope returns the transaction's handle on the space named like scope: the
