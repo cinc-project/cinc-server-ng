@@ -15,6 +15,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -34,21 +35,22 @@ var (
 // facade over a Backend.
 type Store struct {
 	backend Backend
-	// groupsGen advances whenever any organization's "groups" collection is
-	// written. The authorization layer caches a reverse index of group
-	// membership and uses this to know when to rebuild it. It lives here, at the
-	// single point every write passes through, rather than being bumped by each
-	// caller that happens to write a group — several packages do, and a missed
-	// call site would mean silently stale authorization.
+	// groupsGens holds, per organization, a counter that advances whenever
+	// that organization's "groups" collection is written. The authorization
+	// layer caches a reverse index of group membership per organization and
+	// uses its counter to know when to rebuild it. It lives here, at the single
+	// point every write passes through, rather than being bumped by each caller
+	// that happens to write a group — several packages do, and a missed call
+	// site would mean silently stale authorization.
 	//
-	// It is deliberately store-wide rather than per-organization: a group write
-	// in one org needlessly invalidates another's index, but group writes are
-	// rare (membership changes, not check-ins) and over-invalidation only costs
-	// a rebuild, while under-invalidation would be a correctness bug.
-	groupsGen *atomic.Uint64
-	// txGroups is set, on a transaction's view, when the transaction writes a
-	// group; Tx advances groupsGen again once it ends (see Tx).
-	txGroups *atomic.Bool
+	// It is per organization so that a group write in one org, which any of
+	// its admins can make as often as they like, never invalidates another
+	// org's index.
+	groupsGens *genTable
+	// txGroups is set on a transaction's view and records the organizations
+	// whose groups the transaction writes; Tx advances their counters again
+	// once it ends (see Tx).
+	txGroups *orgSet
 	// watch holds the registered write observers; events is where this Store's
 	// writes are delivered — the observers directly, or a transaction buffer
 	// that releases them on commit.
@@ -84,7 +86,7 @@ func New() *Store {
 func NewWithBackend(b Backend) *Store {
 	w := &watchers{}
 	return &Store{
-		backend: b, groupsGen: new(atomic.Uint64),
+		backend: b, groupsGens: &genTable{m: map[string]*atomic.Uint64{}},
 		watch: w, events: w, counts: &Counts{}, now: time.Now,
 	}
 }
@@ -96,7 +98,7 @@ func (s *Store) SetClock(now func() time.Time) { s.now = now }
 
 // org returns a handle on the named org (or the global space for "").
 func (s *Store) org(name string) *Org {
-	return &Org{backend: s.backend, name: name, groupsGen: s.groupsGen, txGroups: s.txGroups, events: s.events, counts: s.counts, now: s.now}
+	return &Org{backend: s.backend, name: name, groupsGen: s.groupsGens.get(name), txGroups: s.txGroups, events: s.events, counts: s.counts, now: s.now}
 }
 
 // Backend returns the underlying Backend, for callers (e.g. the server) that need
@@ -181,20 +183,64 @@ func (s *Store) Tx(fn func(tx *Store) error) error {
 	// That bump is not enough on its own: the write is invisible outside the
 	// transaction until it commits, so an index built meanwhile records the
 	// advanced generation but reads the groups as they were, and would be kept
-	// as current. The generation therefore advances again once the
-	// transaction has ended, committed or not, if it wrote any group.
+	// as current. The generation of every org whose groups it wrote therefore
+	// advances again once the transaction has ended, committed or not.
 	buf := &txBuffer{}
-	wroteGroups := new(atomic.Bool)
+	wroteGroups := &orgSet{}
 	err := s.backend.Tx(func(b Backend) error {
-		return fn(&Store{backend: b, groupsGen: s.groupsGen, txGroups: wroteGroups, watch: s.watch, events: buf, counts: s.counts, now: s.now})
+		return fn(&Store{backend: b, groupsGens: s.groupsGens, txGroups: wroteGroups, watch: s.watch, events: buf, counts: s.counts, now: s.now})
 	})
-	if wroteGroups.Load() {
-		s.groupsGen.Add(1)
+	for _, name := range wroteGroups.names() {
+		s.groupsGens.get(name).Add(1)
 	}
 	if err == nil {
 		buf.flushTo(s.events)
 	}
 	return err
+}
+
+// genTable holds a groups generation counter per organization name. A
+// counter is never dropped, so it only ever advances, even across deleting
+// and re-creating an org of the same name.
+type genTable struct {
+	mu sync.Mutex
+	m  map[string]*atomic.Uint64
+}
+
+func (g *genTable) get(org string) *atomic.Uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, ok := g.m[org]
+	if !ok {
+		c = new(atomic.Uint64)
+		g.m[org] = c
+	}
+	return c
+}
+
+// orgSet is a set of organization names, safe for concurrent use.
+type orgSet struct {
+	mu sync.Mutex
+	m  map[string]struct{}
+}
+
+func (s *orgSet) add(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[string]struct{}{}
+	}
+	s.m[name] = struct{}{}
+}
+
+func (s *orgSet) names() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.m))
+	for name := range s.m {
+		out = append(out, name)
+	}
+	return out
 }
 
 // Org is a handle to a single organization's collection of objects. The empty
@@ -203,7 +249,7 @@ type Org struct {
 	backend   Backend
 	name      string
 	groupsGen *atomic.Uint64
-	txGroups  *atomic.Bool
+	txGroups  *orgSet
 	// events is where this handle's writes are reported: the registered
 	// observers directly, or a transaction buffer that releases them on commit.
 	events emitter
@@ -275,12 +321,12 @@ func (o *Org) noteWrite(coll string) {
 		o.groupsGen.Add(1)
 	}
 	if o.txGroups != nil {
-		o.txGroups.Store(true)
+		o.txGroups.add(o.name)
 	}
 }
 
-// GroupsGeneration reports a counter that advances whenever any organization's
-// groups are written. Sample it before reading groups; if it still matches
+// GroupsGeneration reports a counter that advances whenever this
+// organization's groups are written. Sample it before reading groups; if it still matches
 // after, whatever was derived from that read is current.
 func (o *Org) GroupsGeneration() uint64 {
 	if o.groupsGen == nil {

@@ -122,6 +122,36 @@ func TestGroupsGenerationMovesAgainWhenTxEnds(t *testing.T) {
 	}
 }
 
+// A group write in one organization says nothing about another's groups, so
+// it must not invalidate what was derived from them: otherwise any org's admin
+// forces a rebuild in every org with each group write.
+func TestGroupsGenerationIsPerOrg(t *testing.T) {
+	st := store.New()
+	a, err := st.CreateOrg("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := st.CreateOrg("globex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeA, beforeB := a.GroupsGeneration(), b.GroupsGeneration()
+	if err := a.Put("groups", "admins", []byte(`{"name":"admins"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if a.GroupsGeneration() == beforeA {
+		t.Fatal("baseline: acme's generation unchanged after its own group write")
+	}
+	if got := b.GroupsGeneration(); got != beforeB {
+		t.Fatalf("globex's generation moved on acme's group write: %d -> %d", beforeB, got)
+	}
+	// A fresh handle on the org sees the same counter.
+	b2, _, _ := st.Org("globex")
+	if b2.GroupsGeneration() != b.GroupsGeneration() {
+		t.Fatal("handles on globex disagree")
+	}
+}
+
 // Every handle onto the same store must observe the same generation, since the
 // cache is keyed by it.
 func TestGroupsGenerationSharedAcrossHandles(t *testing.T) {
@@ -136,5 +166,40 @@ func TestGroupsGenerationSharedAcrossHandles(t *testing.T) {
 	}
 	if a.GroupsGeneration() != b.GroupsGeneration() {
 		t.Fatalf("handles disagree: %d vs %d", a.GroupsGeneration(), b.GroupsGeneration())
+	}
+}
+
+// The bump when a transaction ends is per organization too: a transaction
+// that wrote one org's groups leaves another org's generation alone.
+func TestGroupsGenerationTxEndBumpIsPerOrg(t *testing.T) {
+	st := store.New()
+	if _, err := st.CreateOrg("acme"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateOrg("globex"); err != nil {
+		t.Fatal(err)
+	}
+	acme, _, _ := st.Org("acme")
+	globex, _, _ := st.Org("globex")
+	beforeGlobex := globex.GroupsGeneration()
+	var during uint64
+	if err := st.Tx(func(tx *store.Store) error {
+		txOrg, _, err := tx.Org("acme")
+		if err != nil {
+			return err
+		}
+		if err := txOrg.Put("groups", "admins", []byte(`{"name":"admins"}`)); err != nil {
+			return err
+		}
+		during = acme.GroupsGeneration()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if acme.GroupsGeneration() == during {
+		t.Error("acme's generation unchanged since it was sampled inside the transaction")
+	}
+	if got := globex.GroupsGeneration(); got != beforeGlobex {
+		t.Errorf("globex's generation moved on a transaction that wrote acme's groups: %d -> %d", beforeGlobex, got)
 	}
 }
