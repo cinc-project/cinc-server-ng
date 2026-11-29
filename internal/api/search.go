@@ -369,14 +369,23 @@ func (a *API) searchReadFilter(r *http.Request, org *store.Org, idx searchIndex)
 	}); err != nil {
 		return nil, err
 	}
-	// An object with no stored ACL falls back to the same permissive default
-	// loadACL applies on the direct read route.
-	byDefault := aceAllows(defaultACL()["read"], actor, member)
+	// An object with no stored ACL falls back to what loadACL reports on the
+	// direct read route (fallbackACL): its container's ACL as stored now, the
+	// same for every row, plus, for a client, the client itself.
+	fallback, err := creationACL(org, idx.aclType)
+	if err != nil {
+		return nil, err
+	}
+	byDefault := aceAllows(fallback["read"], actor, member)
+	self := ""
+	if idx.aclType == "clients" && actor.IsClient {
+		self = actor.Name
+	}
 	return func(id string) bool {
 		if allowed, ok := stored[id]; ok {
 			return allowed
 		}
-		return byDefault
+		return byDefault || (self != "" && id == self)
 	}, nil
 }
 
