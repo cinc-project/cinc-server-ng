@@ -298,11 +298,16 @@ func classifyRequest(method, path string) (*authzCheck, bool) {
 	// Infra Server only the superuser may; here a server-admin may too, so a
 	// human operator can stand up an org without holding pivotal's key (the
 	// handler makes such a creator an admin of the org, see
-	// createOrganization). Listing them stays open: knife reads the list
-	// during setup, and it exposes only names.
+	// createOrganization). Listing every org is held to the same actors: on
+	// Chef Infra Server it needs read on the global organizations container,
+	// which only the superuser holds, and the list names every tenant on the
+	// server. Any user learns its own orgs from /users/{name}/organizations.
 	if len(parts) == 1 && parts[0] == "organizations" {
-		if method == http.MethodPost {
+		switch method {
+		case http.MethodPost:
 			return &authzCheck{superuserOnly: true, perm: "create", serverAdmins: true}, true
+		case http.MethodGet, http.MethodHead:
+			return &authzCheck{superuserOnly: true, perm: "read", serverAdmins: true}, true
 		}
 		return nil, false
 	}

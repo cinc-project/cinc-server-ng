@@ -126,14 +126,16 @@ containers, …), the org's own ACL (`/organizations/<org>/organizations/_acl`,
 erchef's path), and the global actor endpoints: the
 `/users` collection is superuser-only (a user may still read or update its own
 record), and `/users/<name>/_acl` is governed by the grant permission on that
-user. The bootstrap admin is a superuser and bypasses ACLs, mirroring Chef's
+user. Listing every organization (`GET /organizations`) is for the superuser,
+as on Chef (and for server-admins, below); any other user lists its own with
+`GET /users/<name>/organizations`. The bootstrap admin is a superuser and bypasses ACLs, mirroring Chef's
 `pivotal`.
 
 Members of the global `server-admins` group hold what Chef Infra Server grants
 it: they may list and create users, and read, update and delete any user that
 is not a superuser, including its keys. Going beyond Chef Infra Server (where
-only the superuser can), they may also create organizations with
-`POST /organizations`, and the creator becomes a member of the new org and of
+only the superuser can), they may also list every organization and create
+organizations with `POST /organizations`, and the creator becomes a member of the new org and of
 its `users` and `admins` groups, so it can run the org and invite others
 without the superuser's key. (An org the superuser creates gets no such member,
 as on Chef.) They get nothing more: no user `_acl` access, no access to an

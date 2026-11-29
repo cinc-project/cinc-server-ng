@@ -1,7 +1,6 @@
 package api
 
 import (
-	"net/http"
 	"reflect"
 	"slices"
 	"testing"
@@ -179,6 +178,9 @@ func TestClassifyOrganizationLifecycleRoutes(t *testing.T) {
 		{"PUT", "/organizations/acme", authzCheck{superuserOnly: true, perm: "update"}},
 		{"DELETE", "/organizations/acme", authzCheck{superuserOnly: true, perm: "delete"}},
 		{"POST", "/organizations", authzCheck{superuserOnly: true, perm: "create", serverAdmins: true}},
+		// Listing every org names every tenant: the superuser and server-admins
+		// only, as erchef holds it to read on the global organizations container.
+		{"GET", "/organizations", authzCheck{superuserOnly: true, perm: "read", serverAdmins: true}},
 	}
 	for _, c := range cases {
 		got, ok := classifyRequest(c.method, c.path)
@@ -189,13 +191,5 @@ func TestClassifyOrganizationLifecycleRoutes(t *testing.T) {
 		if !reflect.DeepEqual(*got, c.want) {
 			t.Errorf("%s %s:\n got %+v\nwant %+v", c.method, c.path, *got, c.want)
 		}
-	}
-}
-
-// Listing organizations stays open: knife reads it during setup and it exposes
-// only names.
-func TestClassifyOrganizationListStaysOpen(t *testing.T) {
-	if got, ok := classifyRequest(http.MethodGet, "/organizations"); ok {
-		t.Errorf("GET /organizations: classified %+v, want allow-through", got)
 	}
 }
