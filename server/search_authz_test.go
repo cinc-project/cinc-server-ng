@@ -2,8 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"testing"
 )
 
@@ -190,5 +192,69 @@ func TestSearchUnfilteredWhenEnforcementOff(t *testing.T) {
 	got := searchIDs(t, signedAs(t, "node1", nodeKey, "GET", base+"/search/node?q=*:*", ""), "name")
 	if len(got) != 1 || got[0] != "web01" {
 		t.Fatalf("enforcement off: search = %v, want [web01]", got)
+	}
+}
+
+// A client with no stored ACL (the validator of an org created at runtime,
+// before a restart runs the ACL upgrade) must be filtered by the ACL the
+// direct route falls back to, its container's, not a permissive default. That
+// holds on the bulk filter a large result set takes, not only per object.
+func TestSearchFallsBackToContainerACLForClientWithoutStoredACL(t *testing.T) {
+	srv := startServer(t, Options{EnforceACL: true})
+	resp, err := http.DefaultClient.Do(signed(t, srv, "POST", srv.URL()+"/organizations",
+		`{"name":"beta","full_name":"Beta"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var org struct {
+		PrivateKey string `json:"private_key"`
+	}
+	if resp.StatusCode != http.StatusCreated || json.Unmarshal(raw, &org) != nil || org.PrivateKey == "" {
+		t.Fatalf("create org = %d: %s", resp.StatusCode, raw)
+	}
+	base := srv.URL() + "/organizations/beta"
+
+	// node1 registers with the validator key, as chef-client does, and so
+	// joins the org's clients group.
+	resp, err = http.DefaultClient.Do(signedAs(t, "beta-validator", []byte(org.PrivateKey),
+		"POST", base+"/clients", `{"name":"node1","create_key":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var created struct {
+		ChefKey struct {
+			PrivateKey string `json:"private_key"`
+		} `json:"chef_key"`
+	}
+	if resp.StatusCode != http.StatusCreated || json.Unmarshal(raw, &created) != nil {
+		t.Fatalf("register node1 = %d: %s", resp.StatusCode, raw)
+	}
+	nodeKey := []byte(created.ChefKey.PrivateKey)
+	// Enough other clients that search filters in bulk rather than one
+	// object at a time. node1 can read none of them (their creator is the
+	// admin), so only its own record should come back.
+	for i := range 70 {
+		body := fmt.Sprintf(`{"name":"filler%02d"}`, i)
+		if code := statusOf(t, signed(t, srv, "POST", base+"/clients", body)); code != http.StatusCreated {
+			t.Fatalf("create filler%02d = %d, want 201", i, code)
+		}
+	}
+
+	// Baseline: the direct route refuses the validator's record.
+	if code := statusOf(t, signedAs(t, "node1", nodeKey, "GET", base+"/clients/beta-validator", "")); code != http.StatusForbidden {
+		t.Fatalf("node1 direct read of validator = %d, want 403", code)
+	}
+	got := searchIDs(t, signedAs(t, "node1", nodeKey, "GET", base+"/search/client?q=*:*", ""), "name")
+	if len(got) != 1 || got[0] != "node1" {
+		t.Fatalf("node1 client search = %v, want [node1] only", got)
+	}
+	// The admin still sees every client, the validator included.
+	got = searchIDs(t, signed(t, srv, "GET", base+"/search/client?q=*:*", ""), "name")
+	if len(got) != 72 || !slices.Contains(got, "beta-validator") {
+		t.Fatalf("admin client search = %d rows %v, want 72 with beta-validator", len(got), got)
 	}
 }
