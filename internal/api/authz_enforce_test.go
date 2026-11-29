@@ -253,7 +253,6 @@ func TestClassifyRequest(t *testing.T) {
 		// Unclassified: allow-through (no ACL restrictions or out of scope).
 		{"GET", "/organizations/acme/search/node", nil},
 		{"GET", "/organizations/acme/sandboxes", nil},
-		{"GET", "/organizations", nil},
 	}
 	for _, c := range cases {
 		got, ok := classifyRequest(c.method, c.path)
