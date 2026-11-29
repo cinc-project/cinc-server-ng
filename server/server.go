@@ -97,6 +97,11 @@ type Options struct {
 	// request failed to authenticate (the client is told only that it did).
 	// Defaults to slog.Default().
 	Logger *slog.Logger
+	// sandboxSweepEvery is how often the running server reclaims expired
+	// sandboxes and the unreferenced files they announced
+	// (api.SweepSandboxes). Defaults to defaultSandboxSweepEvery; tests
+	// shorten it.
+	sandboxSweepEvery time.Duration
 	// Storage selects the persistence backend: "memory" (default, ephemeral) or
 	// "sqlite" (durable). Ignored when Backend is set.
 	Storage string
@@ -198,7 +203,14 @@ func (o *Options) withDefaults() {
 	if o.BodyTimeout == 0 {
 		o.BodyTimeout = DefaultBodyTimeout
 	}
+	if o.sandboxSweepEvery == 0 {
+		o.sandboxSweepEvery = defaultSandboxSweepEvery
+	}
 }
+
+// defaultSandboxSweepEvery is how often a running server sweeps expired
+// sandboxes, as bookshelf's cleanup task runs on a timer.
+const defaultSandboxSweepEvery = 10 * time.Minute
 
 // bootstrapUser validates the Bootstrap* options and returns the user to
 // create, or nil when none is configured. Called after withDefaults, so
@@ -311,6 +323,10 @@ type Server struct {
 	// onVerify, when set (by tests), is called each time authMiddleware
 	// checks a request's signature.
 	onVerify func()
+	// stopSweep ends the sandbox sweep Start runs; sweepDone closes when it
+	// has. Both are nil until Start.
+	stopSweep chan struct{}
+	sweepDone chan struct{}
 }
 
 // upgradeOrgACLs brings every org in st to erchef's org ACL policy (see
@@ -757,10 +773,32 @@ func (s *Server) Start() error {
 		}
 	}()
 
+	s.stopSweep, s.sweepDone = make(chan struct{}), make(chan struct{})
+	go s.sweepSandboxes()
+
 	// Warm the serving path so the first real client request is not the one that
 	// pays for cold connection handling, code paths, pools, and GC heap growth.
 	s.prewarm()
 	return nil
+}
+
+// sweepSandboxes reclaims expired sandboxes and the files only they named,
+// every Options.sandboxSweepEvery until Stop. A failed sweep is logged and
+// retried on the next tick.
+func (s *Server) sweepSandboxes() {
+	defer close(s.sweepDone)
+	tick := time.NewTicker(s.opts.sandboxSweepEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.stopSweep:
+			return
+		case <-tick.C:
+			if err := s.api.SweepSandboxes(); err != nil {
+				s.opts.Logger.Warn("sandbox sweep failed", "error", err)
+			}
+		}
+	}
 }
 
 // Stop gracefully shuts the server down and releases the store backend (e.g.
@@ -768,6 +806,11 @@ func (s *Server) Start() error {
 func (s *Server) Stop(ctx context.Context) error {
 	if s.httpSrv == nil {
 		return s.store.Close()
+	}
+	if s.stopSweep != nil {
+		close(s.stopSweep)
+		<-s.sweepDone
+		s.stopSweep = nil
 	}
 	err := s.httpSrv.Shutdown(ctx)
 	if err != nil {

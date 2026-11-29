@@ -267,6 +267,16 @@ workload). It costs a few microseconds on a write that finds no batch to join,
 so a lone serialized writer (a CI fixture doing one thing at a time) can turn
 it off with `--sqlite-group-commit=false`.
 
+**Unused cookbook files expire.** A sandbox (the handshake a client uploads
+cookbook files through) expires two hours after it was created or, once
+committed, two hours after the commit. Every ten minutes the server deletes
+expired sandboxes and the files they announced that no cookbook or cookbook
+artifact references and no open sandbox still names. Unlike Chef Infra Server,
+which keeps such files (and uncommitted sandboxes) indefinitely, this means a
+file uploaded and never used does not hold memory or disk for good, and
+committing an expired sandbox answers `404`. `knife` and `chef` upload, commit
+and write the manifest in one run, so they are unaffected.
+
 The storage layer is pluggable behind a small `store.Backend` interface
 (`(org, collection, key) → bytes` plus a blob store), so PostgreSQL/RDS can be
 added later as a driver swap rather than a rewrite.

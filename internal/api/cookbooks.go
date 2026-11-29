@@ -235,7 +235,7 @@ func (a *API) createSandbox(w http.ResponseWriter, r *http.Request) {
 		"sandbox_id":   id,
 		"checksums":    sums,
 		"is_completed": false,
-		"create_time":  time.Now().UTC().Format(time.RFC3339),
+		"create_time":  a.now().UTC().Format(time.RFC3339),
 	}
 	if err := org.Put("sandboxes", id, mustEncode(doc)); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -309,9 +309,7 @@ func (a *API) commitSandbox(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find sandbox "+id)
 		return
 	}
-	var doc struct {
-		Checksums []string `json:"checksums"`
-	}
+	var doc storedSandbox
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -335,7 +333,18 @@ func (a *API) commitSandbox(w http.ResponseWriter, r *http.Request) {
 		"checksums":    doc.Checksums,
 		"is_completed": true,
 	}
-	if err := org.Put("sandboxes", id, mustEncode(committed)); err != nil {
+	// The stored form keeps when the sandbox was made and committed, which
+	// decides when SweepSandboxes may reclaim its files; the response is as
+	// before.
+	stored := map[string]any{
+		"guid":         id,
+		"name":         id,
+		"checksums":    doc.Checksums,
+		"is_completed": true,
+		"create_time":  doc.CreateTime,
+		"commit_time":  a.now().UTC().Format(time.RFC3339),
+	}
+	if err := org.Put("sandboxes", id, mustEncode(stored)); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
