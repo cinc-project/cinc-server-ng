@@ -265,6 +265,20 @@ func (a *API) listSearchIndexes(w http.ResponseWriter, r *http.Request) {
 		"client":      base + "client",
 		"environment": base + "environment",
 	}
+	// The data bag indexes are the names GET /data lists, which needs read on
+	// the data container, so an actor without that read is not shown them
+	// here either. erchef lists them to anyone in the org; this is a
+	// deliberate difference that only matters once an admin narrows the
+	// container's ACL (by default clients and users hold that read).
+	listBags, err := a.mayListDataBags(org, r)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !listBags {
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
 	keys, err := org.Keys(dataBagsColl)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -274,6 +288,21 @@ func (a *API) listSearchIndexes(w http.ResponseWriter, r *http.Request) {
 		out[bag] = base + bag
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// mayListDataBags reports whether the request's actor holds read on the org's
+// data container, as GET /data requires. It is always true when enforcement
+// is off, for an unauthenticated (auth disabled) request, and for the
+// superuser.
+func (a *API) mayListDataBags(org *store.Org, r *http.Request) (bool, error) {
+	if !a.enforceACL {
+		return true, nil
+	}
+	actor, ok := actorFromContext(r.Context())
+	if !ok || actor.IsGlobalAdmin {
+		return true, nil
+	}
+	return a.actorAllowed(org, actor, "containers", "data", "read")
 }
 
 // searchIndex describes where an index's documents live, how to address one,
