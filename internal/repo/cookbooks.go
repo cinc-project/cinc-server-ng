@@ -15,7 +15,11 @@ import (
 
 // Cookbook directories are loaded by checksumming every file into the blob
 // store and synthesizing a manifest (the modern "all_files" shape) that the
-// cookbook GET endpoints serve. Metadata is read from metadata.json when
+// cookbook GET endpoints serve. The files are the ones knife upload sends
+// (Chef::Cookbook::CookbookVersionLoader): directories at the cookbook root
+// whose names begin with a dot (.git, .kitchen) are skipped, as are
+// .uploaded-cookbook-version.json, anything that is not a regular file once
+// symlinks are followed, and paths the applicable chefignore matches. Metadata is read from metadata.json when
 // present, otherwise best-effort from metadata.rb's name/version/depends lines.
 
 const defaultCookbookVersion = "0.0.0"
@@ -55,7 +59,8 @@ func loadCookbooks(org *store.Org, dir string) (int, error) {
 	}
 	count := 0
 	for _, e := range entries {
-		if !e.IsDir() {
+		// Chef finds cookbooks with Dir["cookbooks/*"], which skips dot names.
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		if err := loadCookbook(org, filepath.Join(dir, e.Name()), e.Name()); err != nil {
@@ -72,15 +77,13 @@ func loadCookbook(org *store.Org, cbDir, dirName string) error {
 		return err
 	}
 
+	ignore, err := loadChefignore(cbDir)
+	if err != nil {
+		return err
+	}
+
 	allFiles := make([]map[string]any, 0)
 	walkErr := filepath.WalkDir(cbDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
@@ -89,6 +92,24 @@ func loadCookbook(org *store.Org, cbDir, dirName string) error {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if rel != "." && !strings.Contains(rel, "/") && strings.HasPrefix(rel, ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == uploadedCookbookVersionFile || ignore.ignored(rel) {
+			return nil
+		}
+		// Chef's File.file? follows a symlink: a link to a file is loaded,
+		// a link to a directory, a broken link or a special file is not.
+		if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
+			return nil
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
 
 		sum := md5.Sum(content)
 		checksum := hex.EncodeToString(sum[:])

@@ -220,7 +220,9 @@ Pass `--repo ./chef-repo` to preload an on-disk chef-repo (its `nodes/`,
 `<name>-<revision>.json`); each loads as a policy revision keyed by its
 `revision_id`, and `policy_groups/<group>.json` pins policies to a group.
 Cookbook directories are checksummed into the blob store and served with a
-synthesized manifest.
+synthesized manifest. As with `knife upload`, directories at a cookbook's root
+whose names begin with a dot (`.git`, `.kitchen`) are left out, as are paths
+matched by the nearest `chefignore` at or above the cookbook directory.
 
 ## Persistence and storage
 
