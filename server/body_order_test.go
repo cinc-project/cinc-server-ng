@@ -292,18 +292,67 @@ func TestEscapedFileStorePathGetsTheAPICap(t *testing.T) {
 	}
 }
 
-// A web-sourced request naming no actor is refused before its body is read,
-// as a request signed by the actor itself is.
-func TestWebRequestForUnknownActorIsNotRead(t *testing.T) {
+// countedReader is a finite request body that counts the bytes read from it.
+type countedReader struct {
+	r *strings.Reader
+	n int64
+}
+
+func (c *countedReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (c *countedReader) Close() error { return nil }
+
+// Every refusal of a request whose headers were in order costs the same work,
+// whether or not anyone answers to the name: the body is read and hashed and
+// one signature is checked, on the web-UI path as on the signed one, so that
+// response time does not tell a real user from a name nobody holds (see
+// authFailed). A web-UI request naming no user, or only a client, used to be
+// refused unread.
+func TestAuthFailureReadsBodyAndVerifiesWhetherOrNotActorExists(t *testing.T) {
 	srv := startServer(t, Options{Orgs: []string{"acme"}})
-	req := signedEmpty(t, srv, "POST", "/organizations/acme/nodes")
-	req.Header.Set("X-Ops-Request-Source", "web")
-	req.Header.Set("X-Ops-Userid", "nobody")
-	rec, body := serveBody(t, srv, req, 1000)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401: %s", rec.Code, rec.Body)
-	}
-	if body.n != 0 {
-		t.Fatalf("read %d body bytes of a web request for an unknown actor, want 0", body.n)
+	createUser(t, srv, `{"name":"erin"}`)
+	createClientAndKey(t, srv, srv.URL()+"/organizations/acme", "web01")
+	var verifications int
+	srv.onVerify = func() { verifications++ }
+
+	const payload = `{"name":"n1"}`
+	for _, tc := range []struct {
+		name, actor string
+		web         bool
+	}{
+		{"signed, unknown name", "nobody", false},
+		{"signed, real user, bad signature", "erin", false},
+		{"web, unknown name", "nobody", true},
+		{"web, name only a client holds", "web01", true},
+		{"web, real user, bad webui signature", "erin", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Signed by the admin over an empty body under another name, so
+			// the signature never verifies for tc.actor.
+			req := signedEmpty(t, srv, "POST", "/organizations/acme/nodes")
+			req.Header.Set("X-Ops-Userid", tc.actor)
+			if tc.web {
+				req.Header.Set("X-Ops-Request-Source", "web")
+			}
+			body := &countedReader{r: strings.NewReader(payload)}
+			req.Body = body
+			req.ContentLength = int64(len(payload))
+			verifications = 0
+			rec := httptest.NewRecorder()
+			srv.handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401: %s", rec.Code, rec.Body)
+			}
+			if body.n != int64(len(payload)) {
+				t.Errorf("read %d body bytes, want all %d", body.n, len(payload))
+			}
+			if verifications != 1 {
+				t.Errorf("checked the signature %d times, want 1", verifications)
+			}
+		})
 	}
 }

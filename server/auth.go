@@ -77,12 +77,21 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// the webui key and run as that user. This mirrors Chef Infra Server's
 		// webui-key mechanism, which a console uses to honor each user's ACLs.
 		if strings.EqualFold(r.Header.Get("X-Ops-Request-Source"), "web") {
-			// The actor is resolved before the body is read: a name that runs
-			// as no one is refused unread. (The signed path below reads the
-			// body for an unknown name too; see authFailed.)
 			candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
 			if err != nil {
 				serverError(w, err)
+				return
+			}
+			// As on the signed path below, the body is read and a signature
+			// checked whether or not a user answers to the name: see
+			// authFailed for why.
+			body, ok := readSignedBody(w, r)
+			if !ok {
+				return
+			}
+			prepared, err := auth.Prepare(r.Method, wirePath(r.URL), body, parsed, r.Header.Get("X-Ops-Server-API-Version"))
+			if err != nil {
+				s.authFailed(w, r, parsed.UserID, "web UI signature did not verify against the webui key")
 				return
 			}
 			// erchef's select_user_or_webui_key: web requests are user based,
@@ -92,13 +101,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			// a user with no unexpired key, which erchef's keys_by_name leaves
 			// out too) would run as the client. A user can rename itself onto
 			// a client's name and drop its keys, so that is refused here, with
-			// erchef's answer for a requestor it cannot find.
+			// erchef's answer for a requestor it cannot find, after a
+			// stand-in verification whose result is ignored.
 			if len(candidates) == 0 || candidates[0].actor.IsClient {
+				s.verifyAny(prepared, []*rsa.PublicKey{s.standInKey()})
 				s.authFailed(w, r, parsed.UserID, "web UI request names no user that can sign")
-				return
-			}
-			body, ok := readSignedBody(w, r)
-			if !ok {
 				return
 			}
 			webuiPubs, err := s.webuiKeys(candidates[0])
@@ -106,8 +113,15 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				serverError(w, err)
 				return
 			}
-			prepared, err := auth.Prepare(r.Method, wirePath(r.URL), body, parsed, r.Header.Get("X-Ops-Server-API-Version"))
-			if err != nil || !prepared.VerifyAny(webuiPubs) {
+			if len(webuiPubs) == 0 {
+				// No webui key is in force (the admin is no longer the
+				// superuser), so nothing verifies; the stand-in keeps the
+				// work the same as for any other name.
+				s.verifyAny(prepared, []*rsa.PublicKey{s.standInKey()})
+				s.authFailed(w, r, parsed.UserID, "no webui key is in force")
+				return
+			}
+			if !s.verifyAny(prepared, webuiPubs) {
 				s.authFailed(w, r, parsed.UserID, "web UI signature did not verify against the webui key")
 				return
 			}
@@ -146,7 +160,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			// A stand-in verification, so that an unknown name costs about
 			// what a known one with a bad signature does. Its result is
 			// ignored: nobody answers to the name, whatever key signed.
-			prepared.VerifyAny([]*rsa.PublicKey{s.standInKey()})
+			s.verifyAny(prepared, []*rsa.PublicKey{s.standInKey()})
 			s.authFailed(w, r, parsed.UserID, "no such actor, or it has no unexpired key")
 			return
 		}
@@ -155,7 +169,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		for _, c := range candidates {
 			// Chef Infra Server tries each of the requestor's unexpired keys
 			// in turn; VerifyAny tries each distinct one.
-			if prepared.VerifyAny(c.pubs) {
+			if s.verifyAny(prepared, c.pubs) {
 				actor, verified = c.actor, true
 				break
 			}
@@ -170,6 +184,15 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		r = r.WithContext(api.WithActor(r.Context(), actor))
 		next.ServeHTTP(w, r)
 	})
+}
+
+// verifyAny reports whether the prepared request's signature verifies
+// against any of pubs.
+func (s *Server) verifyAny(prepared *auth.Prepared, pubs []*rsa.PublicKey) bool {
+	if s.onVerify != nil {
+		s.onVerify()
+	}
+	return prepared.VerifyAny(pubs)
 }
 
 // wirePath returns the request path exactly as the client sent it, percent
@@ -355,7 +378,8 @@ func (e skewError) Error() string { return e.msg }
 //
 // Timing: an unknown name still has its body read and one signature checked
 // (against the webui key, standing in), so it does about the work of a known
-// name with one key. What remains is small: the store reads differ, and a
+// name with one key. The same holds on the web-UI path for a name no user
+// holds (or only a client does). What remains is small: the store reads differ, and a
 // known actor with several keys has each of them tried.
 func (s *Server) authFailed(w http.ResponseWriter, r *http.Request, name, reason string) {
 	s.opts.Logger.Info("authentication failed",

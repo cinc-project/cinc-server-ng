@@ -308,6 +308,9 @@ type Server struct {
 	// bootstrapWarning says why the bootstrap user was not granted its
 	// memberships at startup, or is empty.
 	bootstrapWarning string
+	// onVerify, when set (by tests), is called each time authMiddleware
+	// checks a request's signature.
+	onVerify func()
 }
 
 // upgradeOrgACLs brings every org in st to erchef's org ACL policy (see
