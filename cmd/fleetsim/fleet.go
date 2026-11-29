@@ -23,12 +23,20 @@ func selectStuck(names []string, frac float64, rng *rand.Rand) map[string]bool {
 	sorted := append([]string(nil), names...)
 	sort.Strings(sorted)
 	rng.Shuffle(len(sorted), func(i, j int) { sorted[i], sorted[j] = sorted[j], sorted[i] })
-	// Clamp before converting: NaN or a negative fraction would otherwise give a
-	// negative k and panic on the allocation and slice bound below.
-	if !(frac > 0) {
-		frac = 0
+	// Clamp the fraction before converting (NaN or a negative fraction would
+	// otherwise give a negative k), then bound k itself: it sizes the map and
+	// slices sorted below, so it must lie in [0, len(sorted)].
+	n := len(sorted)
+	k := n
+	switch {
+	case !(frac > 0):
+		k = 0
+	case frac < 1:
+		k = int(math.Ceil(frac * float64(n)))
 	}
-	k := min(int(math.Ceil(min(frac, 1)*float64(len(sorted)))), len(sorted))
+	if k < 0 || k > n {
+		k = n
+	}
 	stuck := make(map[string]bool, k)
 	for _, name := range sorted[:k] {
 		stuck[name] = true
