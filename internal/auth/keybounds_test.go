@@ -116,11 +116,12 @@ func TestVerifyRefusesOversizedKeyWithoutExponentiating(t *testing.T) {
 	}
 }
 
-// A PKCS#1 v1.5 signature is always as long as the modulus (OpenSSL's
-// private_encrypt, which Mixlib 1.0/1.1 signs with, pads it to RSA_size), so
-// a shorter one is refused even when its value would decrypt correctly.
-// Without the check a 1-byte signature forces the full exponentiation.
-func TestVerifyV10RefusesShortSignature(t *testing.T) {
+// A 1.0/1.1 signature shorter than the modulus verifies when its value does,
+// as OpenSSL's RSA_public_decrypt (what erchef verifies with) accepts it: it
+// refuses only a signature longer than the modulus. Clients that build the
+// signature from a big integer's bytes (go-chef's privateEncrypt) drop its
+// leading zero bytes, about one signature in 256. A longer one is refused.
+func TestVerifyV10AcceptsSignatureWithoutLeadingZeros(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -140,8 +141,12 @@ func TestVerifyV10RefusesShortSignature(t *testing.T) {
 			t.Fatalf("full-length signature: %v", err)
 		}
 		p.Signature = sig[1:]
+		if err := Verify("GET", "/users", nil, p, "", &key.PublicKey); err != nil {
+			t.Fatalf("a %d-byte signature for a %d-byte modulus: %v", k-1, k, err)
+		}
+		p.Signature = append([]byte{0}, sig...)
 		if err := Verify("GET", "/users", nil, p, "", &key.PublicKey); err == nil {
-			t.Fatalf("a %d-byte signature for a %d-byte modulus verified", k-1, k)
+			t.Fatalf("a %d-byte signature for a %d-byte modulus verified", k+1, k)
 		}
 		return
 	}

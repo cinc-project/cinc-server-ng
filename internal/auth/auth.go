@@ -321,16 +321,19 @@ func joinSignature(h http.Header) ([]byte, error) {
 // OpenSSL's private_encrypt (used by Mixlib auth versions 1.0 and 1.1). Go's
 // standard library has no public_decrypt, so this is implemented directly.
 //
-// The key must be within CheckPublicKey's bounds, and the signature exactly as
-// long as the modulus, as RSA_private_encrypt always makes it (and as
-// rsa.VerifyPKCS1v15 requires for 1.3), before any exponentiation.
+// The key must be within CheckPublicKey's bounds, which is what keeps the
+// exponentiation cheap, and the signature no longer than the modulus. A shorter
+// one is read as the same number with its leading zero bytes dropped, as
+// OpenSSL's RSA_public_decrypt (what erchef verifies with) reads it:
+// RSA_private_encrypt always pads to the modulus, but some clients (go-chef)
+// build the signature from a big integer's bytes and drop leading zeros.
 func rsaPublicDecrypt(pub *rsa.PublicKey, sig []byte) ([]byte, error) {
 	if err := CheckPublicKey(pub); err != nil {
 		return nil, err
 	}
 	k := (pub.N.BitLen() + 7) / 8
-	if len(sig) != k {
-		return nil, errors.New("signature length does not match the key")
+	if len(sig) > k {
+		return nil, errors.New("signature longer than the key")
 	}
 	c := new(big.Int).SetBytes(sig)
 	if c.Cmp(pub.N) >= 0 {
