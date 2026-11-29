@@ -109,11 +109,31 @@ func VerifyPassword(stored []byte, password string) bool {
 	if !ok {
 		return subtle.ConstantTimeCompare(stored, []byte(password)) == 1
 	}
-	key, err := pbkdf2.Key(sha256.New, password, h.salt, h.iter, len(h.key))
+	key, err := derivePasswordKey(password, h.salt, h.iter, len(h.key))
 	if err != nil {
 		return false
 	}
 	return subtle.ConstantTimeCompare(key, h.key) == 1
+}
+
+// dummyPasswordSalt salts the derivation rejectPassword runs. Its value does
+// not matter: the result is never compared to anything stored.
+var dummyPasswordSalt = make([]byte, passwordSaltLen)
+
+// rejectPassword costs what VerifyPassword costs against a hash made at the
+// current cost, and always fails. A login for a name with no stored password
+// (an unknown user, or one without a password) runs it, so the response time
+// does not tell those names apart from real users.
+func rejectPassword(password string) bool {
+	_, _ = derivePasswordKey(password, dummyPasswordSalt, passwordIterations(), passwordKeyLen)
+	return false
+}
+
+// derivePasswordKey is the PBKDF2 derivation every verification runs. It is a
+// variable so tests can see that a login pays for one, not to be swapped in
+// production.
+var derivePasswordKey = func(password string, salt []byte, iter, keyLen int) ([]byte, error) {
+	return pbkdf2.Key(sha256.New, password, salt, iter, keyLen)
 }
 
 // UpgradePasswords replaces every plain-text value in a scope's passwords

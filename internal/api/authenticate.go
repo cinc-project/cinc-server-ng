@@ -84,7 +84,11 @@ func (a *API) authenticateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// An unknown user, or one without a password, still pays for a hash
+	// (rejectPassword), so the time a refusal takes does not reveal which
+	// usernames exist. erchef answers those at once; this deliberately does not.
 	if !ok {
+		rejectPassword(body.Password)
 		writeError(w, http.StatusUnauthorized, "Failed to authenticate. Username and password incorrect.")
 		return
 	}
@@ -93,7 +97,12 @@ func (a *API) authenticateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !ok || !VerifyPassword(stored, body.Password) {
+	if !ok {
+		rejectPassword(body.Password)
+		writeError(w, http.StatusUnauthorized, "Failed to authenticate. Username and password incorrect.")
+		return
+	}
+	if !VerifyPassword(stored, body.Password) {
 		writeError(w, http.StatusUnauthorized, "Failed to authenticate. Username and password incorrect.")
 		return
 	}

@@ -57,3 +57,36 @@ func TestAuthenticateUserByUsername(t *testing.T) {
 		t.Fatalf("authenticate by username (wrong) = %d, want 401", resp.StatusCode)
 	}
 }
+
+// Every failed login derives one PBKDF2 key at the current cost, whether the
+// user exists with a password, exists without one, or does not exist, so the
+// response time does not say which usernames are real.
+func TestAuthenticateUserHashesForEveryName(t *testing.T) {
+	srv, st := newTestAPI(t)
+	do(t, "POST", srv.URL+"/users", userBody(`{"name":"alice","password":"s3cret"}`))
+	if err := st.Global().Put("users", "nopass", []byte(`{"username":"nopass"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	var iters []int
+	prev := derivePasswordKey
+	derivePasswordKey = func(password string, salt []byte, iter, keyLen int) ([]byte, error) {
+		iters = append(iters, iter)
+		return prev(password, salt, iter, keyLen)
+	}
+	t.Cleanup(func() { derivePasswordKey = prev })
+
+	for _, name := range []string{"alice", "nopass", "ghost"} {
+		iters = nil
+		resp, body := do(t, "POST", srv.URL+"/authenticate_user", `{"username":"`+name+`","password":"wrong"}`)
+		if resp.StatusCode != 401 {
+			t.Fatalf("%s: authenticate = %d, want 401: %s", name, resp.StatusCode, body)
+		}
+		if !strings.Contains(body, "Failed to authenticate. Username and password incorrect.") {
+			t.Fatalf("%s: body = %s", name, body)
+		}
+		if len(iters) != 1 || iters[0] != passwordIterations() {
+			t.Fatalf("%s: derived keys at %v iterations, want one at %d", name, iters, passwordIterations())
+		}
+	}
+}
