@@ -113,7 +113,10 @@ default only admins and users hold, so a client (the validator included)
 cannot store files. Unlike Chef Infra Server, only the superuser may delete one
 of the default containers (`clients`, `nodes`, `cookbooks`, ...), whose ACLs
 every create in the org is checked against; containers created with
-`POST /containers` delete as before. Objects loaded from a chef-repo or state directory, or
+`POST /containers` delete as before. Also unlike Chef Infra Server, the search
+index list (`GET /organizations/<org>/search`) names the org's data bags only
+to an actor that may list them with `GET /data` (read on the `data`
+container). Objects loaded from a chef-repo or state directory, or
 stored by an older version without such an ACL, are given it at startup. A user
 who is not a member of the org (never invited, or removed from it) is refused
 every request under `/organizations/<org>` with `403`, whatever ACLs or groups
