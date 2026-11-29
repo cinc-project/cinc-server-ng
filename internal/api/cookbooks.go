@@ -218,27 +218,33 @@ func (a *API) createSandbox(w http.ResponseWriter, r *http.Request) {
 
 	id := sandboxID(sums)
 	out := map[string]any{}
-	for _, sum := range sums {
-		has, err := org.HasBlob(sum)
-		if err != nil {
+	// A file reported as needing no upload must survive until the sandbox is
+	// stored to protect it.
+	if !a.withBlobRefs(org, func() bool {
+		for _, sum := range sums {
+			has, err := org.HasBlob(sum)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return false
+			}
+			if has {
+				out[sum] = map[string]any{"needs_upload": false}
+			} else {
+				out[sum] = map[string]any{"url": a.fileStoreURL(r, org.Name(), sum, auth.FileStorePut), "needs_upload": true}
+			}
+		}
+		doc := map[string]any{
+			"sandbox_id":   id,
+			"checksums":    sums,
+			"is_completed": false,
+			"create_time":  a.now().UTC().Format(time.RFC3339),
+		}
+		if err := org.Put("sandboxes", id, mustEncode(doc)); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+			return false
 		}
-		if has {
-			out[sum] = map[string]any{"needs_upload": false}
-		} else {
-			out[sum] = map[string]any{"url": a.fileStoreURL(r, org.Name(), sum, auth.FileStorePut), "needs_upload": true}
-		}
-	}
-
-	doc := map[string]any{
-		"sandbox_id":   id,
-		"checksums":    sums,
-		"is_completed": false,
-		"create_time":  a.now().UTC().Format(time.RFC3339),
-	}
-	if err := org.Put("sandboxes", id, mustEncode(doc)); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		return true
+	}) {
 		return
 	}
 
@@ -299,6 +305,12 @@ func (a *API) commitSandbox(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	// From reading the sandbox through storing it committed, a sweep must
+	// neither delete it nor the files it checks.
+	a.withBlobRefs(org, func() bool { a.commitSandboxLocked(w, r, org); return true })
+}
+
+func (a *API) commitSandboxLocked(w http.ResponseWriter, r *http.Request, org *store.Org) {
 	id := r.PathValue("id")
 	raw, ok, err := org.Get("sandboxes", id)
 	if err != nil {
@@ -635,21 +647,18 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Every referenced file must already be in the blob store.
-	for _, sum := range manifestChecksums(m) {
-		has, err := org.HasBlob(sum)
-		if err != nil {
+	// Every referenced file must already be in the blob store, and stay there
+	// until the manifest that references it is stored.
+	if !a.withBlobRefs(org, func() bool {
+		if !requireBlobs(w, org, m) {
+			return false
+		}
+		if err := org.Put("cookbooks", cookbookKey(name, version), raw); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+			return false
 		}
-		if !has {
-			writeError(w, http.StatusBadRequest, "Manifest has a checksum that hasn't been uploaded: "+sum)
-			return
-		}
-	}
-
-	if err := org.Put("cookbooks", cookbookKey(name, version), raw); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		return true
+	}) {
 		return
 	}
 	if err := a.grantCreatorIfNew(r, org, "cookbooks", name, isNew); err != nil {
@@ -663,7 +672,7 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 	if existed {
 		var old map[string]any
 		if json.Unmarshal(prev, &old) == nil {
-			if err := gcOrphanedBlobs(org, manifestChecksums(old)); err != nil {
+			if err := a.gcOrphanedBlobs(org, manifestChecksums(old)); err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -722,7 +731,7 @@ func (a *API) deleteCookbookVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	var m map[string]any
 	if json.Unmarshal(raw, &m) == nil {
-		if err := gcOrphanedBlobs(org, manifestChecksums(m)); err != nil {
+		if err := a.gcOrphanedBlobs(org, manifestChecksums(m)); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -883,17 +892,60 @@ func referencedChecksums(org *store.Org) (map[string]bool, error) {
 	return refs, nil
 }
 
+// requireBlobs reports whether every file manifest m references is in the
+// blob store, answering 400 (or 500) when one is not. The caller holds the
+// org's blob-reference lock shared through the write that records m.
+func requireBlobs(w http.ResponseWriter, org *store.Org, m map[string]any) bool {
+	for _, sum := range manifestChecksums(m) {
+		has, err := org.HasBlob(sum)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return false
+		}
+		if !has {
+			writeError(w, http.StatusBadRequest, "Manifest has a checksum that hasn't been uploaded: "+sum)
+			return false
+		}
+	}
+	return true
+}
+
+// withBlobRefs runs fn holding org's blob-reference lock shared (see
+// blobRefLocks) and returns what fn does.
+func (a *API) withBlobRefs(org *store.Org, fn func() bool) bool {
+	l := a.blobRefs.org(org.Name())
+	l.RLock()
+	defer l.RUnlock()
+	return fn()
+}
+
 // gcOrphanedBlobs deletes each candidate checksum from the file store unless it
 // is still referenced by some remaining cookbook or artifact manifest. Call it
 // after removing a manifest so its now-orphaned content becomes unavailable,
-// while content shared with another version/artifact survives.
-func gcOrphanedBlobs(org *store.Org, candidates []string) error {
+// while content shared with another version/artifact survives. It holds the
+// org's blob-reference lock exclusively, so the caller must not hold it.
+func (a *API) gcOrphanedBlobs(org *store.Org, candidates []string) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	l := a.blobRefs.org(org.Name())
+	l.Lock()
+	defer l.Unlock()
+	return collectOrphanedBlobs(org, candidates)
+}
+
+// collectOrphanedBlobs is gcOrphanedBlobs for a caller already holding the
+// org's blob-reference lock exclusively.
+func collectOrphanedBlobs(org *store.Org, candidates []string) error {
 	if len(candidates) == 0 {
 		return nil
 	}
 	referenced, err := referencedChecksums(org)
 	if err != nil {
 		return err
+	}
+	if testHookBlobGC != nil {
+		testHookBlobGC()
 	}
 	for _, sum := range candidates {
 		if !referenced[sum] {

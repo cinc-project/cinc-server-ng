@@ -60,14 +60,20 @@ func (a *API) SweepSandboxes() error {
 		if !ok {
 			continue // deleted since it was listed
 		}
-		if err := sweepSandboxes(org, now); err != nil {
+		if err := a.sweepSandboxes(org, now); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func sweepSandboxes(org *store.Org, now time.Time) error {
+// sweepSandboxes holds org's blob-reference lock exclusively from reading the
+// sandboxes through the deletes, so no sandbox, commit or manifest that comes
+// to depend on a file can land in between (see blobRefLocks).
+func (a *API) sweepSandboxes(org *store.Org, now time.Time) error {
+	l := a.blobRefs.org(org.Name())
+	l.Lock()
+	defer l.Unlock()
 	ids, err := org.Keys("sandboxes")
 	if err != nil {
 		return err
@@ -107,7 +113,7 @@ func sweepSandboxes(org *store.Org, now time.Time) error {
 	}
 	// Files first: a sweep that fails part way leaves the sandboxes, and the
 	// next one finishes the job.
-	if err := gcOrphanedBlobs(org, orphans); err != nil {
+	if err := collectOrphanedBlobs(org, orphans); err != nil {
 		return err
 	}
 	for _, id := range expired {
@@ -117,3 +123,7 @@ func sweepSandboxes(org *store.Org, now time.Time) error {
 	}
 	return nil
 }
+
+// testHookBlobGC, when set, runs inside a blob GC after it has found which
+// checksums are still referenced and before it deletes the rest.
+var testHookBlobGC func()

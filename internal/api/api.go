@@ -69,6 +69,9 @@ type API struct {
 	// membership orders group-membership changes against revocations; see
 	// groupmembers.go.
 	membership membershipLock
+	// blobRefs orders blob GC against the handlers that come to depend on a
+	// stored blob; see blobrefs.go.
+	blobRefs blobRefLocks
 }
 
 // Option configures an API at construction time.
