@@ -14,16 +14,24 @@ import (
 // deployable without a proxy in front.
 type certLoader struct {
 	certFile, keyFile string
+	minVersion        uint16
 	current           atomic.Pointer[tls.Certificate]
 }
 
 // newCertLoader reads the pair once, so a bad certificate fails at startup
 // instead of at the first client's handshake.
-func newCertLoader(certFile, keyFile string) (*certLoader, error) {
+func newCertLoader(certFile, keyFile string, minVersion uint16) (*certLoader, error) {
 	if (certFile == "") != (keyFile == "") {
 		return nil, errors.New("TLS needs both a certificate and a key (Options.TLSCertFile and Options.TLSKeyFile / --tls-cert and --tls-key)")
 	}
-	l := &certLoader{certFile: certFile, keyFile: keyFile}
+	switch minVersion {
+	case 0:
+		minVersion = tls.VersionTLS12
+	case tls.VersionTLS12, tls.VersionTLS13:
+	default:
+		return nil, fmt.Errorf("unsupported TLS minimum version %#04x: use TLS 1.2 or TLS 1.3", minVersion)
+	}
+	l := &certLoader{certFile: certFile, keyFile: keyFile, minVersion: minVersion}
 	if err := l.reload(); err != nil {
 		return nil, err
 	}
@@ -45,7 +53,7 @@ func (l *certLoader) reload() error {
 // handshake, so a reload applies to every connection opened after it.
 func (l *certLoader) config() *tls.Config {
 	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
+		MinVersion: l.minVersion,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return l.current.Load(), nil
 		},

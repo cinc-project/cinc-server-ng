@@ -38,8 +38,15 @@ cinc-server-ng --addr 0.0.0.0:443 \
   private key (RSA, ECDSA or Ed25519). Set both or neither.
 - Both are read at startup, so a missing or mismatched pair fails immediately,
   not at a client's first handshake.
-- TLS 1.2 is the minimum version. HTTP/2 is negotiated automatically for
-  clients that offer it.
+- TLS 1.2 is the minimum version by default. HTTP/2 is negotiated
+  automatically for clients that offer it.
+- TLS 1.3 connections use the hybrid post-quantum key exchange
+  (X25519MLKEM768) with any client that offers it, so recorded traffic stays
+  safe from later decryption by a quantum computer. TLS 1.2 has no such
+  exchange. `--tls-min-version 1.3` (or `CINC_SERVER_NG_TLS_MIN_VERSION=1.3`)
+  refuses TLS 1.2, so no connection falls back to classical key exchange.
+  Current chef-client, knife and cinc releases all speak TLS 1.3; check older
+  clients and any monitoring probes before turning it on.
 - Plain HTTP sent to the TLS port gets a `400`. There is no HTTP-to-HTTPS
   redirect: Chef clients are configured with a `chef_server_url`, not
   redirected to one.

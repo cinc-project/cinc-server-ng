@@ -281,3 +281,51 @@ func TestTLSNegotiatesHTTP2(t *testing.T) {
 		t.Fatalf("signed GET = %d over %s, want 200 over HTTP/2", resp.StatusCode, resp.Proto)
 	}
 }
+
+// TLSMinVersion 1.3 refuses TLS 1.2 clients, so every connection gets TLS
+// 1.3's hybrid post-quantum key exchange.
+func TestTLSMinVersion13RefusesTLS12(t *testing.T) {
+	cert := writeTestCert(t, t.TempDir(), "a")
+	srv := startServer(t, Options{TLSCertFile: cert.certFile, TLSKeyFile: cert.keyFile, TLSMinVersion: tls.VersionTLS13})
+
+	pool := x509.NewCertPool()
+	pool.AddCert(cert.leaf)
+	// Baseline: TLS 1.3 is accepted.
+	conn, err := tls.Dial("tcp", srv.listener.Addr().String(), &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13})
+	if err != nil {
+		t.Fatalf("TLS 1.3 handshake: %v", err)
+	}
+	conn.Close()
+	if conn, err := tls.Dial("tcp", srv.listener.Addr().String(), &tls.Config{RootCAs: pool, MaxVersion: tls.VersionTLS12}); err == nil {
+		conn.Close()
+		t.Fatal("TLS 1.2 handshake succeeded with TLSMinVersion 1.3, want refusal")
+	}
+}
+
+func TestTLSRejectsUnsupportedMinVersion(t *testing.T) {
+	cert := writeTestCert(t, t.TempDir(), "a")
+	for _, v := range []uint16{tls.VersionTLS10, tls.VersionTLS11, 0x0305} {
+		if _, err := New(Options{TLSCertFile: cert.certFile, TLSKeyFile: cert.keyFile, TLSMinVersion: v}); err == nil {
+			t.Errorf("New with TLSMinVersion %#x succeeded, want an error", v)
+		}
+	}
+}
+
+// A client that offers it gets the hybrid X25519+ML-KEM-768 key exchange.
+// This pins Go's default so a later CurvePreferences setting cannot silently
+// drop post-quantum protection of recorded traffic.
+func TestTLSNegotiatesPostQuantumKeyExchange(t *testing.T) {
+	cert := writeTestCert(t, t.TempDir(), "a")
+	srv := startServer(t, Options{TLSCertFile: cert.certFile, TLSKeyFile: cert.keyFile})
+
+	pool := x509.NewCertPool()
+	pool.AddCert(cert.leaf)
+	conn, err := tls.Dial("tcp", srv.listener.Addr().String(), &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13})
+	if err != nil {
+		t.Fatalf("TLS 1.3 handshake: %v", err)
+	}
+	defer conn.Close()
+	if got := conn.ConnectionState().CurveID; got != tls.X25519MLKEM768 {
+		t.Fatalf("key exchange = %v, want %v", got, tls.X25519MLKEM768)
+	}
+}
