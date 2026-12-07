@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   binaries:
-    name: Build release binaries
+    name: Build and upload release binaries
     runs-on: ubuntu-latest
     steps:
       - name: Check out code

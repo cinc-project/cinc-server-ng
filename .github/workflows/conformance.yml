@@ -16,7 +16,7 @@ on:
 
 jobs:
   conformance:
-    name: knife against cinc-server-ng
+    name: Run knife commands against cinc-server-ng
     runs-on: ubuntu-latest
     env:
       CINC_WORKSTATION_VERSION: 26.3.0

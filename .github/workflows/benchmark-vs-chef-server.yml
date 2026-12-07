@@ -54,7 +54,7 @@ permissions:
 
 jobs:
   servers:
-    name: Chef Infra Server, chef-zero and cinc-server-ng
+    name: Benchmark cinc-server-ng vs Chef Infra Server and chef-zero
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
