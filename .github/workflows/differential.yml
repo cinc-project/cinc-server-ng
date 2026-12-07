@@ -43,7 +43,7 @@ permissions:
 
 jobs:
   differential:
-    name: cinc-server-ng vs Chef Infra Server
+    name: Compare cinc-server-ng API responses with Chef Infra Server
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
