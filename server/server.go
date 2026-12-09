@@ -133,6 +133,13 @@ type Options struct {
 	// read at New and again on ReloadTLS.
 	TLSCertFile string
 	TLSKeyFile  string
+	// TLSMinVersion is the lowest TLS version the listener accepts:
+	// tls.VersionTLS12 (the default when zero) or tls.VersionTLS13. TLS 1.3
+	// is required for the hybrid post-quantum key exchange (X25519MLKEM768),
+	// so setting it keeps every connection's traffic safe from later
+	// decryption by a quantum computer, at the cost of refusing TLS 1.2-only
+	// clients.
+	TLSMinVersion uint16
 	// BootstrapUser, when set, names a human administrator created at startup
 	// with BootstrapPassword, so a fresh server has someone who can log in to a
 	// web console (cinc-console authenticates by password, then signs as the
@@ -472,7 +479,7 @@ func New(opts Options) (*Server, error) {
 	var certs *certLoader
 	if opts.TLSCertFile != "" || opts.TLSKeyFile != "" {
 		var err error
-		if certs, err = newCertLoader(opts.TLSCertFile, opts.TLSKeyFile); err != nil {
+		if certs, err = newCertLoader(opts.TLSCertFile, opts.TLSKeyFile, opts.TLSMinVersion); err != nil {
 			return nil, err
 		}
 	}

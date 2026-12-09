@@ -421,7 +421,8 @@ cinc-server-ng serves HTTPS itself, so no proxy is required:
 ./cinc-server-ng --addr 0.0.0.0:443 --tls-cert server.crt --tls-key server.key
 ```
 
-Send `SIGHUP` after renewing the certificate and it is reloaded without a
+Add `--tls-min-version 1.3` to refuse TLS 1.2, so every connection gets TLS
+1.3's hybrid post-quantum key exchange. Send `SIGHUP` after renewing the certificate and it is reloaded without a
 restart (and, on the memory backend, without losing state). It also works
 behind a reverse proxy or load balancer that terminates TLS: returned URLs
 follow the `Host` and `X-Forwarded-Proto` headers, or a fixed `--external-url`

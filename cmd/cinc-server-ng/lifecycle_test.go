@@ -267,3 +267,44 @@ func TestLoadBalancerFlagDefaults(t *testing.T) {
 		t.Fatalf("shutdown delay/timeout = %v/%v, want 0/30s", f.shutdownDelay, f.shutdownTimeout)
 	}
 }
+
+func TestTLSMinVersionFlag(t *testing.T) {
+	for in, want := range map[string]uint16{"1.2": tls.VersionTLS12, "1.3": tls.VersionTLS13} {
+		f, err := parseFlags([]string{"--tls-min-version", in}, io.Discard)
+		if err != nil {
+			t.Fatalf("--tls-min-version %s: %v", in, err)
+		}
+		if got := f.serverOptions(nil).TLSMinVersion; got != want {
+			t.Errorf("--tls-min-version %s: TLSMinVersion = %#x, want %#x", in, got, want)
+		}
+	}
+}
+
+func TestTLSMinVersionFlagFromEnv(t *testing.T) {
+	t.Setenv("CINC_SERVER_NG_TLS_MIN_VERSION", "1.3")
+	f, err := parseFlags(nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.serverOptions(nil).TLSMinVersion; got != tls.VersionTLS13 {
+		t.Fatalf("TLSMinVersion = %#x, want TLS 1.3", got)
+	}
+}
+
+func TestTLSMinVersionFlagDefaultsTo12(t *testing.T) {
+	f, err := parseFlags(nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.serverOptions(nil).TLSMinVersion; got != tls.VersionTLS12 {
+		t.Fatalf("TLSMinVersion = %#x, want TLS 1.2", got)
+	}
+}
+
+func TestTLSMinVersionFlagRejectsOtherValues(t *testing.T) {
+	for _, in := range []string{"1.0", "1.1", "1.4", "13", "tls1.3", ""} {
+		if _, err := parseFlags([]string{"--tls-min-version", in}, io.Discard); err == nil {
+			t.Errorf("--tls-min-version %q parsed, want an error", in)
+		}
+	}
+}

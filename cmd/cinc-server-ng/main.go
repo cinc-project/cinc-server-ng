@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -57,6 +58,7 @@ type cliFlags struct {
 
 	tlsCert         string
 	tlsKey          string
+	tlsMinVersion   uint16
 	externalURL     string
 	shutdownDelay   time.Duration
 	shutdownTimeout time.Duration
@@ -96,6 +98,7 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.StringVar(&f.statsPassword, "stats-password", "", "HTTP Basic password for GET /_stats (or CINC_SERVER_NG_STATS_PASSWORD, which keeps it off the command line); when unset, a random one is generated and printed at startup")
 	fs.StringVar(&f.tlsCert, "tls-cert", os.Getenv("CINC_SERVER_NG_TLS_CERT"), "PEM certificate (chain) to serve HTTPS with; requires --tls-key. Send SIGHUP to reload a renewed pair")
 	fs.StringVar(&f.tlsKey, "tls-key", os.Getenv("CINC_SERVER_NG_TLS_KEY"), "PEM private key for --tls-cert")
+	tlsMin := fs.String("tls-min-version", envOr("CINC_SERVER_NG_TLS_MIN_VERSION", "1.2"), "lowest TLS version accepted with --tls-cert: 1.2 or 1.3. 1.3 guarantees every connection the hybrid post-quantum key exchange, but refuses TLS 1.2-only clients")
 	fs.StringVar(&f.externalURL, "external-url", os.Getenv("CINC_SERVER_NG_EXTERNAL_URL"), "public scheme://host[:port] used in every URL the server returns (default: derived from each request's Host and X-Forwarded-Proto)")
 	fs.DurationVar(&f.shutdownDelay, "shutdown-delay", 0, "on SIGTERM/SIGINT, fail /_status with 503 and keep serving for this long before stopping, so a load balancer drains this instance first (a second signal skips the wait)")
 	fs.DurationVar(&f.shutdownTimeout, "shutdown-timeout", 30*time.Second, "how long to wait for in-flight requests when stopping before cutting them off")
@@ -124,6 +127,14 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+	switch *tlsMin {
+	case "1.2":
+		f.tlsMinVersion = tls.VersionTLS12
+	case "1.3":
+		f.tlsMinVersion = tls.VersionTLS13
+	default:
+		return nil, fmt.Errorf("--tls-min-version must be 1.2 or 1.3, not %q", *tlsMin)
 	}
 	// Record whether --enforce-acls was set explicitly (vs. left at its default),
 	// so --no-auth can override the implicit default but conflict loudly with an
@@ -387,6 +398,8 @@ func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
 		ExternalURL: f.externalURL,
 		TLSCertFile: f.tlsCert,
 		TLSKeyFile:  f.tlsKey,
+
+		TLSMinVersion: f.tlsMinVersion,
 
 		MaxBodyBytes:      f.maxRequestSize,
 		MaxFileStoreBytes: f.maxFileSize,
