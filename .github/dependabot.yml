@@ -27,12 +27,19 @@ updates:
         patterns:
           - "*"
 
-  # Dockerfile base images (pinned by digest)
+  # Dockerfile base images (pinned by digest). The runtime is distroless (no
+  # package manager), so its OS packages only change when this bumps the pinned
+  # digest: check daily, and move the golang build image and the distroless
+  # runtime together so an OS fix lands in one PR.
   - package-ecosystem: docker
     directory: "/"
     schedule:
-      interval: weekly
+      interval: daily
     open-pull-requests-limit: 10
     commit-message:
       prefix: "deps"
       include: scope
+    groups:
+      base-images:
+        patterns:
+          - "*"
