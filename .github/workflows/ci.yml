@@ -37,3 +37,71 @@ jobs:
           # Pinned so a new linter release cannot turn a green branch red
           # without a commit. Matches the version `make lint` documents.
           version: v2.14.0
+
+  # Merge Dependabot's grouped updates once CI, conformance and differential
+  # all passed on this exact commit, so fixes are already on main when a
+  # release is cut. main requires no status checks, so this job is the gate
+  # rather than `gh pr merge --auto`, which with no required checks would
+  # merge before the tests finished.
+  dependabot-merge:
+    name: Merge passing Dependabot updates
+    needs: [test, lint]
+    # github.actor as well as the PR author: if anyone else pushed to the
+    # Dependabot branch, the run is theirs and nothing is merged.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: read # read the conformance and differential runs
+      contents: write # squash-merge the PR
+      pull-requests: write
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      # Only the groups in dependabot.yml, and never a semver-major update
+      # (a base-image tag jump such as golang:1.27 -> 2.0 stays for a human).
+      # Digest-only bumps carry no semver update type and pass. Ungrouped
+      # PRs, including single-package security updates, are left for review,
+      # and so are github-actions bumps: GITHUB_TOKEN may not merge a change
+      # to a workflow file.
+      - id: eligible
+        if: >-
+          contains(fromJSON('["go-dependencies","base-images"]'), steps.meta.outputs.dependency-group) &&
+          steps.meta.outputs.update-type != 'version-update:semver-major'
+        run: echo "ok=true" >> "$GITHUB_OUTPUT"
+      # conformance and differential are separate workflows, which `needs`
+      # cannot reach: wait for both to finish on this commit. Capped at 40
+      # checks two minutes apart (differential alone may take an hour); any
+      # failure, or no result by then, leaves the PR unmerged.
+      - if: steps.eligible.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for _ in $(seq 40); do
+            pending=0
+            for wf in conformance.yml differential.yml; do
+              run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$wf" --commit "$HEAD_SHA" \
+                --event pull_request --limit 1 --json status,conclusion \
+                --jq '.[0] | "\(.status) \(.conclusion)"') || exit 1
+              case "$run" in
+                "completed success") ;;
+                completed*) echo "$wf finished as: $run"; exit 1 ;;
+                *) pending=1 ;;
+              esac
+            done
+            [ "$pending" = 0 ] && exit 0
+            sleep 120
+          done
+          echo "conformance/differential did not finish in time"; exit 1
+      # --match-head-commit: merge only the commit that was tested, not one
+      # Dependabot pushed (a rebase) while this run was going.
+      - if: steps.eligible.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_URL" --squash --match-head-commit "$HEAD_SHA"
