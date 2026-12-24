@@ -204,6 +204,13 @@ func TestServerRejectsStaleTimestamp(t *testing.T) {
 	if resp.StatusCode != 401 {
 		t.Fatalf("stale timestamp = %d, want 401", resp.StatusCode)
 	}
+	// chef-client recognizes a clock problem by this text (it matches
+	// /synchronize the clock/i).
+	body, _ := io.ReadAll(resp.Body)
+	want := `{"error":["Failed to authenticate as ` + srv.AdminName() + `. Synchronize the clock on your host."]}`
+	if strings.TrimSpace(string(body)) != want {
+		t.Errorf("stale timestamp body = %s, want %s", body, want)
+	}
 }
 
 func TestDisableAuthAllowsUnsigned(t *testing.T) {

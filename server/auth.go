@@ -61,7 +61,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			unauthorized(w, err.Error())
 			return
 		}
-		if err := s.checkSkew(parsed.Timestamp); err != nil {
+		if err := s.checkSkew(parsed); err != nil {
 			unauthorized(w, err.Error())
 			return
 		}
@@ -348,15 +348,17 @@ func (s *Server) parseActorRecord(org *store.Org, collection, name string) (pubs
 	return pubs, admin, true, nil
 }
 
-// checkSkew rejects timestamps outside the allowed clock-skew window.
-func (s *Server) checkSkew(timestamp string) error {
-	ts, err := time.Parse(time.RFC3339, timestamp)
+// checkSkew rejects timestamps outside the allowed clock-skew window, with
+// erchef's text (chef_wm_malformed, bad_clock), by which chef-client tells its
+// user the clock is wrong. It is judged from the headers alone, for any name.
+func (s *Server) checkSkew(parsed *auth.Parsed) error {
+	ts, err := time.Parse(time.RFC3339, parsed.Timestamp)
 	if err != nil {
 		return skewError{"invalid X-Ops-Timestamp"}
 	}
 	delta := math.Abs(s.opts.Now().Sub(ts).Seconds())
 	if delta > float64(s.opts.SkewSeconds) {
-		return skewError{"Original request time stamp too far in the future or past."}
+		return skewError{"Failed to authenticate as " + parsed.UserID + ". Synchronize the clock on your host."}
 	}
 	return nil
 }
