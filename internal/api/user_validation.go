@@ -49,7 +49,7 @@ func validateUser(obj, stored map[string]any, create bool) string {
 		return "Field 'display_name' invalid"
 	}
 	if pw, ok := obj["password"]; ok && pw != nil {
-		if s, ok := pw.(string); !ok || len(s) < 6 {
+		if s, ok := pw.(string); !ok || len(s) < minPasswordLen {
 			return "Password must have at least 6 characters"
 		}
 	}
@@ -80,6 +80,9 @@ func userNameField(obj map[string]any) (any, bool) {
 	v, ok := obj["username"]
 	return v, ok
 }
+
+// minPasswordLen is the shortest password erchef accepts.
+const minPasswordLen = 6
 
 // externalAuthUID is the user's external_authentication_uid: the body's when it
 // carries one, otherwise the stored record's. nil means locally authenticated.

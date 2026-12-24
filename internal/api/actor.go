@@ -560,6 +560,10 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
+		if obj == nil { // a body of null
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
 		dropCaseVariants(obj, keyField)
 		if requestAPIVersion(r) >= 1 {
 			if msg := updateKeyFieldsError(obj); msg != "" {
@@ -588,6 +592,34 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			}
 			newName = dest
 		}
+		// At API v0, "private_key": true asks the server to regenerate the
+		// actor's default key and return the new private key: what `knife
+		// client reregister` and `knife user reregister` send (they pin v0).
+		// The request was already authorized as an update of this actor.
+		regenerate := obj["private_key"] == true && requestAPIVersion(r) == 0
+		delete(obj, "private_key")
+		var regenerated, privateKey string
+		if regenerate {
+			var err error
+			if regenerated, privateKey, err = a.generateKeyPair(r.Context()); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		// Hashing takes a while too. A password validateUser refuses below for
+		// its length is not worth it.
+		var password []byte
+		if pw, ok := obj["password"].(string); ok && len(pw) >= minPasswordLen {
+			var err error
+			if password, err = HashPassword(pw); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		// What is read from the stored record from here on is written back
+		// with it, so it is read under the actor's lock: a key deleted or a
+		// superuser flag cleared meanwhile must not come back.
+		defer a.actors.Lock(org.Name(), segment, name)()
 		// A user update is validated like erchef's, then merged into the stored
 		// record rather than replacing it: a field the body omits keeps its
 		// value, and only an explicit null removes one.
@@ -610,6 +642,10 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			obj = mergeUser(stored, obj)
 			obj["username"] = newName
 		}
+		// Stored apart from the record, as a hash (see PasswordsCollection).
+		if password != nil {
+			delete(obj, "password")
+		}
 		rename := newName != name
 		// Deliberately unlike erchef, which refers to the validator by authz
 		// id: here code finds it by the name "<org>-validator". A new client
@@ -630,30 +666,13 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 				return
 			}
 		}
-		// At API v0, "private_key": true asks the server to regenerate the
-		// actor's default key and return the new private key: what `knife
-		// client reregister` and `knife user reregister` send (they pin v0).
-		// The request was already authorized as an update of this actor.
-		regenerate := obj["private_key"] == true && requestAPIVersion(r) == 0
-		delete(obj, "private_key")
 		// A PUT that omits the public key must not silently drop the actor's
 		// existing key — that would break its authentication. Carry the stored
 		// key forward (key changes go through the keys API, not a bare update),
 		// normalizing a nested chef_key to the top-level field either way.
 		pub := bodyPublicKey(obj)
-		var privateKey string
 		if regenerate {
-			key, err := a.newKey(r.Context())
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "key generation failed")
-				return
-			}
-			pubPEM, err := auth.EncodePublicKeyPEM(&key.PublicKey)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "key encoding failed")
-				return
-			}
-			pub, privateKey = string(pubPEM), string(auth.EncodePrivateKeyPEM(key))
+			pub = regenerated
 		} else if a.refuseSameNameKey(w, segment, newName, pub) {
 			return
 		}
@@ -725,8 +744,8 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 					}
 				}
 				// The password is stored under the new name, in the move.
-				raw = mustEncode(withoutPassword(obj))
-				err = a.renameUser(r, name, newName, raw, obj)
+				raw = mustEncode(obj)
+				err = a.renameUser(r, name, newName, raw, password)
 			default:
 				raw = mustEncode(obj)
 				err = a.renameClient(r, org, name, newName, raw)
@@ -741,11 +760,6 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			}
 			status = renamedLocation(w, objectURL(r, orgSegment(r), segment, newName))
 		} else {
-			password, err := takePassword(obj)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
 			raw = mustEncode(obj)
 			// The record and its password are written together, so an
 			// update that fails changes neither.
@@ -801,18 +815,6 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			writeJSON(w, status, resp)
 			return
 		}
-		if segment == "users" {
-			// erchef answers a user update with the user's URI, plus a
-			// generated private key, and not the user
-			// (oc_chef_wm_named_user:finalize_update_body, kept for
-			// opscode-account's clients). Clients echo the object.
-			resp := map[string]any{"uri": objectURL(r, orgSegment(r), segment, name)}
-			if privateKey != "" {
-				resp["private_key"] = privateKey
-			}
-			writeJSON(w, http.StatusOK, resp)
-			return
-		}
 		if privateKey != "" {
 			// The private key is returned once and never stored.
 			obj["private_key"] = privateKey
@@ -821,21 +823,6 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 		}
 		writeRaw(w, status, actorView(r, raw))
 	}
-}
-
-// withoutPassword returns obj without its password, which is stored apart
-// from the record (see StashPassword).
-func withoutPassword(obj map[string]any) map[string]any {
-	if _, ok := obj["password"]; !ok {
-		return obj
-	}
-	out := make(map[string]any, len(obj))
-	for k, v := range obj {
-		if k != "password" {
-			out[k] = v
-		}
-	}
-	return out
 }
 
 // writeRenameConflict is erchef's 409 for an update that renames an actor onto

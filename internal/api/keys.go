@@ -332,6 +332,7 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 		// The checks above may be stale by now (key generation takes a
 		// while), so they are made again where the write is ordered against
 		// deleting or renaming the actor.
+		defer a.actors.Lock(org.Name(), segment, name)()
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
 		if actor, ok = loadActor(w, org, segment, name); !ok {
@@ -427,6 +428,7 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 		// The checks above may be stale by now (key generation takes a
 		// while), so they are made again where the writes are ordered against
 		// deleting or renaming the actor.
+		defer a.actors.Lock(org.Name(), segment, name)()
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
 		actor, ok := loadActor(w, org, segment, name)
@@ -588,6 +590,7 @@ func (a *API) deleteKey(segment string, scope scopeFunc) http.HandlerFunc {
 		name, keyName := r.PathValue("name"), r.PathValue("key")
 		// Shared, from the existence check through the writes, so a delete
 		// of the actor cannot land in between and have its record re-created.
+		defer a.actors.Lock(org.Name(), segment, name)()
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
 		actor, ok := loadActor(w, org, segment, name)
