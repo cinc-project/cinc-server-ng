@@ -583,6 +583,26 @@ func (b *Backend) Create(org, coll, key string, val []byte, st store.Stamp) erro
 	})
 }
 
+// CreateAll is one job for the coalescer, so with group commit it costs a
+// batch no more commits than a single write does. The create comes first: a
+// conflict (or a missing org) is found before anything is stored, as a batch
+// needs of a job it does not roll back for (see noOp).
+func (b *Backend) CreateAll(org string, writes []store.Write, st store.Stamp) error {
+	return b.coalesce(func(tb *Backend) error {
+		return tb.atomically(func(tb *Backend) error {
+			if err := tb.Create(org, writes[0].Collection, writes[0].Key, writes[0].Value, st); err != nil {
+				return err
+			}
+			for _, w := range writes[1:] {
+				if err := tb.Put(org, w.Collection, w.Key, w.Value, st); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+}
+
 func (b *Backend) Update(org, coll, key string, val []byte, st store.Stamp) error {
 	at, by := nanos(st.At), text(st.By)
 	return b.coalesce(func(tb *Backend) error {

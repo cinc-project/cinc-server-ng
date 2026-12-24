@@ -35,6 +35,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	t.Run("CopyIndependence", func(t *testing.T) { testCopyIndependence(t, seeded(t)) })
 	t.Run("CreateConflict", func(t *testing.T) { testCreateConflict(t, seeded(t)) })
 	t.Run("CreatePreservesOriginal", func(t *testing.T) { testCreatePreservesOriginal(t, seeded(t)) })
+	t.Run("CreateAll", func(t *testing.T) { testCreateAll(t, seeded(t)) })
 	t.Run("UpdateOnlyExisting", func(t *testing.T) { testUpdateOnlyExisting(t, seeded(t)) })
 	t.Run("DeleteSemantics", func(t *testing.T) { testDeleteSemantics(t, seeded(t)) })
 	t.Run("DeleteRace", func(t *testing.T) { testDeleteRace(t, seeded(t)) })
@@ -680,4 +681,83 @@ func testDeleteRace(t *testing.T, b store.Backend) {
 			t.Fatalf("round %d: %d deletes reported removing the object, want 1", i, n)
 		}
 	}
+}
+
+// testCreateAll: every write lands with the first, or none does, in and out of
+// a transaction.
+func testCreateAll(t *testing.T, b store.Backend) {
+	at := store.Stamp{At: time.Unix(100, 0).UTC(), By: "users/alice"}
+	writes := func(key, val string) []store.Write {
+		return []store.Write{
+			{Collection: "clients", Key: key, Value: []byte(val)},
+			{Collection: "acls", Key: key, Value: []byte(val)},
+			{Collection: "rows", Key: key, Value: []byte(val)},
+		}
+	}
+	want := func(key, val string) {
+		t.Helper()
+		for _, w := range writes(key, val) {
+			got, ok, err := b.Get("acme", w.Collection, key)
+			if err != nil || ok != (val != "") || string(got) != val {
+				t.Errorf("%s/%s = %q, %v, %v; want %q", w.Collection, key, got, ok, err, val)
+			}
+		}
+	}
+
+	// The rest replace what is there, as Put does; the first may not.
+	if err := b.Put("acme", "acls", "web", []byte("stale"), store.Stamp{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateAll("acme", writes("web", "1"), at); err != nil {
+		t.Fatal(err)
+	}
+	want("web", "1")
+	if md, ok, err := b.Meta("acme", "rows", "web"); err != nil || !ok || md.UpdatedBy != at.By || !md.UpdatedAt.Equal(at.At) {
+		t.Errorf("Meta = %+v, %v, %v", md, ok, err)
+	}
+	if err := b.CreateAll("acme", writes("web", "2"), at); !errors.Is(err, store.ErrConflict) {
+		t.Errorf("CreateAll of an existing key = %v, want ErrConflict", err)
+	}
+	want("web", "1")
+	if err := b.CreateAll("nope", writes("web", "1"), at); !errors.Is(err, store.ErrOrgNotFound) {
+		t.Errorf("CreateAll in a missing org = %v, want ErrOrgNotFound", err)
+	}
+
+	boom := errors.New("boom")
+	if err := b.Tx(func(tx store.Backend) error {
+		if err := tx.CreateAll("acme", writes("db", "1"), at); err != nil {
+			return err
+		}
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	want("db", "")
+	if err := b.Tx(func(tx store.Backend) error { return tx.CreateAll("acme", writes("db", "1"), at) }); err != nil {
+		t.Fatal(err)
+	}
+	want("db", "1")
+
+	// Of several racing for one name, one wins with all of its writes.
+	var wg sync.WaitGroup
+	var won atomic.Value
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			val := fmt.Sprint("racer", i)
+			switch err := b.CreateAll("acme", writes("race", val), at); {
+			case err == nil:
+				won.Store(val)
+			case !errors.Is(err, store.ErrConflict):
+				t.Errorf("CreateAll: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	val, _ := won.Load().(string)
+	if val == "" {
+		t.Fatal("no racing CreateAll succeeded")
+	}
+	want("race", val)
 }

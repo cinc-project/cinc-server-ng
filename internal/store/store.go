@@ -427,6 +427,41 @@ func (o *Org) Create(coll, key string, val []byte) error {
 	})
 }
 
+// CreateWith creates first as Create does and stores the rest with it, as Put
+// does, all or none: ErrConflict, storing nothing, if first already exists. It
+// is for an object that is not whole without others. Unlike a Tx it takes no
+// more of the backend than one write, so it stays cheap while a fleet
+// registers.
+func (o *Org) CreateWith(first Write, rest ...Write) error {
+	writes := append([]Write{first}, rest...)
+	if o.counts != nil {
+		o.counts.Writes.Add(int64(len(writes)))
+	}
+	if o.gate != nil {
+		o.gate.RLock()
+		defer o.gate.RUnlock()
+	}
+	pending := o.pending
+	if pending == nil {
+		pending = newTxWrites(o.order)
+		defer pending.done()
+	}
+	for _, w := range writes {
+		pending.begin(o.name, w.Collection, w.Key)
+	}
+	if err := o.backend.CreateAll(o.name, writes, o.stamp()); err != nil {
+		return err
+	}
+	for _, w := range writes {
+		o.noteWrite(w.Collection)
+		pending.add(Event{Org: o.name, Collection: w.Collection, Key: w.Key, Value: w.Value})
+	}
+	if o.pending == nil {
+		pending.flush(o.backend, o.watch)
+	}
+	return nil
+}
+
 // Put stores val under coll/key, overwriting any existing value.
 func (o *Org) Put(coll, key string, val []byte) error {
 	if o.counts != nil {

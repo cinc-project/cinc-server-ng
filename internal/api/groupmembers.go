@@ -74,7 +74,13 @@ func splitMemberKey(key string) (group, kind, actor string, ok bool) {
 // addMember records one membership row. It is a single write regardless of how
 // large the group already is, which is the whole point.
 func addMember(org *store.Org, group, kind, actor string) error {
-	return org.Put(groupMembersColl, memberKey(group, kind, actor), []byte(`{}`))
+	w := memberRow(group, kind, actor)
+	return org.Put(w.Collection, w.Key, w.Value)
+}
+
+// memberRow is the write addMember makes.
+func memberRow(group, kind, actor string) store.Write {
+	return store.Write{Collection: groupMembersColl, Key: memberKey(group, kind, actor), Value: []byte(`{}`)}
 }
 
 // replaceMembership writes doc, which records group's whole membership, as its

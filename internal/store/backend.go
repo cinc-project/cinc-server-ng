@@ -2,6 +2,12 @@ package store
 
 import "context"
 
+// Write is one object to store.
+type Write struct {
+	Collection, Key string
+	Value           []byte
+}
+
 // Backend is the pluggable persistence layer beneath Store/Org. It stores opaque
 // canonical-JSON object bodies keyed by (org, collection, key) and opaque blob
 // content keyed by (org, checksum). The empty org string ("") addresses the
@@ -25,6 +31,10 @@ type Backend interface {
 	Get(org, coll, key string) (val []byte, ok bool, err error)
 	Put(org, coll, key string, val []byte, st Stamp) error
 	Create(org, coll, key string, val []byte, st Stamp) error // ErrConflict if key exists
+	// CreateAll creates writes[0] as Create does and stores the rest with it
+	// as Put does, all or none. If writes[0] exists it returns ErrConflict and
+	// stores nothing.
+	CreateAll(org string, writes []Write, st Stamp) error
 	// Update is Put for an object that must exist: ErrNotFound, storing
 	// nothing, if it does not (or its org does not).
 	Update(org, coll, key string, val []byte, st Stamp) error

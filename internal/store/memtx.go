@@ -193,6 +193,16 @@ func (t *memTx) Create(org, coll, key string, val []byte, st Stamp) error {
 	return nil
 }
 
+func (t *memTx) CreateAll(org string, writes []Write, st Stamp) error {
+	if err := t.Create(org, writes[0].Collection, writes[0].Key, writes[0].Value, st); err != nil {
+		return err
+	}
+	for _, w := range writes[1:] {
+		t.set(org, w.Collection, w.Key, w.Value, st)
+	}
+	return nil
+}
+
 func (t *memTx) Update(org, coll, key string, val []byte, st Stamp) error {
 	if _, _, ok := t.lookup(org, coll, key); !ok {
 		return ErrNotFound
