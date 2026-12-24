@@ -362,8 +362,10 @@ func (a *API) renameClient(r *http.Request, scope *store.Org, oldName, newName s
 		if err := org.As(actorID(r)).Create("clients", newName, doc); err != nil {
 			return err
 		}
-		if _, _, err := org.Delete("clients", oldName); err != nil {
+		if _, ok, err := org.Delete("clients", oldName); err != nil {
 			return err
+		} else if !ok {
+			return store.ErrNotFound
 		}
 		refs, err := a.renameRefs(org, memberClients, oldName)
 		if err != nil {
@@ -389,15 +391,18 @@ func (a *API) renameClient(r *http.Request, scope *store.Org, oldName, newName s
 
 // renameUser moves global user oldName to newName, storing doc as its record
 // and, when set, password (a hash) as its password: across the global space and every
-// organization. It returns store.ErrConflict when newName is taken.
+// organization. It returns store.ErrConflict when newName is taken, and
+// store.ErrNotFound when oldName is gone.
 func (a *API) renameUser(r *http.Request, oldName, newName string, doc, password []byte) error {
 	return renameTx(a.store, func(tx *store.Store) error {
 		global := tx.Global()
 		if err := global.As(actorID(r)).Create("users", newName, doc); err != nil {
 			return err
 		}
-		if _, _, err := global.Delete("users", oldName); err != nil {
+		if _, ok, err := global.Delete("users", oldName); err != nil {
 			return err
+		} else if !ok {
+			return store.ErrNotFound
 		}
 		refs, err := a.renameRefs(global, memberUsers, oldName)
 		if err != nil {

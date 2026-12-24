@@ -606,10 +606,10 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 				return
 			}
 		}
-		// Hashing takes a while too. A password validateUser refuses below for
-		// its length is not worth it.
+		// Hashing takes a while too. A user's password that validateUser refuses
+		// below for its length is not worth it.
 		var password []byte
-		if pw, ok := obj["password"].(string); ok && len(pw) >= minPasswordLen {
+		if pw, ok := obj["password"].(string); ok && (segment != "users" || len(pw) >= minPasswordLen) {
 			var err error
 			if password, err = HashPassword(pw); err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
@@ -642,10 +642,9 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			obj = mergeUser(stored, obj)
 			obj["username"] = newName
 		}
-		// Stored apart from the record, as a hash (see PasswordsCollection).
-		if password != nil {
-			delete(obj, "password")
-		}
+		// Stored apart from the record, as a hash (see PasswordsCollection). The
+		// record, which GET returns, never holds one, hashed or not.
+		delete(obj, "password")
 		rename := newName != name
 		// Deliberately unlike erchef, which refers to the validator by authz
 		// id: here code finds it by the name "<org>-validator". A new client
@@ -732,8 +731,16 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			// passed the check above too, and the loser should be refused
 			// here rather than by a failed transaction.
 			_, taken, err := org.Get(segment, newName)
+			held := false
+			if err == nil {
+				_, held, err = org.Get(segment, name)
+			}
 			switch {
 			case err != nil:
+			case !held:
+				// Deleted since its record was read: moving what was read
+				// would bring the actor back, key and all.
+				err = store.ErrNotFound
 			case taken:
 				err = store.ErrConflict
 			case segment == "users":
@@ -753,6 +760,9 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			unlock()
 			if errors.Is(err, store.ErrConflict) {
 				writeRenameConflict(w, segment, newName)
+				return
+			} else if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, notFoundMessage(segment, name))
 				return
 			} else if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
