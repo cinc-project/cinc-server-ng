@@ -187,6 +187,10 @@ With the `sqlite3` command installed, this makes a consistent copy:
 sudo sqlite3 /var/lib/cinc-server-ng/cinc.db "VACUUM INTO '/root/cinc-backup.db'"
 ```
 
+The database holds private keys and password hashes. To encrypt those in it and in
+its backups, see "Encrypted credentials" in the [README](../README.md#persistence-and-storage).
+Back up the storage key too, but somewhere else.
+
 ## Upgrading
 
 Back up, then install the newer package the same way as the first. A running

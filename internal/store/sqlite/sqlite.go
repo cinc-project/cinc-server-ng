@@ -493,6 +493,9 @@ var Connector = connector.Connector{
 		}
 		return b, nil
 	},
+	Status: func(ctx context.Context, o connector.Options) (connector.Status, error) {
+		return status(ctx, o.String("path"))
+	},
 }
 
 // isMemory reports whether path designates an in-memory database, whose pages

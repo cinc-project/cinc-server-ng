@@ -69,6 +69,14 @@ then while there are no writes. The server then drops everything it derived from
 the store and calls `Open` again. Run `backendtest.RunShared` if more than one
 process can reach the store.
 
+**Credentials.** The server encrypts the collections `server_keys` and `passwords`
+before they reach a connector, and insists on it unless `Local` is set. Set it only
+if nobody but this host's administrators can read the data.
+
+**Status.** `Connector.Status` describes a store without owning or changing it, and
+fails if there is none. The `storage` commands need it so that a mistyped name does
+not create a new store.
+
 **Optional interfaces** (`ObjectViewer`, `BlobViewer`) may only save copying. The
 conformance suite runs with them hidden as well.
 

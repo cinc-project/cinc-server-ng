@@ -33,6 +33,18 @@ type Connector struct {
 	// waiting is up to the server. An error that waiting may cure is marked by
 	// Unavailable; any other is taken for a mistake that needs an operator.
 	Open func(ctx context.Context, o Options) (Backend, error)
+	// Status describes a store without owning or changing it, for operators. It
+	// returns an error if there is no store.
+	Status func(ctx context.Context, o Options) (Status, error)
+}
+
+// Status is what can be said of a store without opening it.
+type Status struct {
+	InUse  bool   // a process owns it
+	Holder string // which one, if InUse and known
+	// Schema is the version of the store's layout, and KnownSchema the newest
+	// this server knows.
+	Schema, KnownSchema int
 }
 
 // OptionType is the type of an option's value.

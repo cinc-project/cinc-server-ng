@@ -70,13 +70,9 @@ func (f *cliFlags) resolveFor(conn connector.Connector, flags optFlag, db string
 		}
 		return conn.Options[i], true
 	}
-	opts := map[string]string{}
-	for name, value := range flags {
-		if s, ok := spec(name); ok && !s.Public {
-			return fmt.Errorf("--storage-opt %s: a secret on the command line can be read by every user of this host; "+
-				"set %s%s, or --storage-opt %s_file=<file holding it>", name, storageOptEnv, strings.ToUpper(name), name)
-		}
-		opts[name] = value
+	opts, err := flagOptions(conn, flags, "storage-opt", storageOptEnv)
+	if err != nil {
+		return err
 	}
 	// The shorthands count as flags if they were given as flags.
 	shorthand := func(flagName, name, value string) error {
@@ -100,17 +96,7 @@ func (f *cliFlags) resolveFor(conn connector.Connector, flags optFlag, db string
 			return err
 		}
 	}
-	for _, kv := range os.Environ() {
-		k, v, _ := strings.Cut(kv, "=")
-		name, ok := strings.CutPrefix(k, storageOptEnv)
-		if !ok || v == "" {
-			continue
-		}
-		name = strings.ToLower(name)
-		if _, set := opts[name]; !set {
-			opts[name] = v
-		}
-	}
+	addEnvOptions(opts, storageOptEnv)
 	if _, set := opts["path"]; !set && hasPath && db != "" {
 		opts["path"] = db // CINC_SERVER_NG_DB
 	}
@@ -120,4 +106,33 @@ func (f *cliFlags) resolveFor(conn connector.Connector, flags optFlag, db string
 	}
 	f.conn, f.storageOpts, f.storageShown = conn, opts, parsed.Describe()
 	return nil
+}
+
+// flagOptions returns the options given by a repeated flag, refusing secrets.
+func flagOptions(conn connector.Connector, flags optFlag, flagName, envPrefix string) (map[string]string, error) {
+	opts := map[string]string{}
+	for name, value := range flags {
+		i := slices.IndexFunc(conn.Options, func(s connector.OptionSpec) bool { return s.Name == name })
+		if i >= 0 && !conn.Options[i].Public {
+			return nil, fmt.Errorf("--%s %s: a secret on the command line can be read by every user of this host; "+
+				"set %s%s, or --%s %s_file=<file holding it>", flagName, name, envPrefix, strings.ToUpper(name), flagName, name)
+		}
+		opts[name] = value
+	}
+	return opts, nil
+}
+
+// addEnvOptions adds the options that the environment sets and flags do not.
+func addEnvOptions(opts map[string]string, prefix string) {
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		name, ok := strings.CutPrefix(k, prefix)
+		if !ok || v == "" {
+			continue
+		}
+		name = strings.ToLower(name)
+		if _, set := opts[name]; !set {
+			opts[name] = v
+		}
+	}
 }

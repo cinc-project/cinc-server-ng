@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 	"github.com/cinc-project/cinc-server-ng/internal/store/all"
 	"github.com/cinc-project/cinc-server-ng/internal/store/connector"
+	"github.com/cinc-project/cinc-server-ng/internal/store/sealed"
 )
 
 // How long a write and a transaction may take in a store reached over a
@@ -24,9 +26,21 @@ const (
 
 // buildStore opens the store opts names: an injected Backend if there is one,
 // otherwise the one the selected connector opens.
-func buildStore(opts Options) (*store.Store, error) {
+//
+// Its credentials are sealed if there is a storage key. With reset, those that
+// cannot be opened are discarded.
+func buildStore(opts Options, reset bool) (*store.Store, error) {
+	keys, err := opts.storageKeys()
+	if err != nil {
+		return nil, err
+	}
 	if opts.Backend != nil {
-		return store.NewWithBackend(opts.Backend), nil
+		// Whoever made it knows where it keeps things.
+		b, err := seal(opts, opts.Backend, keys, true, reset)
+		if err != nil {
+			return nil, err
+		}
+		return store.NewWithBackend(b), nil
 	}
 	conn, o, err := opts.storage()
 	if err != nil {
@@ -40,9 +54,59 @@ func buildStore(opts Options) (*store.Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open storage %q (%s): %w", conn.Name, o.Describe(), err)
 	}
+	if b, err = seal(opts, b, keys, conn.Local, reset); err != nil {
+		return nil, fmt.Errorf("open storage %q (%s): %w", conn.Name, o.Describe(), err)
+	}
 	st := store.NewWithBackend(b)
 	st.SetLimits(storeLimits(conn))
 	return st, nil
+}
+
+// storageKeys reads the storage key file, or returns nil if there is none.
+func (o *Options) storageKeys() (*sealed.Keys, error) {
+	if o.StorageKeyFile == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(o.StorageKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("read storage key file: %w", err)
+	}
+	return sealed.ParseKeys(raw)
+}
+
+// seal wraps b, just opened, in the encryption of its credentials. It closes b
+// if it fails.
+func seal(opts Options, b store.Backend, keys *sealed.Keys, local, reset bool) (store.Backend, error) {
+	ctx := opts.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s, err := sealed.Open(ctx, b, keys, sealed.Options{
+		Local: local,
+		Reset: reset,
+		Unreadable: func(org, coll, key string, err error) {
+			msg := "a stored credential cannot be used"
+			if reset {
+				msg = "discarded a stored credential; its owner needs a new one"
+			}
+			opts.Logger.Error(msg, "org", org, "collection", coll, "name", key, "error", err)
+		},
+		Exposed: func() {
+			opts.Logger.Warn("the private keys and password hashes in the store are now sealed. They were stored in the clear until now, " +
+				"and may still be read from backups and from unused parts of the database: rotate the superuser's and validators' keys")
+		},
+	})
+	if err == nil {
+		var copying bool
+		if _, copying, err = s.Get(ctx, "", sealed.Collection, copyingKey); err == nil && copying {
+			err = errUnfinishedCopy
+		}
+	}
+	if err != nil {
+		_ = b.Close() // already failing; a close error adds nothing
+		return nil, err
+	}
+	return s, nil
 }
 
 func storeLimits(conn connector.Connector) store.Limits {

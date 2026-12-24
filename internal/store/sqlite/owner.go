@@ -215,3 +215,50 @@ func (b *Backend) begin(ctx context.Context) (*sql.Tx, error) {
 	}
 	return nil, connector.NotApplied(err)
 }
+
+// status describes the database at path, changing nothing.
+func status(ctx context.Context, path string) (connector.Status, error) {
+	st := connector.Status{KnownSchema: migrations[len(migrations)-1].version}
+	file, err := databaseFile(path)
+	if err != nil {
+		return st, err
+	}
+	if file == "" {
+		return st, errors.New("a database in memory has no status")
+	}
+	if _, err := os.Stat(file); err != nil {
+		return st, fmt.Errorf("no database: %w", err)
+	}
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("sqlite", path+sep+"_pragma=busy_timeout(5000)&_pragma=query_only(true)")
+	if err != nil {
+		return st, err
+	}
+	defer func() { _ = db.Close() }() // only read from
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&st.Schema); err != nil {
+		return st, fmt.Errorf("not a cinc-server-ng database: %w", err)
+	}
+	if _, err := os.Stat(file + ".lock"); errors.Is(err, fs.ErrNotExist) {
+		return st, nil // never opened by a version that owns it
+	}
+	f, err := openLockFile(file + ".lock")
+	if err != nil {
+		return st, err
+	}
+	defer func() { _ = f.Close() }() // releases the lock, if this got it
+	switch err := tryLock(f); {
+	case errors.Is(err, errLocked):
+		st.InUse, st.Holder = true, holder(path)
+	case errors.Is(err, errors.ErrUnsupported):
+		// The owner on record is there until it closes the database.
+		var one int
+		st.InUse = db.QueryRowContext(ctx, `SELECT 1 FROM store_owner`).Scan(&one) == nil
+		st.Holder = holder(path)
+	case err != nil:
+		return st, err
+	}
+	return st, nil
+}

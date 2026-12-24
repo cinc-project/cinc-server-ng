@@ -72,6 +72,8 @@ A write error other than `ErrConflict`, `ErrNotFound` or `ErrOrgNotFound` does n
 
 A server owns its store alone. `whileHeld` (`server/held.go`) answers 503 while `store.Held()` is false, on arrival and again before the response starts. SQLite owns with a lock file (keeps a second server out) and a random token that every write transaction checks (`Backend.begin`): any new write path in the connector must go through `coalesce` or `begin`, never straight to `b.db`. `server.Runner` (what the binary uses) binds the port before opening the store and, when the store is lost, discards the whole `Server` and builds a new one, so nothing derived from a store may live in a package-level variable. A plain `server.New`/`Start` does not wait or recover.
 
+Credentials (`server_keys`, `passwords`) are encrypted by `internal/store/sealed`, a `Backend` wrapped around the connector's when there is a storage key. A new collection that holds secrets must be added there (`isSealed`). The global collection `storage` holds the store's own notes (the sealed marker, an unfinished copy) and is not copied.
+
 ## Backend differences the default tests will not catch
 
 Almost every test runs on the memory backend. These differ under `--storage sqlite`:

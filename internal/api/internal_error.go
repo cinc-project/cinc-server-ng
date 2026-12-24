@@ -31,10 +31,7 @@ func (w *causeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // withCauseLogging hands next a writer through which writeError logs.
 func (a *API) withCauseLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		logger := a.logger
-		if logger == nil {
-			logger = slog.Default()
-		}
+		logger := a.log()
 		next.ServeHTTP(&causeWriter{ResponseWriter: w, logger: logger, r: r}, r)
 	})
 }
@@ -51,4 +48,12 @@ func logCause(w http.ResponseWriter, causes []string) {
 		return
 	}
 	cw.logger.Error("internal server error", "method", cw.r.Method, "path", cw.r.URL.Path, "error", causes)
+}
+
+// log returns the logger, or the default one if none was given.
+func (a *API) log() *slog.Logger {
+	if a.logger == nil {
+		return slog.Default()
+	}
+	return a.logger
 }

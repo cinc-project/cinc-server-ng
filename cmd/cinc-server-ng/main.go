@@ -64,6 +64,7 @@ type cliFlags struct {
 	tlsMinVersion   uint16
 	externalURL     string
 	storageWait     time.Duration
+	storageKeyFile  string
 	shutdownDelay   time.Duration
 	shutdownTimeout time.Duration
 	maxRequestSize  int64
@@ -96,6 +97,7 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	storageOpts := optFlag{}
 	fs.Var(storageOpts, "storage-opt", "an option of the --storage in use, as name=value; repeatable. Also CINC_SERVER_NG_STORAGE_OPT_<NAME>, which is the only way to give a secret, other than naming a file that holds it with <name>_file")
 	storageWait := fs.String("storage-wait", envOr("CINC_SERVER_NG_STORAGE_WAIT", "2m"), "how long to wait at startup for a store that another server is using or that cannot be reached, before giving up: a duration, 0 not to wait, or \"forever\" (for a standby)")
+	fs.StringVar(&f.storageKeyFile, "storage-key-file", os.Getenv("CINC_SERVER_NG_STORAGE_KEY_FILE"), "file of keys that encrypt the private keys and password hashes in the store, one per line, each as \"openssl rand -base64 32\" prints it. The first encrypts; the rest only decrypt what an earlier first line encrypted. Once a store has had one it cannot be opened without it: keep it with neither the database nor its backups")
 	db := fs.String("db", os.Getenv("CINC_SERVER_NG_DB"), "sqlite database file path: short for --storage-opt path=<file>")
 	groupCommit := fs.Bool("sqlite-group-commit", true, "short for --storage-opt group_commit=<true|false>")
 	fs.StringVar(&f.statsUser, "stats-user", envOr("CINC_SERVER_NG_STATS_USER", server.DefaultStatsUser), "HTTP Basic user for GET /_stats")
@@ -461,6 +463,8 @@ func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
 		WebUIKey:    webuiKey,
 		Storage:     f.storage,
 		StorageOpts: f.storageOpts,
+
+		StorageKeyFile: f.storageKeyFile,
 
 		StatsUser:     f.statsUser,
 		StatsPassword: f.statsPassword,

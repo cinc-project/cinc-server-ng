@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -965,6 +966,22 @@ func referencedChecksums(org *store.Org) (map[string]bool, error) {
 		}
 	}
 	return refs, nil
+}
+
+// FileChecksums returns the checksums of every cookbook file org has a use for:
+// those its cookbooks and artifacts are made of, and those of open sandboxes. A
+// store cannot list its files, and any other is waiting to be swept.
+func FileChecksums(org *store.Org, now time.Time) ([]string, error) {
+	sums, err := referencedChecksums(org)
+	if err != nil {
+		return nil, err
+	}
+	open, err := openSandboxChecksums(org, now)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(sums, open)
+	return slices.Sorted(maps.Keys(sums)), nil
 }
 
 // requireBlobs reports whether every file manifest m references is in the
