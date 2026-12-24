@@ -18,12 +18,16 @@ import (
 // ACL enforcement is enabled the membership recorded here actually gates
 // requests (see authz_enforce.go).
 
-var defaultGroups = []string{"admins", "billing-admins", "clients", "users", "public_key_read_access"}
+var defaultGroups = []string{"admins", "billing-admins", "clients", "users", publicKeyReadersGroup}
+
+// publicKeyReadersGroup is the group whose members may read the keys of the
+// org's clients and users (classifyOrgKeyRead).
+const publicKeyReadersGroup = "public_key_read_access"
 
 // defaultGroupGroups are the groups erchef's org policy nests in a default
 // group: public_key_read_access holds the users and clients groups.
 var defaultGroupGroups = map[string][]string{
-	"public_key_read_access": {"users", "clients"},
+	publicKeyReadersGroup: {"users", "clients"},
 }
 
 var defaultContainers = []string{
@@ -57,7 +61,34 @@ func seedAuthz(org *store.Org) error {
 			}
 		}
 	}
-	return nil
+	return org.Put(upgradesColl, publicKeyReadersGroup, []byte(`{}`))
+}
+
+// upgradesColl records, in each org, the one-time upgrades that need no
+// longer be made to it. It is for those whose result a user may undo, so that
+// a restart does not bring it back; the others are safe to repeat.
+const upgradesColl = "upgrades"
+
+// UpgradePublicKeyReaders gives an org from before 0.16.0, which has no
+// public_key_read_access group, the one a new org gets: without it nobody but
+// the superuser could read a client's keys. It does so once per org. Deleting
+// the group is how the superuser closes those reads altogether, and a restart
+// must not reopen them.
+func UpgradePublicKeyReaders(org *store.Org) error {
+	if _, done, err := org.Get(upgradesColl, publicKeyReadersGroup); err != nil || done {
+		return err
+	}
+	_, ok, err := org.Get("groups", publicKeyReadersGroup)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if err := org.Put("groups", publicKeyReadersGroup,
+			groupJSON(publicKeyReadersGroup, "", nil, nil, defaultGroupGroups[publicKeyReadersGroup])); err != nil {
+			return err
+		}
+	}
+	return org.Put(upgradesColl, publicKeyReadersGroup, []byte(`{}`))
 }
 
 func (a *API) registerAuthzRoutes(mux *recordingMux) {

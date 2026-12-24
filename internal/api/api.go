@@ -172,6 +172,7 @@ func (a *API) Handler() http.Handler {
 	a.registerActorRoutes(mux, "/", "users", globalScope)
 	a.registerKeyRoutes(mux, "/organizations/{org}/", "clients", orgScope)
 	a.registerKeyRoutes(mux, "/", "users", globalScope)
+	a.registerOrgUserKeyRoutes(mux)
 	a.registerDataBagRoutes(mux)
 	a.registerCookbookRoutes(mux)
 	a.registerCookbookArtifactRoutes(mux)

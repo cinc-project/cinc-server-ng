@@ -337,7 +337,7 @@ type Server struct {
 }
 
 // upgradeOrgACLs brings every org in st to erchef's org ACL policy (see
-// api.UpgradeOrgACLs). It is idempotent and a no-op on a fresh store.
+// api.UpgradeOrgACLs and api.UpgradePublicKeyReaders). It is idempotent and a no-op on a fresh store.
 func upgradeOrgACLs(st *store.Store) error {
 	names, err := st.ListOrgs()
 	if err != nil {
@@ -353,6 +353,9 @@ func upgradeOrgACLs(st *store.Store) error {
 		}
 		if err := api.UpgradeOrgACLs(org); err != nil {
 			return fmt.Errorf("upgrade org %q ACLs: %w", name, err)
+		}
+		if err := api.UpgradePublicKeyReaders(org); err != nil {
+			return fmt.Errorf("upgrade org %q groups: %w", name, err)
 		}
 	}
 	return nil

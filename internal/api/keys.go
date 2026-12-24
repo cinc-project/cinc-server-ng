@@ -151,6 +151,21 @@ func (a *API) registerKeyRoutes(mux *recordingMux, prefix, segment string, scope
 	mux.HandleFunc("DELETE "+base+"/{key}", a.deleteKey(segment, scope))
 }
 
+// registerOrgUserKeyRoutes wires a user's keys as an org sees them. erchef
+// serves them there to read only (oc_chef_wm_keys:allowed_methods), and who may
+// is the org's to say (classifyOrgKeyRead); a user's keys change at /users.
+func (a *API) registerOrgUserKeyRoutes(mux *recordingMux) {
+	scope := func(w http.ResponseWriter, r *http.Request) *store.Org {
+		if a.org(w, r) == nil {
+			return nil
+		}
+		return a.store.Global()
+	}
+	const base = "/organizations/{org}/users/{name}/keys"
+	mux.HandleFunc("GET "+base, a.listKeys("users", scope))
+	mux.HandleFunc("GET "+base+"/{key}", a.getKey("users", scope))
+}
+
 func keysColl(segment, actor string) string { return segment + "_keys:" + actor }
 
 func keysBaseURL(r *http.Request, segment, actor string) string {

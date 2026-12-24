@@ -25,8 +25,17 @@ func TestClassifyActorKeyRoutes(t *testing.T) {
 		{"GET", "/users/bob/keys/default", authzCheck{superuserOnly: true, perm: "read", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
 		{"PUT", "/users/bob/keys/default", authzCheck{superuserOnly: true, perm: "update", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
 		{"DELETE", "/users/bob/keys/default", authzCheck{superuserOnly: true, perm: "delete", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
-		// A client's keys are governed by the client object's own ACL.
-		{"GET", "/organizations/acme/clients/node1/keys", authzCheck{aclType: "clients", aclName: "node1", perm: "read"}},
+		// Reading keys through an org takes membership of its
+		// public_key_read_access group; changing a client's is governed by the
+		// client object's own ACL.
+		{"GET", "/organizations/acme/clients/node1/keys", authzCheck{memberOf: "public_key_read_access", perm: "read",
+			existColl: "clients", existKey: "node1", existMsg: "Cannot load client node1"}},
+		{"HEAD", "/organizations/acme/clients/node1/keys/default", authzCheck{memberOf: "public_key_read_access", perm: "read",
+			existColl: "clients", existKey: "node1", existMsg: "Cannot load client node1"}},
+		{"GET", "/organizations/acme/users/bob/keys", authzCheck{memberOf: "public_key_read_access", perm: "read",
+			existColl: "users", existKey: "bob", existMsg: "Could not find user bob", existGlobal: true}},
+		{"GET", "/organizations/acme/users/bob/keys/default", authzCheck{memberOf: "public_key_read_access", perm: "read",
+			existColl: "users", existKey: "bob", existMsg: "Could not find user bob", existGlobal: true}},
 		{"POST", "/organizations/acme/clients/node1/keys", authzCheck{aclType: "clients", aclName: "node1", perm: "update"}},
 		{"PUT", "/organizations/acme/clients/node1/keys/default", authzCheck{aclType: "clients", aclName: "node1", perm: "update"}},
 		{"DELETE", "/organizations/acme/clients/node1/keys/default", authzCheck{aclType: "clients", aclName: "node1", perm: "update"}},
