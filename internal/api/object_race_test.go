@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,14 +27,14 @@ func (b *interleavingBackend) run(hook *string, coll string) {
 	}
 }
 
-func (b *interleavingBackend) Get(org, coll, key string) ([]byte, bool, error) {
-	v, ok, err := b.Backend.Get(org, coll, key)
+func (b *interleavingBackend) Get(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
+	v, ok, err := b.Backend.Get(ctx, org, coll, key)
 	b.run(&b.afterGet, coll)
 	return v, ok, err
 }
 
-func (b *interleavingBackend) Delete(org, coll, key string) ([]byte, bool, error) {
-	v, ok, err := b.Backend.Delete(org, coll, key)
+func (b *interleavingBackend) Delete(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
+	v, ok, err := b.Backend.Delete(ctx, org, coll, key)
 	b.run(&b.afterDelete, coll)
 	return v, ok, err
 }
@@ -75,7 +76,7 @@ func TestPutDoesNotResurrectADeletedObject(t *testing.T) {
 				t.Fatal(err)
 			}
 			be.other = func(b store.Backend) {
-				if _, ok, err := b.Delete("acme", c.coll, c.key); err != nil || !ok {
+				if _, ok, err := b.Delete(context.Background(), "acme", c.coll, c.key); err != nil || !ok {
 					t.Errorf("concurrent delete: ok=%v err=%v", ok, err)
 				}
 			}
@@ -94,7 +95,7 @@ func TestDeleteLeavesARecreatedObjectItsACL(t *testing.T) {
 	be, org, send := newInterleavedAPI(t)
 	recreate := func(b store.Backend) {
 		for _, w := range [][2]string{{"nodes", "x"}, {"acls", "nodes/x"}} {
-			if err := b.Put("acme", w[0], w[1], []byte(`{"name":"x"}`), store.Stamp{}); err != nil {
+			if err := b.Put(context.Background(), "acme", w[0], w[1], []byte(`{"name":"x"}`), store.Stamp{}); err != nil {
 				t.Error(err)
 			}
 		}
@@ -117,7 +118,7 @@ func TestCreateDataBagKeepsAConcurrentBagsItems(t *testing.T) {
 	items := dataBagItemsColl("bag")
 	create := func(b store.Backend) {
 		for _, w := range [][2]string{{dataBagsColl, "bag"}, {items, "live"}} {
-			if err := b.Put("acme", w[0], w[1], []byte(`{}`), store.Stamp{}); err != nil {
+			if err := b.Put(context.Background(), "acme", w[0], w[1], []byte(`{}`), store.Stamp{}); err != nil {
 				t.Error(err)
 			}
 		}

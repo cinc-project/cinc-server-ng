@@ -1,4 +1,4 @@
-package sqlite
+package store
 
 import "sync"
 
@@ -6,7 +6,7 @@ import "sync"
 // invalidating a dropped organization.
 type blobKey struct{ org, checksum string }
 
-// sharedBlob is one read of a blob, shared by every ViewBlob that overlaps it.
+// sharedBlob is one read of a blob, shared by every BlobView that overlaps it.
 // ready is closed once data/ok/err are set; refs counts the views holding it.
 type sharedBlob struct {
 	ready chan struct{}
@@ -17,11 +17,12 @@ type sharedBlob struct {
 }
 
 // blobShares lets concurrent file-store downloads of one blob share a single
-// copy. A SQLite read of a blob always materializes the whole value, and a
-// download holds it until the client has read it, so without sharing N slow
-// downloads of a large file hold N copies of it. An entry lives only while some
-// view holds it; a write to the blob drops the entry so the next view reads the
-// blob again, while views already holding the old bytes keep them.
+// copy, for a backend that cannot lend its own. A read of a blob materializes
+// the whole value, and a download holds it until the client has read it, so
+// without sharing N slow downloads of a large file hold N copies of it. An
+// entry lives only while some view holds it; a write to the blob drops the
+// entry so the next view reads the blob again, while views already holding the
+// old bytes keep them.
 type blobShares struct {
 	mu sync.Mutex
 	m  map[blobKey]*sharedBlob

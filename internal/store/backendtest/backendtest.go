@@ -1,13 +1,14 @@
-// Package backendtest is the shared conformance suite for store.Backend
-// implementations. Each backend package calls Run from its own test, so the two
-// backends are held to one identical behavioral contract.
+// Package backendtest is the conformance suite for storage connectors. Each
+// connector's tests call Run, so all of them are held to one contract (see
+// package connector).
 package backendtest
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,8 +17,10 @@ import (
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
-// Run exercises the full Backend contract against a fresh backend produced by
-// newBackend for each sub-test.
+// Run tests a connector, with a fresh, empty backend from newBackend for each
+// sub-test: first the Backend contract itself, then the server's store on top
+// of it, both as it is and with its optional interfaces hidden, since those may
+// only make things faster. Run it with -race.
 func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	t.Helper()
 	// seeded is a fresh backend holding the organizations most tests write
@@ -25,7 +28,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	seeded := func(t *testing.T) store.Backend {
 		b := newBackend(t)
 		for _, org := range []string{"acme", "beta", "other"} {
-			if err := b.CreateOrg(org); err != nil {
+			if err := b.CreateOrg(context.Background(), org); err != nil {
 				t.Fatalf("CreateOrg(%q): %v", org, err)
 			}
 		}
@@ -39,18 +42,14 @@ func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	t.Run("UpdateOnlyExisting", func(t *testing.T) { testUpdateOnlyExisting(t, seeded(t)) })
 	t.Run("DeleteSemantics", func(t *testing.T) { testDeleteSemantics(t, seeded(t)) })
 	t.Run("DeleteRace", func(t *testing.T) { testDeleteRace(t, seeded(t)) })
-	t.Run("KeysSorted", func(t *testing.T) { testKeysSorted(t, seeded(t)) })
-	t.Run("CollectionsSorted", func(t *testing.T) { testCollectionsSorted(t, seeded(t)) })
+	t.Run("Keys", func(t *testing.T) { testKeys(t, seeded(t)) })
+	t.Run("Collections", func(t *testing.T) { testCollections(t, seeded(t)) })
 	t.Run("RangeEarlyStop", func(t *testing.T) { testRangeEarlyStop(t, seeded(t)) })
 	t.Run("OrgNamespacing", func(t *testing.T) { testOrgNamespacing(t, seeded(t)) })
 	t.Run("Blobs", func(t *testing.T) { testBlobs(t, seeded(t)) })
-	t.Run("BlobViewShared", func(t *testing.T) { testBlobViewShared(t, seeded(t)) })
-	t.Run("BlobViewColdStart", func(t *testing.T) { testBlobViewColdStart(t, seeded(t)) })
-	t.Run("BlobViewFollowsWrites", func(t *testing.T) { testBlobViewFollowsWrites(t, seeded(t)) })
 	t.Run("OrgLifecycle", func(t *testing.T) { testOrgLifecycle(t, newBackend(t)) })
 	t.Run("DeleteOrgDropsData", func(t *testing.T) { testDeleteOrgDropsData(t, newBackend(t)) })
 	t.Run("DeleteOrgIsolation", func(t *testing.T) { testDeleteOrgIsolation(t, newBackend(t)) })
-	t.Run("SortOrderFidelity", func(t *testing.T) { testSortOrderFidelity(t, newBackend(t)) })
 	t.Run("OpaqueBodies", func(t *testing.T) { testOpaqueBodies(t, seeded(t)) })
 	t.Run("Concurrency", func(t *testing.T) { testConcurrency(t, seeded(t)) })
 	t.Run("TxCommit", func(t *testing.T) { testTxCommit(t, newBackend(t)) })
@@ -72,21 +71,37 @@ func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	t.Run("DeletedOrgRecreatedEmpty", func(t *testing.T) { testDeletedOrgRecreatedEmpty(t, newBackend(t)) })
 	t.Run("TxWriteToMissingOrgRefused", func(t *testing.T) { testTxWriteToMissingOrgRefused(t, newBackend(t)) })
 	t.Run("TxOrgDeletedConcurrently", func(t *testing.T) { testTxOrgDeletedConcurrently(t, seeded(t)) })
+	t.Run("OpaqueKeys", func(t *testing.T) { testOpaqueKeys(t, seeded(t)) })
+	t.Run("RetainedSlices", func(t *testing.T) { testRetainedSlices(t, seeded(t)) })
+	t.Run("ObjectView", func(t *testing.T) { testObjectView(t, seeded(t)) })
+	t.Run("Lifecycle", func(t *testing.T) { testLifecycle(t, seeded(t)) })
+
+	for name, wrap := range map[string]func(store.Backend) store.Backend{
+		"Store":                    func(b store.Backend) store.Backend { return b },
+		"StoreWithoutOptionalAPIs": func(b store.Backend) store.Backend { return struct{ store.Backend }{b} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			runStore(t, func(t *testing.T) *store.Store { return store.NewWithBackend(wrap(seeded(t))) })
+		})
+	}
 }
+
+// inOrder prints names sorted: a backend returns them in any order.
+func inOrder(names []string) string { return fmt.Sprint(slices.Sorted(slices.Values(names))) }
 
 func mustPut(t *testing.T, b store.Backend, org, coll, key, val string) {
 	t.Helper()
-	if err := b.Put(org, coll, key, []byte(val), store.Stamp{}); err != nil {
+	if err := b.Put(context.Background(), org, coll, key, []byte(val), store.Stamp{}); err != nil {
 		t.Fatalf("Put(%q,%q,%q): %v", org, coll, key, err)
 	}
 }
 
 func testObjectRoundTrip(t *testing.T, b store.Backend) {
-	if _, ok, err := b.Get("acme", "nodes", "web"); err != nil || ok {
+	if _, ok, err := b.Get(context.Background(), "acme", "nodes", "web"); err != nil || ok {
 		t.Fatalf("missing Get: ok=%v err=%v", ok, err)
 	}
 	mustPut(t, b, "acme", "nodes", "web", `{"name":"web"}`)
-	got, ok, err := b.Get("acme", "nodes", "web")
+	got, ok, err := b.Get(context.Background(), "acme", "nodes", "web")
 	if err != nil || !ok || string(got) != `{"name":"web"}` {
 		t.Fatalf("Get after Put: got=%q ok=%v err=%v", got, ok, err)
 	}
@@ -94,19 +109,19 @@ func testObjectRoundTrip(t *testing.T, b store.Backend) {
 
 func testCopyIndependence(t *testing.T, b store.Backend) {
 	mustPut(t, b, "acme", "nodes", "web", `{"a":1}`)
-	got, _, _ := b.Get("acme", "nodes", "web")
+	got, _, _ := b.Get(context.Background(), "acme", "nodes", "web")
 	got[0] = 'X' // mutating the returned slice must not affect stored state
-	again, _, _ := b.Get("acme", "nodes", "web")
+	again, _, _ := b.Get(context.Background(), "acme", "nodes", "web")
 	if string(again) != `{"a":1}` {
 		t.Fatalf("stored value mutated via returned slice: %q", again)
 	}
 }
 
 func testCreateConflict(t *testing.T, b store.Backend) {
-	if err := b.Create("acme", "roles", "base", []byte(`{}`), store.Stamp{}); err != nil {
+	if err := b.Create(context.Background(), "acme", "roles", "base", []byte(`{}`), store.Stamp{}); err != nil {
 		t.Fatalf("first Create: %v", err)
 	}
-	if err := b.Create("acme", "roles", "base", []byte(`{}`), store.Stamp{}); err != store.ErrConflict {
+	if err := b.Create(context.Background(), "acme", "roles", "base", []byte(`{}`), store.Stamp{}); err != store.ErrConflict {
 		t.Fatalf("second Create: want ErrConflict, got %v", err)
 	}
 }
@@ -114,17 +129,17 @@ func testCreateConflict(t *testing.T, b store.Backend) {
 // testUpdateOnlyExisting asserts Update replaces an object as Put does, keeping
 // its creation time, but never creates one: inside a transaction too.
 func testUpdateOnlyExisting(t *testing.T, b store.Backend) {
-	inTx := func(fn func(b store.Backend)) {
-		if err := b.Tx(func(tx store.Backend) error { fn(tx); return nil }); err != nil {
+	inTx := func(fn func(b store.Tx)) {
+		if err := b.Tx(context.Background(), func(tx store.Tx) error { fn(tx); return nil }); err != nil {
 			t.Fatalf("Tx: %v", err)
 		}
 	}
-	missing := func(b store.Backend) {
+	missing := func(b store.Tx) {
 		for _, org := range []string{"acme", "nope", ""} {
-			if err := b.Update(org, "nodes", "web", []byte(`{}`), store.Stamp{}); !errors.Is(err, store.ErrNotFound) {
+			if err := b.Update(context.Background(), org, "nodes", "web", []byte(`{}`), store.Stamp{}); !errors.Is(err, store.ErrNotFound) {
 				t.Errorf("Update of a missing object in org %q = %v, want ErrNotFound", org, err)
 			}
-			if _, ok, _ := b.Get(org, "nodes", "web"); ok {
+			if _, ok, _ := b.Get(context.Background(), org, "nodes", "web"); ok {
 				t.Errorf("Update created an object in org %q", org)
 			}
 		}
@@ -132,15 +147,15 @@ func testUpdateOnlyExisting(t *testing.T, b store.Backend) {
 	missing(b)
 	inTx(missing)
 
-	if err := b.Create("acme", "nodes", "web", []byte(`{"v":0}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
+	if err := b.Create(context.Background(), "acme", "nodes", "web", []byte(`{"v":0}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
 		t.Fatal(err)
 	}
-	present := func(val string) func(b store.Backend) {
-		return func(b store.Backend) {
-			if err := b.Update("acme", "nodes", "web", []byte(val), store.Stamp{At: t2, By: "clients/web"}); err != nil {
+	present := func(val string) func(b store.Tx) {
+		return func(b store.Tx) {
+			if err := b.Update(context.Background(), "acme", "nodes", "web", []byte(val), store.Stamp{At: t2, By: "clients/web"}); err != nil {
 				t.Fatalf("Update: %v", err)
 			}
-			if got, _, _ := b.Get("acme", "nodes", "web"); string(got) != val {
+			if got, _, _ := b.Get(context.Background(), "acme", "nodes", "web"); string(got) != val {
 				t.Errorf("after Update = %s, want %s", got, val)
 			}
 			wantMeta(t, mustMeta(t, b, "acme", "nodes", "web"), t1, t2, "clients/web")
@@ -148,55 +163,55 @@ func testUpdateOnlyExisting(t *testing.T, b store.Backend) {
 	}
 	present(`{"v":1}`)(b)
 	inTx(present(`{"v":2}`))
-	if got, _, _ := b.Get("acme", "nodes", "web"); string(got) != `{"v":2}` {
+	if got, _, _ := b.Get(context.Background(), "acme", "nodes", "web"); string(got) != `{"v":2}` {
 		t.Errorf("after the transaction = %s", got)
 	}
 }
 
 func testDeleteSemantics(t *testing.T, b store.Backend) {
-	if _, existed, err := b.Delete("acme", "nodes", "ghost"); err != nil || existed {
+	if _, existed, err := b.Delete(context.Background(), "acme", "nodes", "ghost"); err != nil || existed {
 		t.Fatalf("delete missing: existed=%v err=%v", existed, err)
 	}
 	mustPut(t, b, "acme", "nodes", "web", `{"name":"web"}`)
-	old, existed, err := b.Delete("acme", "nodes", "web")
+	old, existed, err := b.Delete(context.Background(), "acme", "nodes", "web")
 	if err != nil || !existed || string(old) != `{"name":"web"}` {
 		t.Fatalf("delete existing: old=%q existed=%v err=%v", old, existed, err)
 	}
-	if _, ok, _ := b.Get("acme", "nodes", "web"); ok {
+	if _, ok, _ := b.Get(context.Background(), "acme", "nodes", "web"); ok {
 		t.Fatal("value present after delete")
 	}
 }
 
-func testKeysSorted(t *testing.T, b store.Backend) {
+func testKeys(t *testing.T, b store.Backend) {
 	mustPut(t, b, "acme", "nodes", "c", `{}`)
 	mustPut(t, b, "acme", "nodes", "a", `{}`)
 	mustPut(t, b, "acme", "nodes", "b", `{}`)
-	keys, err := b.Keys("acme", "nodes")
+	keys, err := b.Keys(context.Background(), "acme", "nodes")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(keys) != 3 || keys[0] != "a" || keys[1] != "b" || keys[2] != "c" {
-		t.Fatalf("Keys not sorted: %v", keys)
+	if inOrder(keys) != "[a b c]" {
+		t.Fatalf("Keys = %v", keys)
 	}
-	empty, err := b.Keys("acme", "missing")
+	empty, err := b.Keys(context.Background(), "acme", "missing")
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("Keys of empty coll: %v err=%v", empty, err)
 	}
 }
 
-func testCollectionsSorted(t *testing.T, b store.Backend) {
+func testCollections(t *testing.T, b store.Backend) {
 	mustPut(t, b, "acme", "roles", "x", `{}`)
 	mustPut(t, b, "acme", "nodes", "x", `{}`)
 	// A collection emptied by Delete must not be reported.
 	mustPut(t, b, "acme", "envs", "x", `{}`)
-	if _, _, err := b.Delete("acme", "envs", "x"); err != nil {
+	if _, _, err := b.Delete(context.Background(), "acme", "envs", "x"); err != nil {
 		t.Fatal(err)
 	}
-	colls, err := b.Collections("acme")
+	colls, err := b.Collections(context.Background(), "acme")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(colls) != 2 || colls[0] != "nodes" || colls[1] != "roles" {
+	if inOrder(colls) != "[nodes roles]" {
 		t.Fatalf("Collections: %v", colls)
 	}
 }
@@ -206,7 +221,7 @@ func testRangeEarlyStop(t *testing.T, b store.Backend) {
 		mustPut(t, b, "acme", "nodes", k, `{}`)
 	}
 	seen := 0
-	err := b.Range("acme", "nodes", func(key string, raw []byte) bool {
+	err := b.Range(context.Background(), "acme", "nodes", func(key string, raw []byte) bool {
 		seen++
 		return seen < 2 // stop after the second
 	})
@@ -222,81 +237,81 @@ func testOrgNamespacing(t *testing.T, b store.Backend) {
 	mustPut(t, b, "acme", "nodes", "web", `{"org":"acme"}`)
 	mustPut(t, b, "other", "nodes", "web", `{"org":"other"}`)
 	mustPut(t, b, "", "users", "pivotal", `{"global":true}`)
-	a, _, _ := b.Get("acme", "nodes", "web")
-	o, _, _ := b.Get("other", "nodes", "web")
-	g, _, _ := b.Get("", "users", "pivotal")
+	a, _, _ := b.Get(context.Background(), "acme", "nodes", "web")
+	o, _, _ := b.Get(context.Background(), "other", "nodes", "web")
+	g, _, _ := b.Get(context.Background(), "", "users", "pivotal")
 	if string(a) != `{"org":"acme"}` || string(o) != `{"org":"other"}` || string(g) != `{"global":true}` {
 		t.Fatalf("org namespaces leaked: a=%q o=%q g=%q", a, o, g)
 	}
 }
 
 func testBlobs(t *testing.T, b store.Backend) {
-	if ok, err := b.HasBlob("acme", "deadbeef"); err != nil || ok {
+	if ok, err := b.HasBlob(context.Background(), "acme", "deadbeef"); err != nil || ok {
 		t.Fatalf("HasBlob missing: ok=%v err=%v", ok, err)
 	}
-	if err := b.PutBlob("acme", "deadbeef", []byte("filecontent")); err != nil {
+	if err := b.PutBlob(context.Background(), "acme", "deadbeef", []byte("filecontent")); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err := b.Blob("acme", "deadbeef")
+	got, ok, err := b.Blob(context.Background(), "acme", "deadbeef")
 	if err != nil || !ok || string(got) != "filecontent" {
 		t.Fatalf("Blob: got=%q ok=%v err=%v", got, ok, err)
 	}
 	got[0] = 'X'
-	again, _, _ := b.Blob("acme", "deadbeef")
+	again, _, _ := b.Blob(context.Background(), "acme", "deadbeef")
 	if !bytes.Equal(again, []byte("filecontent")) {
 		t.Fatalf("blob mutated via returned slice: %q", again)
 	}
-	if err := b.DeleteBlob("acme", "deadbeef"); err != nil {
+	if err := b.DeleteBlob(context.Background(), "acme", "deadbeef"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := b.HasBlob("acme", "deadbeef"); ok {
+	if ok, _ := b.HasBlob(context.Background(), "acme", "deadbeef"); ok {
 		t.Fatal("blob present after delete")
 	}
 }
 
 func testOrgLifecycle(t *testing.T, b store.Backend) {
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.CreateOrg("acme"); err != store.ErrConflict {
+	if err := b.CreateOrg(context.Background(), "acme"); err != store.ErrConflict {
 		t.Fatalf("CreateOrg conflict: want ErrConflict, got %v", err)
 	}
-	if err := b.CreateOrg("beta"); err != nil {
+	if err := b.CreateOrg(context.Background(), "beta"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := b.HasOrg("acme"); !ok {
+	if ok, _ := b.HasOrg(context.Background(), "acme"); !ok {
 		t.Fatal("HasOrg acme should be true")
 	}
-	if ok, _ := b.HasOrg("nope"); ok {
+	if ok, _ := b.HasOrg(context.Background(), "nope"); ok {
 		t.Fatal("HasOrg nope should be false")
 	}
-	orgs, err := b.ListOrgs()
+	orgs, err := b.ListOrgs(context.Background())
 	if err != nil || len(orgs) != 2 || orgs[0] != "acme" || orgs[1] != "beta" {
 		t.Fatalf("ListOrgs: %v err=%v", orgs, err)
 	}
-	if existed, _ := b.DeleteOrg("acme"); !existed {
+	if existed, _ := b.DeleteOrg(context.Background(), "acme"); !existed {
 		t.Fatal("DeleteOrg acme should report existed")
 	}
-	if existed, _ := b.DeleteOrg("acme"); existed {
+	if existed, _ := b.DeleteOrg(context.Background(), "acme"); existed {
 		t.Fatal("second DeleteOrg acme should report not-existed")
 	}
 }
 
 func testDeleteOrgDropsData(t *testing.T, b store.Backend) {
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
 	mustPut(t, b, "acme", "nodes", "web", `{}`)
-	if err := b.PutBlob("acme", "cafe", []byte("x")); err != nil {
+	if err := b.PutBlob(context.Background(), "acme", "cafe", []byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.DeleteOrg("acme"); err != nil {
+	if _, err := b.DeleteOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := b.Get("acme", "nodes", "web"); ok {
+	if _, ok, _ := b.Get(context.Background(), "acme", "nodes", "web"); ok {
 		t.Fatal("object survived DeleteOrg")
 	}
-	if ok, _ := b.HasBlob("acme", "cafe"); ok {
+	if ok, _ := b.HasBlob(context.Background(), "acme", "cafe"); ok {
 		t.Fatal("blob survived DeleteOrg")
 	}
 }
@@ -304,13 +319,13 @@ func testDeleteOrgDropsData(t *testing.T, b store.Backend) {
 // testCreatePreservesOriginal asserts a conflicting Create does not overwrite the
 // existing value (Create is not an upsert).
 func testCreatePreservesOriginal(t *testing.T, b store.Backend) {
-	if err := b.Create("acme", "roles", "base", []byte(`{"v":1}`), store.Stamp{}); err != nil {
+	if err := b.Create(context.Background(), "acme", "roles", "base", []byte(`{"v":1}`), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Create("acme", "roles", "base", []byte(`{"v":2}`), store.Stamp{}); err != store.ErrConflict {
+	if err := b.Create(context.Background(), "acme", "roles", "base", []byte(`{"v":2}`), store.Stamp{}); err != store.ErrConflict {
 		t.Fatalf("want ErrConflict, got %v", err)
 	}
-	got, _, _ := b.Get("acme", "roles", "base")
+	got, _, _ := b.Get(context.Background(), "acme", "roles", "base")
 	if string(got) != `{"v":1}` {
 		t.Fatalf("conflicting Create overwrote value: %q", got)
 	}
@@ -320,70 +335,20 @@ func testCreatePreservesOriginal(t *testing.T, b store.Backend) {
 // leaves other orgs (and the global space) untouched.
 func testDeleteOrgIsolation(t *testing.T, b store.Backend) {
 	for _, org := range []string{"acme", "beta"} {
-		if err := b.CreateOrg(org); err != nil {
+		if err := b.CreateOrg(context.Background(), org); err != nil {
 			t.Fatal(err)
 		}
 		mustPut(t, b, org, "nodes", "web", `{}`)
 	}
 	mustPut(t, b, "", "users", "pivotal", `{}`) // global space
-	if _, err := b.DeleteOrg("acme"); err != nil {
+	if _, err := b.DeleteOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := b.Get("beta", "nodes", "web"); !ok {
+	if _, ok, _ := b.Get(context.Background(), "beta", "nodes", "web"); !ok {
 		t.Fatal("DeleteOrg(acme) dropped beta's data")
 	}
-	if _, ok, _ := b.Get("", "users", "pivotal"); !ok {
+	if _, ok, _ := b.Get(context.Background(), "", "users", "pivotal"); !ok {
 		t.Fatal("DeleteOrg(acme) dropped the global space")
-	}
-}
-
-// testSortOrderFidelity asserts Keys/Collections/ListOrgs return byte-ascending
-// order (Go sort.Strings), not a case-insensitive or locale collation. This guards
-// the documented risk that a SQL backend's ORDER BY collation diverges from the
-// memory backend's sort.Strings for mixed-case/unicode keys.
-func testSortOrderFidelity(t *testing.T, b store.Backend) {
-	orgNames := []string{"Zorg", "acme", "Beta"}
-	for _, o := range orgNames {
-		if err := b.CreateOrg(o); err != nil {
-			t.Fatal(err)
-		}
-	}
-	keys := []string{"Zebra", "apple", "Banana", "10", "2", "apple2", "_under", "Ähen"}
-	for _, k := range keys {
-		mustPut(t, b, "acme", "nodes", k, `{}`)
-	}
-	want := append([]string(nil), keys...)
-	sort.Strings(want)
-	got, err := b.Keys("acme", "nodes")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("Keys order diverges from sort.Strings:\n got=%v\nwant=%v", got, want)
-	}
-
-	colls := []string{"Roles", "nodes", "Environments", "data_bags"}
-	for _, c := range colls {
-		mustPut(t, b, "Beta", c, "x", `{}`)
-	}
-	wantColls := append([]string(nil), colls...)
-	sort.Strings(wantColls)
-	gotColls, err := b.Collections("Beta")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fmt.Sprint(gotColls) != fmt.Sprint(wantColls) {
-		t.Fatalf("Collections order diverges:\n got=%v\nwant=%v", gotColls, wantColls)
-	}
-
-	wantOrgs := append([]string(nil), orgNames...)
-	sort.Strings(wantOrgs)
-	gotOrgs, err := b.ListOrgs()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fmt.Sprint(gotOrgs) != fmt.Sprint(wantOrgs) {
-		t.Fatalf("ListOrgs order diverges:\n got=%v\nwant=%v", gotOrgs, wantOrgs)
 	}
 }
 
@@ -392,17 +357,17 @@ func testSortOrderFidelity(t *testing.T, b store.Backend) {
 // and blobs.
 func testOpaqueBodies(t *testing.T, b store.Backend) {
 	body := []byte{'{', 0x00, 0xff, 0xfe, 'a', '}'}
-	if err := b.Put("acme", "nodes", "bin", body, store.Stamp{}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "bin", body, store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err := b.Get("acme", "nodes", "bin")
+	got, ok, err := b.Get(context.Background(), "acme", "nodes", "bin")
 	if err != nil || !ok || !bytes.Equal(got, body) {
 		t.Fatalf("object body not preserved: got=%v ok=%v err=%v", got, ok, err)
 	}
-	if err := b.PutBlob("acme", "bincs", body); err != nil {
+	if err := b.PutBlob(context.Background(), "acme", "bincs", body); err != nil {
 		t.Fatal(err)
 	}
-	gotBlob, ok, err := b.Blob("acme", "bincs")
+	gotBlob, ok, err := b.Blob(context.Background(), "acme", "bincs")
 	if err != nil || !ok || !bytes.Equal(gotBlob, body) {
 		t.Fatalf("blob content not preserved: got=%v ok=%v err=%v", gotBlob, ok, err)
 	}
@@ -418,11 +383,11 @@ func testConcurrency(t *testing.T, b store.Backend) {
 		wg.Go(func() {
 			for i := range ops {
 				key := fmt.Sprintf("w%d-k%d", w, i)
-				if err := b.Put("acme", "nodes", key, []byte(`{}`), store.Stamp{}); err != nil {
+				if err := b.Put(context.Background(), "acme", "nodes", key, []byte(`{}`), store.Stamp{}); err != nil {
 					t.Errorf("concurrent Put: %v", err)
 					return
 				}
-				if _, ok, err := b.Get("acme", "nodes", key); err != nil || !ok {
+				if _, ok, err := b.Get(context.Background(), "acme", "nodes", key); err != nil || !ok {
 					t.Errorf("concurrent Get: ok=%v err=%v", ok, err)
 					return
 				}
@@ -433,7 +398,7 @@ func testConcurrency(t *testing.T, b store.Backend) {
 	for range 2 {
 		wg.Go(func() {
 			for range ops {
-				if err := b.Range("acme", "nodes", func(string, []byte) bool { return true }); err != nil {
+				if err := b.Range(context.Background(), "acme", "nodes", func(string, []byte) bool { return true }); err != nil {
 					t.Errorf("concurrent Range: %v", err)
 					return
 				}
@@ -441,7 +406,7 @@ func testConcurrency(t *testing.T, b store.Backend) {
 		})
 	}
 	wg.Wait()
-	keys, err := b.Keys("acme", "nodes")
+	keys, err := b.Keys(context.Background(), "acme", "nodes")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,20 +417,20 @@ func testConcurrency(t *testing.T, b store.Backend) {
 
 // testTxCommit asserts a Tx that returns nil applies all of its writes atomically.
 func testTxCommit(t *testing.T, b store.Backend) {
-	err := b.Tx(func(tx store.Backend) error {
-		if err := tx.CreateOrg("acme"); err != nil {
+	err := b.Tx(context.Background(), func(tx store.Tx) error {
+		if err := tx.CreateOrg(context.Background(), "acme"); err != nil {
 			return err
 		}
-		return tx.Put("acme", "nodes", "web", []byte(`{"v":1}`), store.Stamp{})
+		return tx.Put(context.Background(), "acme", "nodes", "web", []byte(`{"v":1}`), store.Stamp{})
 	})
 	if err != nil {
 		t.Fatalf("Tx commit: %v", err)
 	}
-	got, ok, err := b.Get("acme", "nodes", "web")
+	got, ok, err := b.Get(context.Background(), "acme", "nodes", "web")
 	if err != nil || !ok || string(got) != `{"v":1}` {
 		t.Fatalf("committed write not visible: got=%q ok=%v err=%v", got, ok, err)
 	}
-	if ok, _ := b.HasOrg("acme"); !ok {
+	if ok, _ := b.HasOrg(context.Background(), "acme"); !ok {
 		t.Fatal("committed CreateOrg not visible after Tx")
 	}
 }
@@ -475,11 +440,11 @@ func testTxCommit(t *testing.T, b store.Backend) {
 func testTxRollback(t *testing.T, b store.Backend) {
 	mustPut(t, b, "acme", "nodes", "web", `{"v":1}`)
 	sentinel := errors.New("boom")
-	err := b.Tx(func(tx store.Backend) error {
-		if err := tx.Put("acme", "nodes", "web", []byte(`{"v":2}`), store.Stamp{}); err != nil {
+	err := b.Tx(context.Background(), func(tx store.Tx) error {
+		if err := tx.Put(context.Background(), "acme", "nodes", "web", []byte(`{"v":2}`), store.Stamp{}); err != nil {
 			return err
 		}
-		if err := tx.Put("acme", "roles", "base", []byte(`{}`), store.Stamp{}); err != nil {
+		if err := tx.Put(context.Background(), "acme", "roles", "base", []byte(`{}`), store.Stamp{}); err != nil {
 			return err
 		}
 		return sentinel
@@ -487,22 +452,22 @@ func testTxRollback(t *testing.T, b store.Backend) {
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("Tx should propagate fn's error, got %v", err)
 	}
-	got, _, _ := b.Get("acme", "nodes", "web")
+	got, _, _ := b.Get(context.Background(), "acme", "nodes", "web")
 	if string(got) != `{"v":1}` {
 		t.Fatalf("rolled-back overwrite leaked: %q", got)
 	}
-	if _, ok, _ := b.Get("acme", "roles", "base"); ok {
+	if _, ok, _ := b.Get(context.Background(), "acme", "roles", "base"); ok {
 		t.Fatal("rolled-back create leaked")
 	}
 }
 
 // testTxReadsOwnWrites asserts reads inside a Tx observe that Tx's prior writes.
 func testTxReadsOwnWrites(t *testing.T, b store.Backend) {
-	err := b.Tx(func(tx store.Backend) error {
-		if err := tx.Put("acme", "nodes", "web", []byte(`{"v":1}`), store.Stamp{}); err != nil {
+	err := b.Tx(context.Background(), func(tx store.Tx) error {
+		if err := tx.Put(context.Background(), "acme", "nodes", "web", []byte(`{"v":1}`), store.Stamp{}); err != nil {
 			return err
 		}
-		got, ok, err := tx.Get("acme", "nodes", "web")
+		got, ok, err := tx.Get(context.Background(), "acme", "nodes", "web")
 		if err != nil {
 			return err
 		}
@@ -521,9 +486,9 @@ var (
 	t2 = time.Date(2026, 11, 12, 2, 7, 41, 0, time.UTC)
 )
 
-func mustMeta(t *testing.T, b store.Backend, org, coll, key string) store.Meta {
+func mustMeta(t *testing.T, b store.Tx, org, coll, key string) store.Meta {
 	t.Helper()
-	m, ok, err := b.Meta(org, coll, key)
+	m, ok, err := b.Meta(context.Background(), org, coll, key)
 	if err != nil || !ok {
 		t.Fatalf("Meta(%q,%q,%q): ok=%v err=%v", org, coll, key, ok, err)
 	}
@@ -541,15 +506,15 @@ func wantMeta(t *testing.T, got store.Meta, created, updated time.Time, by strin
 // testMetaCreateStamps asserts Create records the stamp as both the creation and
 // the last update, and that an object never written has no metadata.
 func testMetaCreateStamps(t *testing.T, b store.Backend) {
-	if _, ok, err := b.Meta("acme", "nodes", "web"); err != nil || ok {
+	if _, ok, err := b.Meta(context.Background(), "acme", "nodes", "web"); err != nil || ok {
 		t.Fatalf("Meta of a missing object: ok=%v err=%v", ok, err)
 	}
-	if err := b.Create("acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
+	if err := b.Create(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
 		t.Fatal(err)
 	}
 	wantMeta(t, mustMeta(t, b, "acme", "nodes", "web"), t1, t1, "users/alice")
 	// A conflicting Create changes nothing, metadata included.
-	if err := b.Create("acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t2, By: "users/bob"}); !errors.Is(err, store.ErrConflict) {
+	if err := b.Create(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t2, By: "users/bob"}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("second Create: %v", err)
 	}
 	wantMeta(t, mustMeta(t, b, "acme", "nodes", "web"), t1, t1, "users/alice")
@@ -558,11 +523,11 @@ func testMetaCreateStamps(t *testing.T, b store.Backend) {
 // testMetaPutKeepsCreated asserts Put of a new object stamps both times, and Put
 // over an existing one moves only the update time and actor.
 func testMetaPutKeepsCreated(t *testing.T, b store.Backend) {
-	if err := b.Put("acme", "roles", "base", []byte(`{"v":1}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
+	if err := b.Put(context.Background(), "acme", "roles", "base", []byte(`{"v":1}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
 		t.Fatal(err)
 	}
 	wantMeta(t, mustMeta(t, b, "acme", "roles", "base"), t1, t1, "users/alice")
-	if err := b.Put("acme", "roles", "base", []byte(`{"v":2}`), store.Stamp{At: t2, By: "clients/web01"}); err != nil {
+	if err := b.Put(context.Background(), "acme", "roles", "base", []byte(`{"v":2}`), store.Stamp{At: t2, By: "clients/web01"}); err != nil {
 		t.Fatal(err)
 	}
 	wantMeta(t, mustMeta(t, b, "acme", "roles", "base"), t1, t2, "clients/web01")
@@ -571,16 +536,16 @@ func testMetaPutKeepsCreated(t *testing.T, b store.Backend) {
 // testMetaDeleteForgets asserts deleting an object drops its metadata, so a
 // recreated object starts afresh.
 func testMetaDeleteForgets(t *testing.T, b store.Backend) {
-	if err := b.Put("acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := b.Delete("acme", "nodes", "web"); err != nil {
+	if _, _, err := b.Delete(context.Background(), "acme", "nodes", "web"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := b.Meta("acme", "nodes", "web"); err != nil || ok {
+	if _, ok, err := b.Meta(context.Background(), "acme", "nodes", "web"); err != nil || ok {
 		t.Fatalf("Meta after Delete: ok=%v err=%v", ok, err)
 	}
-	if err := b.Create("acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t2, By: "users/bob"}); err != nil {
+	if err := b.Create(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t2, By: "users/bob"}); err != nil {
 		t.Fatal(err)
 	}
 	wantMeta(t, mustMeta(t, b, "acme", "nodes", "web"), t2, t2, "users/bob")
@@ -590,21 +555,21 @@ func testMetaDeleteForgets(t *testing.T, b store.Backend) {
 // body (an import carrying times from another server), and refuses a missing
 // object.
 func testMetaSet(t *testing.T, b store.Backend) {
-	if err := b.SetMeta("acme", "nodes", "web", store.Meta{CreatedAt: t1}); !errors.Is(err, store.ErrNotFound) {
+	if err := b.SetMeta(context.Background(), "acme", "nodes", "web", store.Meta{CreatedAt: t1}); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("SetMeta of a missing object: %v, want ErrNotFound", err)
 	}
-	if err := b.Put("acme", "nodes", "web", []byte(`{"v":1}`), store.Stamp{At: t2, By: "users/pivotal"}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{"v":1}`), store.Stamp{At: t2, By: "users/pivotal"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.SetMeta("acme", "nodes", "web", store.Meta{CreatedAt: t1, UpdatedAt: t1, UpdatedBy: "users/alice"}); err != nil {
+	if err := b.SetMeta(context.Background(), "acme", "nodes", "web", store.Meta{CreatedAt: t1, UpdatedAt: t1, UpdatedBy: "users/alice"}); err != nil {
 		t.Fatal(err)
 	}
 	wantMeta(t, mustMeta(t, b, "acme", "nodes", "web"), t1, t1, "users/alice")
-	if got, _, _ := b.Get("acme", "nodes", "web"); string(got) != `{"v":1}` {
+	if got, _, _ := b.Get(context.Background(), "acme", "nodes", "web"); string(got) != `{"v":1}` {
 		t.Fatalf("SetMeta changed the body: %q", got)
 	}
 	// Unknown times are kept as unknown.
-	if err := b.SetMeta("acme", "nodes", "web", store.Meta{}); err != nil {
+	if err := b.SetMeta(context.Background(), "acme", "nodes", "web", store.Meta{}); err != nil {
 		t.Fatal(err)
 	}
 	wantMeta(t, mustMeta(t, b, "acme", "nodes", "web"), time.Time{}, time.Time{}, "")
@@ -613,12 +578,12 @@ func testMetaSet(t *testing.T, b store.Backend) {
 // testMetaTxRollback asserts a rolled-back transaction discards metadata changes
 // along with the body.
 func testMetaTxRollback(t *testing.T, b store.Backend) {
-	if err := b.Put("acme", "nodes", "web", []byte(`{"v":1}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{"v":1}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
 		t.Fatal(err)
 	}
 	sentinel := errors.New("boom")
-	err := b.Tx(func(tx store.Backend) error {
-		if err := tx.Put("acme", "nodes", "web", []byte(`{"v":2}`), store.Stamp{At: t2, By: "users/bob"}); err != nil {
+	err := b.Tx(context.Background(), func(tx store.Tx) error {
+		if err := tx.Put(context.Background(), "acme", "nodes", "web", []byte(`{"v":2}`), store.Stamp{At: t2, By: "users/bob"}); err != nil {
 			return err
 		}
 		return sentinel
@@ -631,16 +596,16 @@ func testMetaTxRollback(t *testing.T, b store.Backend) {
 
 // testMetaDeleteOrg asserts dropping an org drops its objects' metadata.
 func testMetaDeleteOrg(t *testing.T, b store.Backend) {
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Put("acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t1}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{At: t1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.DeleteOrg("acme"); err != nil {
+	if _, err := b.DeleteOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := b.Meta("acme", "nodes", "web"); err != nil || ok {
+	if _, ok, err := b.Meta(context.Background(), "acme", "nodes", "web"); err != nil || ok {
 		t.Fatalf("Meta after DeleteOrg: ok=%v err=%v", ok, err)
 	}
 }
@@ -650,7 +615,7 @@ func testMetaDeleteOrg(t *testing.T, b store.Backend) {
 func testDeleteRace(t *testing.T, b store.Backend) {
 	const rounds, deleters = 100, 4
 	for i := range rounds {
-		if err := b.Put("acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
+		if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
 			t.Fatal(err)
 		}
 		var removed atomic.Int32
@@ -661,7 +626,7 @@ func testDeleteRace(t *testing.T, b store.Backend) {
 			go func() {
 				defer wg.Done()
 				<-start
-				old, existed, err := b.Delete("acme", "nodes", "web")
+				old, existed, err := b.Delete(context.Background(), "acme", "nodes", "web")
 				switch {
 				case err != nil:
 					t.Errorf("Delete: %v", err)
@@ -697,7 +662,7 @@ func testCreateAll(t *testing.T, b store.Backend) {
 	want := func(key, val string) {
 		t.Helper()
 		for _, w := range writes(key, val) {
-			got, ok, err := b.Get("acme", w.Collection, key)
+			got, ok, err := b.Get(context.Background(), "acme", w.Collection, key)
 			if err != nil || ok != (val != "") || string(got) != val {
 				t.Errorf("%s/%s = %q, %v, %v; want %q", w.Collection, key, got, ok, err, val)
 			}
@@ -705,27 +670,27 @@ func testCreateAll(t *testing.T, b store.Backend) {
 	}
 
 	// The rest replace what is there, as Put does; the first may not.
-	if err := b.Put("acme", "acls", "web", []byte("stale"), store.Stamp{}); err != nil {
+	if err := b.Put(context.Background(), "acme", "acls", "web", []byte("stale"), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.CreateAll("acme", writes("web", "1"), at); err != nil {
+	if err := b.CreateAll(context.Background(), "acme", writes("web", "1"), at); err != nil {
 		t.Fatal(err)
 	}
 	want("web", "1")
-	if md, ok, err := b.Meta("acme", "rows", "web"); err != nil || !ok || md.UpdatedBy != at.By || !md.UpdatedAt.Equal(at.At) {
+	if md, ok, err := b.Meta(context.Background(), "acme", "rows", "web"); err != nil || !ok || md.UpdatedBy != at.By || !md.UpdatedAt.Equal(at.At) {
 		t.Errorf("Meta = %+v, %v, %v", md, ok, err)
 	}
-	if err := b.CreateAll("acme", writes("web", "2"), at); !errors.Is(err, store.ErrConflict) {
+	if err := b.CreateAll(context.Background(), "acme", writes("web", "2"), at); !errors.Is(err, store.ErrConflict) {
 		t.Errorf("CreateAll of an existing key = %v, want ErrConflict", err)
 	}
 	want("web", "1")
-	if err := b.CreateAll("nope", writes("web", "1"), at); !errors.Is(err, store.ErrOrgNotFound) {
+	if err := b.CreateAll(context.Background(), "nope", writes("web", "1"), at); !errors.Is(err, store.ErrOrgNotFound) {
 		t.Errorf("CreateAll in a missing org = %v, want ErrOrgNotFound", err)
 	}
 
 	boom := errors.New("boom")
-	if err := b.Tx(func(tx store.Backend) error {
-		if err := tx.CreateAll("acme", writes("db", "1"), at); err != nil {
+	if err := b.Tx(context.Background(), func(tx store.Tx) error {
+		if err := tx.CreateAll(context.Background(), "acme", writes("db", "1"), at); err != nil {
 			return err
 		}
 		return boom
@@ -733,7 +698,7 @@ func testCreateAll(t *testing.T, b store.Backend) {
 		t.Fatal(err)
 	}
 	want("db", "")
-	if err := b.Tx(func(tx store.Backend) error { return tx.CreateAll("acme", writes("db", "1"), at) }); err != nil {
+	if err := b.Tx(context.Background(), func(tx store.Tx) error { return tx.CreateAll(context.Background(), "acme", writes("db", "1"), at) }); err != nil {
 		t.Fatal(err)
 	}
 	want("db", "1")
@@ -746,7 +711,7 @@ func testCreateAll(t *testing.T, b store.Backend) {
 		go func() {
 			defer wg.Done()
 			val := fmt.Sprint("racer", i)
-			switch err := b.CreateAll("acme", writes("race", val), at); {
+			switch err := b.CreateAll(context.Background(), "acme", writes("race", val), at); {
 			case err == nil:
 				won.Store(val)
 			case !errors.Is(err, store.ErrConflict):

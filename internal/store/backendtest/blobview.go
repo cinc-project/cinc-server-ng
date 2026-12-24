@@ -7,28 +7,28 @@ import (
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
-// blobViewer returns b as a store.BlobViewer, failing the test if it is not
-// one: every backend must serve a file-store download without handing each
-// request a copy of its own.
-func blobViewer(t *testing.T, b store.Backend) store.BlobViewer {
+func viewBlob(t *testing.T, s *store.Store, org, sum string) ([]byte, func(), bool) {
 	t.Helper()
-	v, ok := b.(store.BlobViewer)
-	if !ok {
-		t.Fatalf("%T does not implement store.BlobViewer", b)
-	}
-	return v
-}
-
-func viewBlob(t *testing.T, v store.BlobViewer, org, sum string) ([]byte, func(), bool) {
-	t.Helper()
-	data, release, ok, err := v.ViewBlob(org, sum)
+	data, release, ok, err := view(s, org, sum)
 	if err != nil {
-		t.Fatalf("ViewBlob(%q, %q): %v", org, sum, err)
+		t.Fatalf("BlobView(%q, %q): %v", org, sum, err)
 	}
 	if release == nil {
-		t.Fatalf("ViewBlob(%q, %q) returned a nil release", org, sum)
+		t.Fatalf("BlobView(%q, %q) returned a nil release", org, sum)
 	}
 	return data, release, ok
+}
+
+func org(s *store.Store, name string) *store.Org {
+	o, ok, err := s.Org(name)
+	if err != nil || !ok {
+		panic("no org " + name)
+	}
+	return o
+}
+
+func view(s *store.Store, name, sum string) ([]byte, func(), bool, error) {
+	return org(s, name).BlobView(sum)
 }
 
 func sameArray(a, b []byte) bool {
@@ -37,21 +37,20 @@ func sameArray(a, b []byte) bool {
 
 // testBlobViewShared pins that concurrent views of one blob share a single
 // copy, so N downloads of a large file hold it in memory once, not N times.
-func testBlobViewShared(t *testing.T, b store.Backend) {
-	v := blobViewer(t, b)
-	if _, release, ok := viewBlob(t, v, "acme", "big"); ok {
-		t.Fatal("ViewBlob of a missing blob reported ok")
+func testBlobViewShared(t *testing.T, s *store.Store) {
+	if _, release, ok := viewBlob(t, s, "acme", "big"); ok {
+		t.Fatal("BlobView of a missing blob reported ok")
 	} else {
 		release()
 	}
-	if err := b.PutBlob("acme", "big", []byte("file content")); err != nil {
+	if err := org(s, "acme").PutBlob("big", []byte("file content")); err != nil {
 		t.Fatal(err)
 	}
 
 	const n = 8
 	views := make([][]byte, n)
 	releases := make([]func(), n)
-	first, firstRelease, ok := viewBlob(t, v, "acme", "big")
+	first, firstRelease, ok := viewBlob(t, s, "acme", "big")
 	if !ok || string(first) != "file content" {
 		t.Fatalf("ViewBlob = %q, ok=%v", first, ok)
 	}
@@ -60,7 +59,7 @@ func testBlobViewShared(t *testing.T, b store.Backend) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			data, release, _, err := v.ViewBlob("acme", "big")
+			data, release, _, err := view(s, "acme", "big")
 			if err != nil {
 				t.Error(err)
 				return
@@ -87,9 +86,8 @@ func testBlobViewShared(t *testing.T, b store.Backend) {
 
 // testBlobViewColdStart pins that views racing to read a blob nobody holds
 // yet still end up with one copy between them.
-func testBlobViewColdStart(t *testing.T, b store.Backend) {
-	v := blobViewer(t, b)
-	if err := b.PutBlob("acme", "cold", []byte("file content")); err != nil {
+func testBlobViewColdStart(t *testing.T, s *store.Store) {
+	if err := org(s, "acme").PutBlob("cold", []byte("file content")); err != nil {
 		t.Fatal(err)
 	}
 	const n = 8
@@ -102,7 +100,7 @@ func testBlobViewColdStart(t *testing.T, b store.Backend) {
 		go func() {
 			defer wg.Done()
 			<-start
-			data, release, _, err := v.ViewBlob("acme", "cold")
+			data, release, _, err := view(s, "acme", "cold")
 			if err != nil {
 				t.Error(err)
 				return
@@ -130,57 +128,56 @@ func testBlobViewColdStart(t *testing.T, b store.Backend) {
 // testBlobViewFollowsWrites pins that a view held across a write does not
 // keep serving what the write replaced: a later view sees the overwrite, the
 // delete, or the dropped organization, while the held view keeps its bytes.
-func testBlobViewFollowsWrites(t *testing.T, b store.Backend) {
-	v := blobViewer(t, b)
-	if err := b.PutBlob("acme", "c", []byte("one")); err != nil {
+func testBlobViewFollowsWrites(t *testing.T, s *store.Store) {
+	if err := org(s, "acme").PutBlob("c", []byte("one")); err != nil {
 		t.Fatal(err)
 	}
-	held, release, _ := viewBlob(t, v, "acme", "c")
+	held, release, _ := viewBlob(t, s, "acme", "c")
 	defer release()
 
-	if err := b.PutBlob("acme", "c", []byte("two")); err != nil {
+	if err := org(s, "acme").PutBlob("c", []byte("two")); err != nil {
 		t.Fatal(err)
 	}
-	// Held across the transaction below, so a shared read of "two" is live
-	// when the transaction overwrites it.
-	two, releaseTwo, ok := viewBlob(t, v, "acme", "c")
+	// Held across the write below, so a shared read of "two" is live when it is
+	// overwritten.
+	two, releaseTwo, ok := viewBlob(t, s, "acme", "c")
 	defer releaseTwo()
 	if !ok || string(two) != "two" {
 		t.Fatalf("view after overwrite = %q, ok=%v; want \"two\"", two, ok)
 	}
 
-	if err := b.Tx(func(tx store.Backend) error { return tx.PutBlob("acme", "c", []byte("three")) }); err != nil {
+	if err := org(s, "acme").PutBlob("c", []byte("three")); err != nil {
 		t.Fatal(err)
 	}
-	if got, rel, ok := viewBlob(t, v, "acme", "c"); !ok || string(got) != "three" {
-		t.Fatalf("view after a transaction's overwrite = %q, ok=%v; want \"three\"", got, ok)
+	if got, rel, ok := viewBlob(t, s, "acme", "c"); !ok || string(got) != "three" {
+		t.Fatalf("view after a second overwrite = %q, ok=%v; want \"three\"", got, ok)
 	} else {
 		rel()
 	}
 
-	held2, release2, _ := viewBlob(t, v, "acme", "c")
+	held2, release2, _ := viewBlob(t, s, "acme", "c")
 	defer release2()
-	if err := b.DeleteBlob("acme", "c"); err != nil {
+	if err := org(s, "acme").DeleteBlob("c"); err != nil {
 		t.Fatal(err)
 	}
-	if _, rel, ok := viewBlob(t, v, "acme", "c"); ok {
+	if _, rel, ok := viewBlob(t, s, "acme", "c"); ok {
 		t.Fatal("view after DeleteBlob reported ok")
 	} else {
 		rel()
 	}
 
-	if err := b.PutBlob("acme", "d", []byte("four")); err != nil {
+	if err := org(s, "acme").PutBlob("d", []byte("four")); err != nil {
 		t.Fatal(err)
 	}
-	held3, release3, _ := viewBlob(t, v, "acme", "d")
+	held3, release3, _ := viewBlob(t, s, "acme", "d")
 	defer release3()
-	if _, err := b.DeleteOrg("acme"); err != nil {
+	if _, err := s.DeleteOrg("acme"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.CreateOrg("acme"); err != nil {
+	if _, err := s.CreateOrg("acme"); err != nil {
 		t.Fatal(err)
 	}
-	if _, rel, ok := viewBlob(t, v, "acme", "d"); ok {
+	if _, rel, ok := viewBlob(t, s, "acme", "d"); ok {
 		t.Fatal("view after DeleteOrg reported ok")
 	} else {
 		rel()

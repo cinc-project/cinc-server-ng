@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -201,7 +202,7 @@ INSERT INTO objects(org,collection,key,body) VALUES('acme','nodes','web','{}');`
 		t.Fatal(err)
 	}
 	defer b.Close()
-	m, ok, err := b.Meta("acme", "nodes", "web")
+	m, ok, err := b.Meta(context.Background(), "acme", "nodes", "web")
 	if err != nil || !ok {
 		t.Fatalf("Meta: ok=%v err=%v", ok, err)
 	}
@@ -209,10 +210,10 @@ INSERT INTO objects(org,collection,key,body) VALUES('acme','nodes','web','{}');`
 		t.Fatalf("meta of a pre-existing row = %+v, want unknown", m)
 	}
 	at := time.Date(2026, 11, 12, 2, 7, 41, 0, time.UTC)
-	if err := b.Put("acme", "nodes", "web", []byte(`{"v":2}`), store.Stamp{At: at, By: "users/alice"}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{"v":2}`), store.Stamp{At: at, By: "users/alice"}); err != nil {
 		t.Fatal(err)
 	}
-	m, _, _ = b.Meta("acme", "nodes", "web")
+	m, _, _ = b.Meta(context.Background(), "acme", "nodes", "web")
 	if !m.CreatedAt.IsZero() || !m.UpdatedAt.Equal(at) || m.UpdatedBy != "users/alice" {
 		t.Fatalf("meta after an update = %+v, want unknown creation, updated %v by users/alice", m, at)
 	}

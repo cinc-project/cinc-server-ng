@@ -3,6 +3,7 @@
 package sqlite_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -41,10 +42,10 @@ func TestOpenCreatesOwnerOnlyFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.Close() })
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Put("acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{db, db + "-wal", db + "-shm"} {
@@ -63,10 +64,10 @@ func TestOpenTightensExistingFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Put("acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.Close(); err != nil {
@@ -87,7 +88,7 @@ func TestOpenTightensExistingFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b2.Close() })
-	if err := b2.Put("acme", "nodes", "db", []byte(`{"n":2}`), store.Stamp{}); err != nil {
+	if err := b2.Put(context.Background(), "acme", "nodes", "db", []byte(`{"n":2}`), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{db, db + "-wal", db + "-shm"} {
@@ -129,7 +130,7 @@ func TestOpenSecuresFileOfPathWithQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.Close() })
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{db, db + "-wal", db + "-shm"} {

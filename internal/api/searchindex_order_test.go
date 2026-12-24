@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -18,8 +19,8 @@ type lateBackend struct {
 }
 
 // Update is what a PUT of a node writes with.
-func (b *lateBackend) Update(org, coll, key string, val []byte, st store.Stamp) error {
-	err := b.Backend.Update(org, coll, key, val, st)
+func (b *lateBackend) Update(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
+	err := b.Backend.Update(ctx, org, coll, key, val, st)
 	if coll == "nodes" && strings.Contains(string(val), `"old"`) {
 		close(b.reached)
 		<-b.release

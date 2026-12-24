@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -101,7 +102,7 @@ func TestTxCreateRaceIsAConflict(t *testing.T) {
 
 type notApplied struct{ store.Backend }
 
-func (notApplied) Put(string, string, string, []byte, store.Stamp) error {
+func (notApplied) Put(context.Context, string, string, string, []byte, store.Stamp) error {
 	return store.NotApplied(errors.New("disk full"))
 }
 

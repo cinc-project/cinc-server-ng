@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/cinc-project/cinc-server-ng/internal/api"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
+	"github.com/cinc-project/cinc-server-ng/internal/store/backendtest"
 	"github.com/cinc-project/cinc-server-ng/internal/store/sqlite"
 )
 
@@ -121,15 +123,15 @@ func TestRestartAfterRecreatingABootstrappedOrg(t *testing.T) {
 // failingKeyStore fails to store a validator key, in and out of transactions.
 type failingKeyStore struct{ store.Backend }
 
-func (f failingKeyStore) Put(org, coll, key string, val []byte, st store.Stamp) error {
+func (f failingKeyStore) Put(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
 	if coll == api.ServerKeysCollection && key != serverKeyAdmin {
 		return errors.New("disk full")
 	}
-	return f.Backend.Put(org, coll, key, val, st)
+	return f.Backend.Put(ctx, org, coll, key, val, st)
 }
 
-func (f failingKeyStore) Tx(fn func(tx store.Backend) error) error {
-	return f.Backend.Tx(func(tx store.Backend) error { return fn(failingKeyStore{tx}) })
+func (f failingKeyStore) Tx(ctx context.Context, fn func(tx store.Tx) error) error {
+	return f.Backend.Tx(ctx, func(tx store.Tx) error { return fn(failingKeyStore{backendtest.AsBackend(tx)}) })
 }
 
 // A bootstrap that fails between creating an org and storing its validator

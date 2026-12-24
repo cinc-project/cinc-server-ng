@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -20,19 +21,19 @@ type lossyBackend struct {
 	lost, unreadable bool
 }
 
-func (l *lossyBackend) Delete(org, coll, key string) ([]byte, bool, error) {
-	old, existed, err := l.Backend.Delete(org, coll, key)
+func (l *lossyBackend) Delete(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
+	old, existed, err := l.Backend.Delete(ctx, org, coll, key)
 	if err != nil || !l.lost || coll != l.coll {
 		return old, existed, err
 	}
 	return nil, false, errLost
 }
 
-func (l *lossyBackend) Keys(org, coll string) ([]string, error) {
+func (l *lossyBackend) Keys(ctx context.Context, org, coll string) ([]string, error) {
 	if l.unreadable {
 		return nil, errLost
 	}
-	return l.Backend.Keys(org, coll)
+	return l.Backend.Keys(ctx, org, coll)
 }
 
 // A member whose removal from a group was stored but reported as failed must
@@ -100,7 +101,7 @@ func TestUserNamesReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Stored behind the set's back.
-	if err := b.Put("", "users", "bob", []byte(`{}`), store.Stamp{}); err != nil {
+	if err := b.Put(context.Background(), "", "users", "bob", []byte(`{}`), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if u.has("bob") {

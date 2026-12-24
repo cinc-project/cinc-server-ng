@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,14 +25,14 @@ type stallingUserGet struct {
 	armed    atomic.Bool
 }
 
-func (b *stallingUserGet) Get(org, coll, key string) ([]byte, bool, error) {
+func (b *stallingUserGet) Get(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	if b.armed.Load() && org == "" && coll == "users" && key == b.user {
 		b.once.Do(func() {
 			close(b.entered)
 			<-b.released
 		})
 	}
-	return b.Backend.Get(org, coll, key)
+	return b.Backend.Get(ctx, org, coll, key)
 }
 
 // A group PUT holds the membership lock exclusively while it resolves the

@@ -1,10 +1,11 @@
-package store
+package memory
 
 import (
 	"bytes"
-	"errors"
+	"context"
 	"maps"
-	"sort"
+
+	"github.com/cinc-project/cinc-server-ng/internal/store/connector"
 )
 
 // memTx is a memory-backend transaction: its writes go to an overlay that
@@ -20,11 +21,9 @@ import (
 // A memTx belongs to the goroutine running the transaction's fn; it is not
 // safe for concurrent use.
 type memTx struct {
-	m *memoryBackend
+	m *Backend
 	// objs holds the transaction's object writes, org -> coll -> key.
 	objs map[string]map[string]map[string]*txObj
-	// blobs holds its blob writes, org -> checksum.
-	blobs map[string]map[string]*txBlob
 	// orgs records each org whose existence the transaction set.
 	orgs map[string]bool
 	// dropped names the orgs the transaction deleted: the backend's objects
@@ -53,25 +52,17 @@ type objRef struct{ org, coll, key string }
 // txObj is one object as the transaction left it.
 type txObj struct {
 	val     []byte
-	md      Meta
+	md      connector.Meta
 	deleted bool
 	// metaOnly marks a SetMeta of an object the transaction did not write:
 	// the body is still the backend's, and only md is the transaction's.
 	metaOnly bool
 }
 
-type txBlob struct {
-	data    []byte
-	deleted bool
-}
-
-var errNestedTx = errors.New("store: nested transaction")
-
-func newMemTx(m *memoryBackend) *memTx {
+func newMemTx(m *Backend) *memTx {
 	return &memTx{
 		m:       m,
 		objs:    map[string]map[string]map[string]*txObj{},
-		blobs:   map[string]map[string]*txBlob{},
 		orgs:    map[string]bool{},
 		dropped: map[string]bool{},
 		seen:    map[objRef]seenObj{},
@@ -100,9 +91,9 @@ func (t *memTx) record(org, coll, key string, e *txObj) {
 
 // base reads org/coll/key from the backend as the transaction sees it: absent
 // if the transaction dropped the org.
-func (t *memTx) base(org, coll, key string) ([]byte, Meta, bool) {
+func (t *memTx) base(org, coll, key string) ([]byte, connector.Meta, bool) {
 	if t.dropped[org] {
-		return nil, Meta{}, false
+		return nil, connector.Meta{}, false
 	}
 	t.m.mu.RLock()
 	v, ok := t.m.data[org][coll][key]
@@ -110,7 +101,7 @@ func (t *memTx) base(org, coll, key string) ([]byte, Meta, bool) {
 	t.m.mu.RUnlock()
 	t.see(objRef{org, coll, key}, v, ok)
 	if !ok {
-		return nil, Meta{}, false
+		return nil, connector.Meta{}, false
 	}
 	return v, md, true
 }
@@ -125,13 +116,13 @@ func (t *memTx) see(r objRef, val []byte, ok bool) {
 
 // lookup returns org/coll/key as the transaction sees it. The value is shared:
 // callers that hand it out clone it.
-func (t *memTx) lookup(org, coll, key string) ([]byte, Meta, bool) {
+func (t *memTx) lookup(org, coll, key string) ([]byte, connector.Meta, bool) {
 	e := t.entry(org, coll, key)
 	switch {
 	case e == nil:
 		return t.base(org, coll, key)
 	case e.deleted:
-		return nil, Meta{}, false
+		return nil, connector.Meta{}, false
 	case e.metaOnly:
 		v, _, ok := t.base(org, coll, key)
 		return v, e.md, ok
@@ -139,7 +130,7 @@ func (t *memTx) lookup(org, coll, key string) ([]byte, Meta, bool) {
 	return e.val, e.md, true
 }
 
-func (t *memTx) Get(org, coll, key string) ([]byte, bool, error) {
+func (t *memTx) Get(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	v, _, ok := t.lookup(org, coll, key)
 	if !ok {
 		return nil, false, nil
@@ -147,17 +138,17 @@ func (t *memTx) Get(org, coll, key string) ([]byte, bool, error) {
 	return clone(v), true, nil
 }
 
-// view lends the value for Org.View, as memoryBackend.view does: neither the
+// ViewObject lends the value for Org.View, as Backend.ViewObject does: neither the
 // backend's values nor the overlay's are ever written in place.
-func (t *memTx) view(org, coll, key string) ([]byte, bool, error) {
+func (t *memTx) ViewObject(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	v, _, ok := t.lookup(org, coll, key)
 	return v, ok, nil
 }
 
 // set records val as the transaction's write of org/coll/key, keeping the
 // creation time of an object that exists.
-func (t *memTx) set(org, coll, key string, val []byte, st Stamp) {
-	md := Meta{CreatedAt: st.At, UpdatedAt: st.At, UpdatedBy: st.By}
+func (t *memTx) set(org, coll, key string, val []byte, st connector.Stamp) {
+	md := connector.Meta{CreatedAt: st.At, UpdatedAt: st.At, UpdatedBy: st.By}
 	if _, old, ok := t.lookup(org, coll, key); ok {
 		md.CreatedAt = old.CreatedAt
 	}
@@ -170,31 +161,31 @@ func (t *memTx) exists(org string) bool {
 	if org == "" {
 		return true
 	}
-	ok, _ := t.HasOrg(org)
+	ok, _ := t.HasOrg(context.Background(), org)
 	return ok
 }
 
-func (t *memTx) Put(org, coll, key string, val []byte, st Stamp) error {
+func (t *memTx) Put(ctx context.Context, org, coll, key string, val []byte, st connector.Stamp) error {
 	if !t.exists(org) {
-		return ErrOrgNotFound
+		return connector.ErrOrgNotFound
 	}
 	t.set(org, coll, key, val, st)
 	return nil
 }
 
-func (t *memTx) Create(org, coll, key string, val []byte, st Stamp) error {
+func (t *memTx) Create(ctx context.Context, org, coll, key string, val []byte, st connector.Stamp) error {
 	if !t.exists(org) {
-		return ErrOrgNotFound
+		return connector.ErrOrgNotFound
 	}
 	if _, _, ok := t.lookup(org, coll, key); ok {
-		return ErrConflict
+		return connector.ErrConflict
 	}
 	t.set(org, coll, key, val, st)
 	return nil
 }
 
-func (t *memTx) CreateAll(org string, writes []Write, st Stamp) error {
-	if err := t.Create(org, writes[0].Collection, writes[0].Key, writes[0].Value, st); err != nil {
+func (t *memTx) CreateAll(ctx context.Context, org string, writes []connector.Write, st connector.Stamp) error {
+	if err := t.Create(ctx, org, writes[0].Collection, writes[0].Key, writes[0].Value, st); err != nil {
 		return err
 	}
 	for _, w := range writes[1:] {
@@ -203,15 +194,15 @@ func (t *memTx) CreateAll(org string, writes []Write, st Stamp) error {
 	return nil
 }
 
-func (t *memTx) Update(org, coll, key string, val []byte, st Stamp) error {
+func (t *memTx) Update(ctx context.Context, org, coll, key string, val []byte, st connector.Stamp) error {
 	if _, _, ok := t.lookup(org, coll, key); !ok {
-		return ErrNotFound
+		return connector.ErrNotFound
 	}
 	t.set(org, coll, key, val, st)
 	return nil
 }
 
-func (t *memTx) Delete(org, coll, key string) ([]byte, bool, error) {
+func (t *memTx) Delete(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	v, _, ok := t.lookup(org, coll, key)
 	if !ok {
 		return nil, false, nil
@@ -220,22 +211,22 @@ func (t *memTx) Delete(org, coll, key string) ([]byte, bool, error) {
 	return clone(v), true, nil
 }
 
-func (t *memTx) Meta(org, coll, key string) (Meta, bool, error) {
+func (t *memTx) Meta(ctx context.Context, org, coll, key string) (connector.Meta, bool, error) {
 	_, md, ok := t.lookup(org, coll, key)
 	return md, ok, nil
 }
 
-func (t *memTx) SetMeta(org, coll, key string, md Meta) error {
+func (t *memTx) SetMeta(ctx context.Context, org, coll, key string, md connector.Meta) error {
 	e := t.entry(org, coll, key)
 	switch {
 	case e != nil && e.deleted:
-		return ErrNotFound
+		return connector.ErrNotFound
 	case e != nil:
 		e.md = md
 		return nil
 	}
 	if _, _, ok := t.base(org, coll, key); !ok {
-		return ErrNotFound
+		return connector.ErrNotFound
 	}
 	t.record(org, coll, key, &txObj{md: md, metaOnly: true})
 	return nil
@@ -268,17 +259,16 @@ func (t *memTx) visible(org, coll string) map[string][]byte {
 	return out
 }
 
-func (t *memTx) Keys(org, coll string) ([]string, error) {
+func (t *memTx) Keys(ctx context.Context, org, coll string) ([]string, error) {
 	vis := t.visible(org, coll)
 	keys := make([]string, 0, len(vis))
 	for k := range vis {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
 	return keys, nil
 }
 
-func (t *memTx) Range(org, coll string, fn func(key string, raw []byte) bool) error {
+func (t *memTx) Range(ctx context.Context, org, coll string, fn func(key string, raw []byte) bool) error {
 	for k, v := range t.visible(org, coll) {
 		if !fn(k, v) {
 			return nil
@@ -287,7 +277,7 @@ func (t *memTx) Range(org, coll string, fn func(key string, raw []byte) bool) er
 	return nil
 }
 
-func (t *memTx) Collections(org string) ([]string, error) {
+func (t *memTx) Collections(ctx context.Context, org string) ([]string, error) {
 	names := map[string]bool{}
 	if !t.dropped[org] {
 		t.m.mu.RLock()
@@ -305,66 +295,19 @@ func (t *memTx) Collections(org string) ([]string, error) {
 			colls = append(colls, c)
 		}
 	}
-	sort.Strings(colls)
 	return colls, nil
 }
 
-func (t *memTx) blob(org, checksum string) ([]byte, bool) {
-	if b := t.blobs[org][checksum]; b != nil {
-		return b.data, !b.deleted
-	}
-	if t.dropped[org] {
-		return nil, false
-	}
-	t.m.mu.RLock()
-	defer t.m.mu.RUnlock()
-	v, ok := t.m.blobs[org][checksum]
-	return v, ok
-}
-
-func (t *memTx) recordBlob(org, checksum string, b *txBlob) {
-	if t.blobs[org] == nil {
-		t.blobs[org] = map[string]*txBlob{}
-	}
-	t.blobs[org][checksum] = b
-}
-
-func (t *memTx) PutBlob(org, checksum string, data []byte) error {
-	if !t.exists(org) {
-		return ErrOrgNotFound
-	}
-	t.recordBlob(org, checksum, &txBlob{data: clone(data)})
-	return nil
-}
-
-func (t *memTx) Blob(org, checksum string) ([]byte, bool, error) {
-	v, ok := t.blob(org, checksum)
-	if !ok {
-		return nil, false, nil
-	}
-	return clone(v), true, nil
-}
-
-func (t *memTx) HasBlob(org, checksum string) (bool, error) {
-	_, ok := t.blob(org, checksum)
-	return ok, nil
-}
-
-func (t *memTx) DeleteBlob(org, checksum string) error {
-	t.recordBlob(org, checksum, &txBlob{deleted: true})
-	return nil
-}
-
-func (t *memTx) HasOrg(name string) (bool, error) {
+func (t *memTx) HasOrg(ctx context.Context, name string) (bool, error) {
 	if v, ok := t.orgs[name]; ok {
 		return v, nil
 	}
-	return t.m.HasOrg(name)
+	return t.m.HasOrg(ctx, name)
 }
 
-func (t *memTx) CreateOrg(name string) error {
-	if ok, _ := t.HasOrg(name); ok {
-		return ErrConflict
+func (t *memTx) CreateOrg(ctx context.Context, name string) error {
+	if ok, _ := t.HasOrg(ctx, name); ok {
+		return connector.ErrConflict
 	}
 	// An org the transaction dropped existed when it began: recreating it
 	// conflicts with nobody. Otherwise another writer may create it first.
@@ -378,18 +321,17 @@ func (t *memTx) CreateOrg(name string) error {
 	return nil
 }
 
-func (t *memTx) DeleteOrg(name string) (bool, error) {
-	if ok, _ := t.HasOrg(name); !ok {
+func (t *memTx) DeleteOrg(ctx context.Context, name string) (bool, error) {
+	if ok, _ := t.HasOrg(ctx, name); !ok {
 		return false, nil
 	}
 	t.orgs[name] = false
 	t.dropped[name] = true
 	delete(t.objs, name)
-	delete(t.blobs, name)
 	return true, nil
 }
 
-func (t *memTx) ListOrgs() ([]string, error) {
+func (t *memTx) ListOrgs(ctx context.Context) ([]string, error) {
 	t.m.mu.RLock()
 	set := maps.Clone(t.m.orgs)
 	t.m.mu.RUnlock()
@@ -404,14 +346,11 @@ func (t *memTx) ListOrgs() ([]string, error) {
 	for n := range set {
 		names = append(names, n)
 	}
-	sort.Strings(names)
 	return names, nil
 }
 
-func (t *memTx) Tx(func(tx Backend) error) error { return errNestedTx }
-
 // orgsRemain reports ErrOrgNotFound if an org the transaction stores an
-// object or blob into will not exist once it commits: one it did not create,
+// object into will not exist once it commits: one it did not create,
 // which another writer deleted while it was open. Committing would leave the
 // writes under a name that is no org, for one created later to inherit.
 // Caller holds the backend's write lock.
@@ -429,22 +368,13 @@ func (t *memTx) orgsRemain() error {
 		for _, keys := range colls {
 			for _, e := range keys {
 				if !e.deleted && !e.metaOnly && !ok(org) {
-					return ErrOrgNotFound
+					return connector.ErrOrgNotFound
 				}
-			}
-		}
-	}
-	for org, sums := range t.blobs {
-		for _, b := range sums {
-			if !b.deleted && !ok(org) {
-				return ErrOrgNotFound
 			}
 		}
 	}
 	return nil
 }
-
-func (t *memTx) Close() error { return nil }
 
 // commit applies the overlay to the backend under its write lock. It fails
 // with ErrRetry, applying nothing, if another writer has meanwhile changed
@@ -458,7 +388,7 @@ func (t *memTx) commit() error {
 	defer m.mu.Unlock()
 	for _, name := range t.createdOrgs {
 		if t.orgs[name] && m.orgs[name] {
-			return ErrRetry
+			return connector.ErrRetry
 		}
 	}
 	if err := t.orgsRemain(); err != nil {
@@ -473,7 +403,7 @@ func (t *memTx) commit() error {
 				was, read := t.seen[objRef{org, coll, key}]
 				now, ok := m.data[org][coll][key]
 				if !read || was.ok != ok || !bytes.Equal(was.val, now) {
-					return ErrRetry
+					return connector.ErrRetry
 				}
 			}
 		}
@@ -505,18 +435,6 @@ func (t *memTx) commit() error {
 					m.store(org, coll, key, e.val, e.md)
 				}
 			}
-		}
-	}
-	for org, sums := range t.blobs {
-		for sum, b := range sums {
-			if b.deleted {
-				delete(m.blobs[org], sum)
-				continue
-			}
-			if m.blobs[org] == nil {
-				m.blobs[org] = map[string][]byte{}
-			}
-			m.blobs[org][sum] = b.data
 		}
 	}
 	return nil

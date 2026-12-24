@@ -4,7 +4,7 @@
 // stores them (see internal/chefjson), so documents round-trip as they do
 // through erchef.
 //
-// Store and Org are a thin facade over a pluggable Backend (see backend.go): the
+// Store and Org are a thin facade over a pluggable Backend (see package connector): the
 // facade owns the canonical-JSON/copy semantics and the org-handle ergonomics,
 // while the Backend persists opaque bytes. New defaults to the in-memory backend
 // (the ephemeral "zero" experience); a durable backend (e.g. SQLite) is supplied
@@ -16,63 +16,43 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cinc-project/cinc-server-ng/internal/store/connector"
 )
 
-var (
-	// ErrConflict is returned by Create when the key already exists.
-	ErrConflict = errors.New("store: already exists")
-	// ErrNotFound is returned when a requested object does not exist.
-	ErrNotFound = errors.New("store: not found")
-	// ErrOrgNotFound is returned by a write into an organization that does
-	// not exist (or no longer does).
-	ErrOrgNotFound = errors.New("store: organization not found")
-	// ErrRetry is returned by a transaction that lost a race with another
-	// writer and stored nothing. Running it again may succeed, which Store.Tx
-	// does a few times before passing it on. It is not ErrConflict: nothing
-	// says the name the caller wanted is taken.
-	ErrRetry = errors.New("store: another writer changed the same data; try again")
-	// ErrNotApplied marks a failed write that certainly stored nothing (see
-	// NotApplied).
-	ErrNotApplied = errors.New("store: not applied")
-)
+// ErrKeyTooLong is returned by a write that would create an object whose
+// organization, collection and key total more than MaxKeyBytes.
+var ErrKeyTooLong = connector.NotApplied(errors.New("store: name too long"))
 
-// NotApplied returns err marked as ErrNotApplied, for a backend that knows a
-// write it failed was not stored. Its text is err's own.
-func NotApplied(err error) error {
-	if err == nil {
-		return nil
-	}
-	return &notApplied{err}
-}
+// MaxKeyBytes bounds organization, collection and key together. Databases
+// limit what an index entry can hold (PostgreSQL to about a third of an 8 KB
+// page), and the answer must not depend on which one is in use.
+const MaxKeyBytes = 2048
 
-type notApplied struct{ cause error }
+func keyTooLong(org, coll, key string) bool { return len(org)+len(coll)+len(key) > MaxKeyBytes }
 
-func (e *notApplied) Error() string        { return e.cause.Error() }
-func (e *notApplied) Unwrap() error        { return e.cause }
-func (e *notApplied) Is(target error) bool { return target == ErrNotApplied }
-
-// refused reports whether err, from a write, says the backend stored nothing
-// by the write's own rules. After any other error the outcome is unknown: a
-// commit can land and its answer still be lost. Assuming it did not would
-// leave the derived indexes wrong for good, and for group membership that
-// means a removed member keeps what the group grants.
-func refused(err error) bool {
-	for _, r := range []error{ErrConflict, ErrNotFound, ErrOrgNotFound, ErrRetry, ErrNotApplied} {
-		if errors.Is(err, r) {
-			return true
-		}
-	}
-	return false
-}
+// errBlobInTx reports a programming error: blobs are no part of a transaction,
+// so that a store may keep them elsewhere.
+var errBlobInTx = errors.New("store: blobs cannot be read or written in a transaction")
 
 // Store holds every organization's data plus a global space for server-level
 // objects (users and organization metadata) that live outside any org. It is a
 // facade over a Backend.
 type Store struct {
+	// backend is nil on a transaction's view, which reaches the store only
+	// through objs. Otherwise they are the same.
 	backend Backend
+	objs    connector.Tx
+	// ctx is the context of the store's operations (see WithContext), and
+	// limits bounds its writes.
+	ctx    context.Context
+	limits Limits
+	// blobs shares reads of a backend that cannot lend its blobs.
+	blobs *blobShares
 	// groupsGens holds, per organization, a counter that advances whenever
 	// that organization's "groups" collection is written. The authorization
 	// layer caches a reverse index of group membership per organization and
@@ -104,8 +84,11 @@ type Store struct {
 	now func() time.Time
 	// gate orders writes against TxExclusive (see writeGate). It is nil on a
 	// transaction's view, whose writes are covered by the transaction's hold.
-	gate *sync.RWMutex
+	gate *writeGate
 }
+
+// Limits bounds how long a write may take. Zero means no limit.
+type Limits struct{ Write, Tx time.Duration }
 
 // The write gate.
 //
@@ -119,6 +102,38 @@ type Store struct {
 // it exclusively: inside it, every committed write has been observed and no
 // other write can commit. Observers run inside the shared hold, so they must
 // not write to the store, which they never may anyway.
+//
+// TxExclusiveIn holds off only the writes that could reach one organization:
+// the organization's own and every transaction, which might write to any. A
+// slow one then does not stop the other organizations' nodes checking in.
+type writeGate struct {
+	// all is held exclusively by TxExclusive and shared by every other write.
+	all sync.RWMutex
+	// txs is held exclusively by TxExclusiveIn and shared by Tx.
+	txs  sync.RWMutex
+	orgs sync.Map // org name -> *sync.RWMutex, held exclusively by TxExclusiveIn
+}
+
+// The locks are always taken in the order all, txs, org.
+
+func (g *writeGate) org(name string) *sync.RWMutex {
+	if l, ok := g.orgs.Load(name); ok {
+		return l.(*sync.RWMutex)
+	}
+	l, _ := g.orgs.LoadOrStore(name, new(sync.RWMutex))
+	return l.(*sync.RWMutex)
+}
+
+// write admits one write into org, until the returned func is called. A nil
+// gate, on a transaction's view, admits everything.
+func (g *writeGate) write(l *sync.RWMutex) (done func()) {
+	if g == nil {
+		return func() {}
+	}
+	g.all.RLock()
+	l.RLock()
+	return func() { l.RUnlock(); g.all.RUnlock() }
+}
 
 // Counts tallies store operations since start.
 type Counts struct {
@@ -140,10 +155,22 @@ func New() *Store {
 // backend such as SQLite.
 func NewWithBackend(b Backend) *Store {
 	return &Store{
-		backend: b, groupsGens: &genTable{m: map[string]*atomic.Uint64{}},
+		backend: b, objs: b, ctx: context.Background(), blobs: newBlobShares(), groupsGens: &genTable{m: map[string]*atomic.Uint64{}},
 		watch: &watchers{}, order: newWriteOrder(), counts: &Counts{}, now: time.Now,
-		gate: new(sync.RWMutex),
+		gate: new(writeGate),
 	}
+}
+
+// SetLimits bounds the store's writes. It must be called before the store is
+// shared.
+func (s *Store) SetLimits(l Limits) { s.limits = l }
+
+// WithContext returns a view of the store whose operations run under ctx (see
+// Org.WithContext).
+func (s *Store) WithContext(ctx context.Context) *Store {
+	cp := *s
+	cp.ctx = ctx
+	return &cp
 }
 
 // SetClock sets the clock every write is stamped with (see Meta). The server
@@ -153,21 +180,24 @@ func (s *Store) SetClock(now func() time.Time) { s.now = now }
 
 // org returns a handle on the named org (or the global space for "").
 func (s *Store) org(name string) *Org {
-	return &Org{backend: s.backend, name: name, groupsGen: s.groupsGens.get(name), txGroups: s.txGroups, watch: s.watch, order: s.order, pending: s.pending, counts: s.counts, now: s.now, gate: s.gate}
+	var orgGate *sync.RWMutex
+	if s.gate != nil {
+		orgGate = s.gate.org(name)
+	}
+	return &Org{backend: s.backend, objs: s.objs, ctx: s.ctx, limits: s.limits, blobs: s.blobs, orgGate: orgGate, name: name, groupsGen: s.groupsGens.get(name), txGroups: s.txGroups, watch: s.watch, order: s.order, pending: s.pending, counts: s.counts, now: s.now, gate: s.gate}
 }
 
 // Backend returns the underlying Backend, for callers (e.g. the server) that need
 // to close it or pass it to a transaction.
 func (s *Store) Backend() Backend { return s.backend }
 
-// Ping checks the backend is reachable (see Pinger). A backend with nothing to
-// check reports nil.
-func (s *Store) Ping(ctx context.Context) error {
-	if p, ok := s.backend.(Pinger); ok {
-		return p.Ping(ctx)
-	}
-	return nil
-}
+// Ping checks the backend is reachable.
+func (s *Store) Ping(ctx context.Context) error { return s.backend.Ping(ctx) }
+
+// Held reports whether this process still owns the store, and Lost returns a
+// channel closed once it no longer does (see connector.Backend).
+func (s *Store) Held() bool            { return s.backend.Held() }
+func (s *Store) Lost() <-chan struct{} { return s.backend.Lost() }
 
 // Close releases the underlying backend's resources (e.g. the SQLite handle).
 func (s *Store) Close() error { return s.backend.Close() }
@@ -185,18 +215,49 @@ func (s *Store) Global() *Org {
 // the backend discards any such rows, and derived indexes are told to drop
 // anything they hold for it, with the same org-wide event a deletion sends.
 func (s *Store) CreateOrg(name string) (*Org, error) {
-	if s.gate != nil {
-		s.gate.RLock()
-		defer s.gate.RUnlock()
+	if keyTooLong(name, "", "") {
+		return nil, ErrKeyTooLong
 	}
-	err := s.backend.CreateOrg(name)
-	if err == nil || !refused(err) {
+	defer s.gateOrg(name)()
+	ctx, cancel := writeContext(s.ctx, s.limits.Tx)
+	defer cancel()
+	err := s.objs.CreateOrg(ctx, name)
+	s.blobs.forget(blobKey{org: name})
+	if err == nil || !connector.Refused(err) {
 		s.reportOrg(name)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return s.org(name), nil
+}
+
+// gateOrg admits a write into the named org (see writeGate).
+func (s *Store) gateOrg(name string) (done func()) {
+	if s.gate == nil {
+		return func() {}
+	}
+	return s.gate.write(s.gate.org(name))
+}
+
+// writeContext is the context of a write made under ctx: it carries ctx's
+// values but not its end, because a client that hangs up must not be able to
+// abandon a write halfway, and ends after limit if that is not zero.
+func writeContext(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	ctx = context.WithoutCancel(ctx)
+	if limit == 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, limit)
+}
+
+// sorted sorts names by byte, which a connector need not: a database may
+// collate them some other way.
+func sorted(names []string) []string {
+	if !slices.IsSorted(names) {
+		slices.Sort(names)
+	}
+	return names
 }
 
 // reportOrg reports an org dropped or created, or that may have been.
@@ -211,7 +272,7 @@ func (s *Store) reportOrg(name string) {
 
 // Org returns the named organization and whether it exists.
 func (s *Store) Org(name string) (*Org, bool, error) {
-	ok, err := s.backend.HasOrg(name)
+	ok, err := s.objs.HasOrg(s.ctx, name)
 	if err != nil {
 		return nil, false, err
 	}
@@ -223,12 +284,12 @@ func (s *Store) Org(name string) (*Org, bool, error) {
 
 // DeleteOrg removes an organization, reporting whether it existed.
 func (s *Store) DeleteOrg(name string) (bool, error) {
-	if s.gate != nil {
-		s.gate.RLock()
-		defer s.gate.RUnlock()
-	}
-	existed, err := s.backend.DeleteOrg(name)
-	if (err == nil && existed) || (err != nil && !refused(err)) {
+	defer s.gateOrg(name)()
+	ctx, cancel := writeContext(s.ctx, s.limits.Tx)
+	defer cancel()
+	existed, err := s.objs.DeleteOrg(ctx, name)
+	s.blobs.forget(blobKey{org: name})
+	if (err == nil && existed) || (err != nil && !connector.Refused(err)) {
 		// Derived indexes must discard everything they hold for this org, or a
 		// name that is deleted and recreated would inherit the old contents.
 		s.reportOrg(name)
@@ -238,7 +299,8 @@ func (s *Store) DeleteOrg(name string) (bool, error) {
 
 // ListOrgs returns the organization names in sorted order.
 func (s *Store) ListOrgs() ([]string, error) {
-	return s.backend.ListOrgs()
+	names, err := s.objs.ListOrgs(s.ctx)
+	return sorted(names), err
 }
 
 // Tx runs fn as a single atomic transaction over the store: every write fn makes
@@ -253,8 +315,10 @@ func (s *Store) ListOrgs() ([]string, error) {
 // it reads through tx, and set, not accumulate, anything it leaves outside.
 func (s *Store) Tx(fn func(tx *Store) error) error {
 	if s.gate != nil {
-		s.gate.RLock()
-		defer s.gate.RUnlock()
+		s.gate.all.RLock()
+		defer s.gate.all.RUnlock()
+		s.gate.txs.RLock()
+		defer s.gate.txs.RUnlock()
 	}
 	return s.tx(fn)
 }
@@ -265,8 +329,24 @@ func (s *Store) Tx(fn func(tx *Store) error) error {
 // any handle but its own transaction's, which would wait on itself.
 func (s *Store) TxExclusive(fn func(tx *Store) error) error {
 	if s.gate != nil {
-		s.gate.Lock()
-		defer s.gate.Unlock()
+		s.gate.all.Lock()
+		defer s.gate.all.Unlock()
+	}
+	return s.tx(fn)
+}
+
+// TxExclusiveIn is TxExclusive for a transaction that writes only into the
+// named org ("" for the global space) and needs only that org's writes held off
+// and observed. Other orgs go on writing.
+func (s *Store) TxExclusiveIn(org string, fn func(tx *Store) error) error {
+	if s.gate != nil {
+		s.gate.all.RLock()
+		defer s.gate.all.RUnlock()
+		s.gate.txs.Lock()
+		defer s.gate.txs.Unlock()
+		l := s.gate.org(org)
+		l.Lock()
+		defer l.Unlock()
 	}
 	return s.tx(fn)
 }
@@ -303,16 +383,27 @@ func (s *Store) txOnce(fn func(tx *Store) error) error {
 	// ran is set once fn has asked for a commit. An error before that rolled
 	// the transaction back; one after is the commit's, which may have landed.
 	ran := false
-	err := s.backend.Tx(func(b Backend) error {
-		err := fn(&Store{backend: b, groupsGens: s.groupsGens, txGroups: wroteGroups, watch: s.watch, order: s.order, pending: pending, counts: s.counts, now: s.now})
+	if s.backend == nil {
+		return errors.New("store: nested transaction")
+	}
+	ctx, cancel := writeContext(s.ctx, s.limits.Tx)
+	defer cancel()
+	err := s.backend.Tx(ctx, func(tx connector.Tx) error {
+		// Its operations need no limit of their own: ctx bounds them all.
+		err := fn(&Store{objs: tx, ctx: ctx, blobs: s.blobs, groupsGens: s.groupsGens, txGroups: wroteGroups, watch: s.watch, order: s.order, pending: pending, counts: s.counts, now: s.now})
 		ran = err == nil
 		return err
 	})
 	for _, name := range wroteGroups.names() {
 		s.groupsGens.get(name).Add(1)
 	}
-	if err == nil || (ran && !refused(err)) {
-		pending.flush(err != nil, s.backend, s.watch)
+	if err == nil || (ran && !connector.Refused(err)) {
+		// A download that began before the commit may have shared a blob of an
+		// org the transaction dropped.
+		for _, name := range pending.resets() {
+			s.blobs.forget(blobKey{org: name})
+		}
+		pending.flush(s.ctx, err != nil, s.backend, s.watch)
 	}
 	return err
 }
@@ -364,7 +455,12 @@ func (s *orgSet) names() []string {
 // Org is a handle to a single organization's collection of objects. The empty
 // name addresses the global space (see Store.Global).
 type Org struct {
+	// backend is nil on a transaction's view (see Store).
 	backend   Backend
+	objs      connector.Tx
+	ctx       context.Context
+	limits    Limits
+	blobs     *blobShares
 	name      string
 	groupsGen *atomic.Uint64
 	txGroups  *orgSet
@@ -379,8 +475,21 @@ type Org struct {
 	now func() time.Time
 	by  string
 	// gate is the store's write gate, or nil on a transaction's view.
-	gate *sync.RWMutex
+	gate    *writeGate
+	orgGate *sync.RWMutex
 }
+
+// WithContext returns a handle on the same org whose operations run under ctx.
+// Reads end early if it does. Writes take only its values: they are bounded by
+// the store's own limits (see SetLimits).
+func (o *Org) WithContext(ctx context.Context) *Org {
+	cp := *o
+	cp.ctx = ctx
+	return &cp
+}
+
+// Context returns the handle's context.
+func (o *Org) Context() context.Context { return o.ctx }
 
 // As returns a handle on the same org whose writes record actor (such as
 // "users/alice" or "clients/web01") as the one who made them.
@@ -404,7 +513,7 @@ func (o *Org) Meta(coll, key string) (Meta, bool, error) {
 	if o.counts != nil {
 		o.counts.Reads.Add(1)
 	}
-	return o.backend.Meta(o.name, coll, key)
+	return o.objs.Meta(o.ctx, o.name, coll, key)
 }
 
 // SetMeta replaces the metadata of the object at coll/key, for importers that
@@ -414,7 +523,9 @@ func (o *Org) SetMeta(coll, key string, m Meta) error {
 	if o.counts != nil {
 		o.counts.Writes.Add(1)
 	}
-	return o.backend.SetMeta(o.name, coll, key, m)
+	ctx, cancel := writeContext(o.ctx, o.limits.Write)
+	defer cancel()
+	return o.objs.SetMeta(ctx, o.name, coll, key, m)
 }
 
 // write makes one backend write of coll/key, storing val or deleting, and
@@ -422,7 +533,9 @@ func (o *Org) SetMeta(coll, key string, m Meta) error {
 // if it is to the groups collection. fn does the write and returns whether it
 // changed anything. A write that fails without being refused is reported as
 // one that may have been stored.
-func (o *Org) write(coll, key string, val []byte, deleted bool, fn func() (changed bool, err error)) error {
+func (o *Org) write(coll, key string, val []byte, deleted bool, fn func(ctx context.Context) (changed bool, err error)) error {
+	ctx, cancel := writeContext(o.ctx, o.limits.Write)
+	defer cancel()
 	var t ticket
 	if o.pending != nil {
 		o.pending.begin(o.name, coll, key)
@@ -430,8 +543,8 @@ func (o *Org) write(coll, key string, val []byte, deleted bool, fn func() (chang
 		t = o.order.begin(o.name, coll, key)
 		defer o.order.done(t)
 	}
-	changed, err := fn()
-	unsure := err != nil && !refused(err)
+	changed, err := fn(ctx)
+	unsure := err != nil && !connector.Refused(err)
 	if !unsure && (err != nil || !changed) {
 		return err
 	}
@@ -440,7 +553,7 @@ func (o *Org) write(coll, key string, val []byte, deleted bool, fn func() (chang
 	if o.pending != nil {
 		o.pending.add(ev, unsure)
 	} else {
-		o.order.report(t, ev, unsure, o.backend, o.watch)
+		o.order.report(o.ctx, t, ev, unsure, o.objs, o.watch)
 	}
 	return err
 }
@@ -481,15 +594,15 @@ func (o *Org) Name() string { return o.name }
 
 // Create stores val under coll/key, returning ErrConflict if it already exists.
 func (o *Org) Create(coll, key string, val []byte) error {
+	if keyTooLong(o.name, coll, key) {
+		return ErrKeyTooLong
+	}
 	if o.counts != nil {
 		o.counts.Writes.Add(1)
 	}
-	if o.gate != nil {
-		o.gate.RLock()
-		defer o.gate.RUnlock()
-	}
-	return o.write(coll, key, val, false, func() (bool, error) {
-		return true, o.backend.Create(o.name, coll, key, val, o.stamp())
+	defer o.gate.write(o.orgGate)()
+	return o.write(coll, key, val, false, func(ctx context.Context) (bool, error) {
+		return true, o.objs.Create(ctx, o.name, coll, key, val, o.stamp())
 	})
 }
 
@@ -500,13 +613,15 @@ func (o *Org) Create(coll, key string, val []byte) error {
 // registers.
 func (o *Org) CreateWith(first Write, rest ...Write) error {
 	writes := append([]Write{first}, rest...)
+	for _, w := range writes {
+		if keyTooLong(o.name, w.Collection, w.Key) {
+			return ErrKeyTooLong
+		}
+	}
 	if o.counts != nil {
 		o.counts.Writes.Add(int64(len(writes)))
 	}
-	if o.gate != nil {
-		o.gate.RLock()
-		defer o.gate.RUnlock()
-	}
+	defer o.gate.write(o.orgGate)()
 	pending := o.pending
 	if pending == nil {
 		pending = newTxWrites(o.order)
@@ -515,8 +630,10 @@ func (o *Org) CreateWith(first Write, rest ...Write) error {
 	for _, w := range writes {
 		pending.begin(o.name, w.Collection, w.Key)
 	}
-	err := o.backend.CreateAll(o.name, writes, o.stamp())
-	if err != nil && refused(err) {
+	ctx, cancel := writeContext(o.ctx, o.limits.Write)
+	defer cancel()
+	err := o.objs.CreateAll(ctx, o.name, writes, o.stamp())
+	if err != nil && connector.Refused(err) {
 		return err
 	}
 	for _, w := range writes {
@@ -524,22 +641,26 @@ func (o *Org) CreateWith(first Write, rest ...Write) error {
 		pending.add(Event{Org: o.name, Collection: w.Collection, Key: w.Key, Value: w.Value}, err != nil)
 	}
 	if o.pending == nil {
-		pending.flush(false, o.backend, o.watch)
+		pending.flush(o.ctx, false, o.objs, o.watch)
 	}
 	return err
 }
 
 // Put stores val under coll/key, overwriting any existing value.
 func (o *Org) Put(coll, key string, val []byte) error {
+	if keyTooLong(o.name, coll, key) {
+		// Only a new one is refused: what is stored can still be changed.
+		if err := o.Update(coll, key, val); !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		return ErrKeyTooLong
+	}
 	if o.counts != nil {
 		o.counts.Writes.Add(1)
 	}
-	if o.gate != nil {
-		o.gate.RLock()
-		defer o.gate.RUnlock()
-	}
-	return o.write(coll, key, val, false, func() (bool, error) {
-		return true, o.backend.Put(o.name, coll, key, val, o.stamp())
+	defer o.gate.write(o.orgGate)()
+	return o.write(coll, key, val, false, func(ctx context.Context) (bool, error) {
+		return true, o.objs.Put(ctx, o.name, coll, key, val, o.stamp())
 	})
 }
 
@@ -550,12 +671,9 @@ func (o *Org) Update(coll, key string, val []byte) error {
 	if o.counts != nil {
 		o.counts.Writes.Add(1)
 	}
-	if o.gate != nil {
-		o.gate.RLock()
-		defer o.gate.RUnlock()
-	}
-	return o.write(coll, key, val, false, func() (bool, error) {
-		return true, o.backend.Update(o.name, coll, key, val, o.stamp())
+	defer o.gate.write(o.orgGate)()
+	return o.write(coll, key, val, false, func(ctx context.Context) (bool, error) {
+		return true, o.objs.Update(ctx, o.name, coll, key, val, o.stamp())
 	})
 }
 
@@ -564,7 +682,7 @@ func (o *Org) Get(coll, key string) ([]byte, bool, error) {
 	if o.counts != nil {
 		o.counts.Reads.Add(1)
 	}
-	return o.backend.Get(o.name, coll, key)
+	return o.objs.Get(o.ctx, o.name, coll, key)
 }
 
 // View returns the value at coll/key for a caller that only reads it. The
@@ -577,29 +695,28 @@ func (o *Org) View(coll, key string) ([]byte, bool, error) {
 	if o.counts != nil {
 		o.counts.Reads.Add(1)
 	}
-	if v, ok := o.backend.(viewer); ok {
-		return v.view(o.name, coll, key)
-	}
-	return o.backend.Get(o.name, coll, key)
+	return view(o.ctx, o.objs, o.name, coll, key)
 }
 
-// viewer is a Backend that can lend a stored value without copying it, for
-// View. A backend implements it only if it never writes a stored value in
-// place.
-type viewer interface {
-	view(org, coll, key string) ([]byte, bool, error)
+// view reads a value for a caller that will not change it, without a copy
+// where b can lend it.
+func view(ctx context.Context, b connector.Tx, org, coll, key string) ([]byte, bool, error) {
+	if v, ok := b.(connector.ObjectViewer); ok {
+		return v.ViewObject(ctx, org, coll, key)
+	}
+	return b.Get(ctx, org, coll, key)
 }
 
 // Range calls fn for each key/value in coll. The raw slice passed to fn is
-// read-only and valid only for the duration of the call: fn must not mutate or
-// retain it, and must not call back into a mutating store method. Returning false
+// read-only: fn must not write into it, but may keep it, as with View. fn must
+// not call the store, which may hold a lock or its only connection. Returning false
 // from fn stops iteration early. Callers that need sorted order must sort the
 // values they collect.
 func (o *Org) Range(coll string, fn func(key string, raw []byte) bool) error {
 	if o.counts != nil {
 		o.counts.Scans.Add(1)
 	}
-	return o.backend.Range(o.name, coll, fn)
+	return o.objs.Range(o.ctx, o.name, coll, fn)
 }
 
 // Delete removes coll/key, returning the removed value and whether it existed.
@@ -607,15 +724,12 @@ func (o *Org) Delete(coll, key string) ([]byte, bool, error) {
 	if o.counts != nil {
 		o.counts.Deletes.Add(1)
 	}
-	if o.gate != nil {
-		o.gate.RLock()
-		defer o.gate.RUnlock()
-	}
+	defer o.gate.write(o.orgGate)()
 	var old []byte
 	var existed bool
-	err := o.write(coll, key, nil, true, func() (bool, error) {
+	err := o.write(coll, key, nil, true, func(ctx context.Context) (bool, error) {
 		var err error
-		old, existed, err = o.backend.Delete(o.name, coll, key)
+		old, existed, err = o.objs.Delete(ctx, o.name, coll, key)
 		return existed, err
 	})
 	return old, existed, err
@@ -623,47 +737,83 @@ func (o *Org) Delete(coll, key string) ([]byte, bool, error) {
 
 // Keys returns the sorted keys in a collection.
 func (o *Org) Keys(coll string) ([]string, error) {
-	return o.backend.Keys(o.name, coll)
+	keys, err := o.objs.Keys(o.ctx, o.name, coll)
+	return sorted(keys), err
 }
 
 // PutBlob stores raw file content keyed by its checksum (hex MD5). The Chef
 // cookbook upload flow uploads file bodies here before a cookbook manifest
 // referencing those checksums is created.
 func (o *Org) PutBlob(checksum string, data []byte) error {
-	return o.backend.PutBlob(o.name, checksum, data)
+	if o.backend == nil {
+		return errBlobInTx
+	}
+	ctx, cancel := writeContext(o.ctx, o.blobLimit(len(data)))
+	defer cancel()
+	defer o.blobs.forget(blobKey{o.name, checksum})
+	return o.backend.PutBlob(ctx, o.name, checksum, data)
+}
+
+// blobBytesPerSecond is the slowest a store is allowed to take a file.
+const blobBytesPerSecond = 1 << 20
+
+// blobLimit is the limit on storing a blob of n bytes.
+func (o *Org) blobLimit(n int) time.Duration {
+	if o.limits.Write == 0 {
+		return 0
+	}
+	return o.limits.Write + time.Duration(n)*time.Second/blobBytesPerSecond
 }
 
 // Blob returns the blob stored under checksum and whether it exists.
 func (o *Org) Blob(checksum string) ([]byte, bool, error) {
-	return o.backend.Blob(o.name, checksum)
+	if o.backend == nil {
+		return nil, false, errBlobInTx
+	}
+	return o.backend.Blob(o.ctx, o.name, checksum)
 }
 
 // BlobView returns the blob stored under checksum for a caller that only reads
 // it, and a release func to call once the caller is done with the bytes (also
-// when ok is false). The result is read-only: a BlobViewer backend lends it or
-// shares it between concurrent readers rather than copying a file of up to the
+// when ok is false). The result is read-only: it is lent by the backend or
+// shared between concurrent readers, rather than a copy of a file of up to the
 // file-store's size limit for each one.
 func (o *Org) BlobView(checksum string) (data []byte, release func(), ok bool, err error) {
-	if v, isViewer := o.backend.(BlobViewer); isViewer {
-		return v.ViewBlob(o.name, checksum)
+	if o.backend == nil {
+		return nil, func() {}, false, errBlobInTx
 	}
-	data, ok, err = o.backend.Blob(o.name, checksum)
-	return data, func() {}, ok, err
+	if v, isViewer := o.backend.(connector.BlobViewer); isViewer {
+		return v.ViewBlob(o.ctx, o.name, checksum)
+	}
+	return o.blobs.view(blobKey{o.name, checksum}, func() ([]byte, bool, error) {
+		// Other readers wait for this read, so it must not end with this one.
+		return o.backend.Blob(context.WithoutCancel(o.ctx), o.name, checksum)
+	})
 }
 
 // HasBlob reports whether a blob with the given checksum has been uploaded.
 func (o *Org) HasBlob(checksum string) (bool, error) {
-	return o.backend.HasBlob(o.name, checksum)
+	if o.backend == nil {
+		return false, errBlobInTx
+	}
+	return o.backend.HasBlob(o.ctx, o.name, checksum)
 }
 
 // DeleteBlob removes the blob stored under checksum, if any. It is used to
 // garbage-collect file-store content no longer referenced by any cookbook or
 // cookbook_artifact manifest.
 func (o *Org) DeleteBlob(checksum string) error {
-	return o.backend.DeleteBlob(o.name, checksum)
+	if o.backend == nil {
+		return errBlobInTx
+	}
+	ctx, cancel := writeContext(o.ctx, o.limits.Write)
+	defer cancel()
+	defer o.blobs.forget(blobKey{o.name, checksum})
+	return o.backend.DeleteBlob(ctx, o.name, checksum)
 }
 
 // Collections returns the sorted collection names that contain at least one key.
 func (o *Org) Collections() ([]string, error) {
-	return o.backend.Collections(o.name)
+	colls, err := o.objs.Collections(o.ctx, o.name)
+	return sorted(colls), err
 }

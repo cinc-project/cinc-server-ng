@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"testing"
@@ -45,12 +46,16 @@ func openWithResidue(t *testing.T, org string) *sqlite.Backend {
 	return b
 }
 
-func wantNoResidue(t *testing.T, b store.Backend, org string) {
+func wantNoResidue(t *testing.T, b store.Tx, org string) {
 	t.Helper()
-	if colls, err := b.Collections(org); err != nil || len(colls) != 0 {
+	if colls, err := b.Collections(context.Background(), org); err != nil || len(colls) != 0 {
 		t.Fatalf("Collections = %v (%v), want none", colls, err)
 	}
-	if ok, _ := b.HasBlob(org, "cafe"); ok {
+}
+
+func wantNoBlob(t *testing.T, b *sqlite.Backend, org string) {
+	t.Helper()
+	if ok, _ := b.HasBlob(context.Background(), org, "cafe"); ok {
 		t.Fatal("residue blob survived CreateOrg")
 	}
 }
@@ -59,28 +64,30 @@ func wantNoResidue(t *testing.T, b store.Backend, org string) {
 // were left under its name.
 func TestCreateOrgPurgesResidue(t *testing.T) {
 	b := openWithResidue(t, "acme")
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
 	wantNoResidue(t, b, "acme")
+	wantNoBlob(t, b, "acme")
 }
 
 // TestTxCreateOrgPurgesResidue is the same through a transaction, as the API
 // creates organizations.
 func TestTxCreateOrgPurgesResidue(t *testing.T) {
 	b := openWithResidue(t, "acme")
-	if err := b.Tx(func(tx store.Backend) error {
-		if err := tx.CreateOrg("acme"); err != nil {
+	if err := b.Tx(context.Background(), func(tx store.Tx) error {
+		if err := tx.CreateOrg(context.Background(), "acme"); err != nil {
 			return err
 		}
 		wantNoResidue(t, tx, "acme")
-		return tx.Put("acme", "nodes", "web", []byte(`{}`), store.Stamp{})
+		return tx.Put(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{})
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if colls, _ := b.Collections("acme"); len(colls) != 1 || colls[0] != "nodes" {
+	if colls, _ := b.Collections(context.Background(), "acme"); len(colls) != 1 || colls[0] != "nodes" {
 		t.Fatalf("Collections = %v, want [nodes]", colls)
 	}
+	wantNoBlob(t, b, "acme")
 }
 
 // TestGroupCommitRefusesMissingOrg covers the coalescing writer, whose
@@ -92,13 +99,13 @@ func TestGroupCommitRefusesMissingOrg(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	if err := b.Put("acme", "nodes", "web", []byte(`{}`), store.Stamp{}); err == nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{}); err == nil {
 		t.Fatal("group-commit Put into a missing org succeeded")
 	}
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Put("acme", "nodes", "web", []byte(`{}`), store.Stamp{}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 }

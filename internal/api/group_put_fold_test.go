@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store"
+	"github.com/cinc-project/cinc-server-ng/internal/store/backendtest"
 )
 
 // foldFixture is an org whose clients group holds web0, web1 and web2 in
@@ -79,15 +81,15 @@ type groupWriteFails struct {
 	on *bool
 }
 
-func (b groupWriteFails) Put(org, coll, key string, val []byte, st store.Stamp) error {
+func (b groupWriteFails) Put(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
 	if *b.on && coll == "groups" {
 		return errors.New("disk full")
 	}
-	return b.Backend.Put(org, coll, key, val, st)
+	return b.Backend.Put(ctx, org, coll, key, val, st)
 }
 
-func (b groupWriteFails) Tx(fn func(store.Backend) error) error {
-	return b.Backend.Tx(func(tx store.Backend) error { return fn(groupWriteFails{tx, b.on}) })
+func (b groupWriteFails) Tx(ctx context.Context, fn func(store.Tx) error) error {
+	return b.Backend.Tx(ctx, func(tx store.Tx) error { return fn(groupWriteFails{backendtest.AsBackend(tx), b.on}) })
 }
 
 // A group PUT that fails leaves the group's members as they were.
@@ -122,14 +124,14 @@ func (b foldMidScan) runFold(coll string) {
 	}
 }
 
-func (b foldMidScan) Get(org, coll, key string) ([]byte, bool, error) {
-	raw, ok, err := b.Backend.Get(org, coll, key)
+func (b foldMidScan) Get(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
+	raw, ok, err := b.Backend.Get(ctx, org, coll, key)
 	b.runFold(coll)
 	return raw, ok, err
 }
 
-func (b foldMidScan) Range(org, coll string, fn func(string, []byte) bool) error {
-	err := b.Backend.Range(org, coll, fn)
+func (b foldMidScan) Range(ctx context.Context, org, coll string, fn func(string, []byte) bool) error {
+	err := b.Backend.Range(ctx, org, coll, fn)
 	b.runFold(coll)
 	return err
 }

@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sync/atomic"
@@ -26,7 +27,7 @@ func benchBackend(b *testing.B) *sqlite.Backend {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { be.Close() })
-	if err := be.CreateOrg("acme"); err != nil {
+	if err := be.CreateOrg(context.Background(), "acme"); err != nil {
 		b.Fatal(err)
 	}
 	return be
@@ -37,12 +38,12 @@ func benchBackend(b *testing.B) *sqlite.Backend {
 // handling, not I/O, since the row is already cached.
 func BenchmarkGet(b *testing.B) {
 	be := benchBackend(b)
-	if err := be.Put("acme", "nodes", "node0", nodeBody("node0"), store.Stamp{}); err != nil {
+	if err := be.Put(context.Background(), "acme", "nodes", "node0", nodeBody("node0"), store.Stamp{}); err != nil {
 		b.Fatal(err)
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, ok, err := be.Get("acme", "nodes", "node0"); err != nil || !ok {
+		if _, ok, err := be.Get(context.Background(), "acme", "nodes", "node0"); err != nil || !ok {
 			b.Fatalf("get: ok=%v err=%v", ok, err)
 		}
 	}
@@ -55,7 +56,7 @@ func BenchmarkPut(b *testing.B) {
 	body := nodeBody("node0")
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := be.Put("acme", "nodes", "node0", body, store.Stamp{}); err != nil {
+		if err := be.Put(context.Background(), "acme", "nodes", "node0", body, store.Stamp{}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -67,7 +68,7 @@ func openBench(b *testing.B, opts ...sqlite.Option) *sqlite.Backend {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { be.Close() })
-	if err := be.CreateOrg("acme"); err != nil {
+	if err := be.CreateOrg(context.Background(), "acme"); err != nil {
 		b.Fatal(err)
 	}
 	return be
@@ -76,7 +77,7 @@ func openBench(b *testing.B, opts ...sqlite.Option) *sqlite.Backend {
 func seedNodes(b *testing.B, be *sqlite.Backend, nodes int) {
 	for i := 0; i < nodes; i++ {
 		n := fmt.Sprintf("node%d", i)
-		if err := be.Put("acme", "nodes", n, nodeBody(n), store.Stamp{}); err != nil {
+		if err := be.Put(context.Background(), "acme", "nodes", n, nodeBody(n), store.Stamp{}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -92,10 +93,10 @@ func benchCheckin(b *testing.B, be *sqlite.Backend) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			n := fmt.Sprintf("node%d", int(seq.Add(1))%nodes)
-			if _, _, err := be.Get("acme", "nodes", n); err != nil {
+			if _, _, err := be.Get(context.Background(), "acme", "nodes", n); err != nil {
 				b.Fatal(err)
 			}
-			if err := be.Put("acme", "nodes", n, nodeBody(n), store.Stamp{}); err != nil {
+			if err := be.Put(context.Background(), "acme", "nodes", n, nodeBody(n), store.Stamp{}); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -117,7 +118,7 @@ func benchSerialPut(b *testing.B, be *sqlite.Backend) {
 	body := nodeBody("node0")
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := be.Put("acme", "nodes", "node0", body, store.Stamp{}); err != nil {
+		if err := be.Put(context.Background(), "acme", "nodes", "node0", body, store.Stamp{}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -134,7 +135,7 @@ func BenchmarkHasOrg(b *testing.B) {
 	be := benchBackend(b)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if ok, err := be.HasOrg("acme"); err != nil || !ok {
+		if ok, err := be.HasOrg(context.Background(), "acme"); err != nil || !ok {
 			b.Fatalf("hasorg: ok=%v err=%v", ok, err)
 		}
 	}
@@ -144,12 +145,12 @@ func BenchmarkHasOrg(b *testing.B) {
 // (sandbox) path runs for every file checksum a client offers.
 func BenchmarkHasBlob(b *testing.B) {
 	be := benchBackend(b)
-	if err := be.PutBlob("acme", "abc123", []byte("file contents")); err != nil {
+	if err := be.PutBlob(context.Background(), "acme", "abc123", []byte("file contents")); err != nil {
 		b.Fatal(err)
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if ok, err := be.HasBlob("acme", "abc123"); err != nil || !ok {
+		if ok, err := be.HasBlob(context.Background(), "acme", "abc123"); err != nil || !ok {
 			b.Fatalf("hasblob: ok=%v err=%v", ok, err)
 		}
 	}

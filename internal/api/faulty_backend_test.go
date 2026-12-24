@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"testing"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store"
+	"github.com/cinc-project/cinc-server-ng/internal/store/backendtest"
 	"github.com/cinc-project/cinc-server-ng/internal/store/sqlite"
 )
 
@@ -26,23 +28,23 @@ func (f *faultyBackend) fails(op, coll, key string) bool {
 	return *f.fail != nil && (*f.fail)(op, coll, key)
 }
 
-func (f *faultyBackend) Put(org, coll, key string, val []byte, st store.Stamp) error {
+func (f *faultyBackend) Put(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
 	if f.fails("put", coll, key) {
 		return errFault
 	}
-	return f.Backend.Put(org, coll, key, val, st)
+	return f.Backend.Put(ctx, org, coll, key, val, st)
 }
 
-func (f *faultyBackend) DeleteOrg(name string) (bool, error) {
+func (f *faultyBackend) DeleteOrg(ctx context.Context, name string) (bool, error) {
 	if f.fails("deleteorg", "", name) {
 		return false, errFault
 	}
-	return f.Backend.DeleteOrg(name)
+	return f.Backend.DeleteOrg(ctx, name)
 }
 
-func (f *faultyBackend) Tx(fn func(tx store.Backend) error) error {
-	return f.Backend.Tx(func(tx store.Backend) error {
-		return fn(&faultyBackend{Backend: tx, fail: f.fail})
+func (f *faultyBackend) Tx(ctx context.Context, fn func(tx store.Tx) error) error {
+	return f.Backend.Tx(ctx, func(tx store.Tx) error {
+		return fn(&faultyBackend{Backend: backendtest.AsBackend(tx), fail: f.fail})
 	})
 }
 

@@ -77,7 +77,7 @@ type slowSweep struct {
 	in, out chan struct{}
 }
 
-func (s *slowSweep) Range(org, coll string, fn func(string, []byte) bool) error {
+func (s *slowSweep) Range(ctx context.Context, org, coll string, fn func(string, []byte) bool) error {
 	if coll == "sandboxes" {
 		select {
 		case s.in <- struct{}{}:
@@ -85,7 +85,7 @@ func (s *slowSweep) Range(org, coll string, fn func(string, []byte) bool) error 
 		default:
 		}
 	}
-	return s.Backend.Range(org, coll, fn)
+	return s.Backend.Range(ctx, org, coll, fn)
 }
 
 // Stop keeps its deadline whatever the sweep is waiting for.

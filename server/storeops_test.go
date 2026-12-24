@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sync/atomic"
@@ -23,29 +24,29 @@ type countingBackend struct {
 	gets, puts, ranges, keys atomic.Int64
 }
 
-func (c *countingBackend) Get(org, coll, key string) ([]byte, bool, error) {
+func (c *countingBackend) Get(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	c.gets.Add(1)
-	return c.Backend.Get(org, coll, key)
+	return c.Backend.Get(ctx, org, coll, key)
 }
 
-func (c *countingBackend) Put(org, coll, key string, val []byte, st store.Stamp) error {
+func (c *countingBackend) Put(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
 	c.puts.Add(1)
-	return c.Backend.Put(org, coll, key, val, st)
+	return c.Backend.Put(ctx, org, coll, key, val, st)
 }
 
-func (c *countingBackend) Update(org, coll, key string, val []byte, st store.Stamp) error {
+func (c *countingBackend) Update(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
 	c.puts.Add(1)
-	return c.Backend.Update(org, coll, key, val, st)
+	return c.Backend.Update(ctx, org, coll, key, val, st)
 }
 
-func (c *countingBackend) Range(org, coll string, fn func(string, []byte) bool) error {
+func (c *countingBackend) Range(ctx context.Context, org, coll string, fn func(string, []byte) bool) error {
 	c.ranges.Add(1)
-	return c.Backend.Range(org, coll, fn)
+	return c.Backend.Range(ctx, org, coll, fn)
 }
 
-func (c *countingBackend) Keys(org, coll string) ([]string, error) {
+func (c *countingBackend) Keys(ctx context.Context, org, coll string) ([]string, error) {
 	c.keys.Add(1)
-	return c.Backend.Keys(org, coll)
+	return c.Backend.Keys(ctx, org, coll)
 }
 
 func (c *countingBackend) reset() {

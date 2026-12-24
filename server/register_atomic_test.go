@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store"
+	"github.com/cinc-project/cinc-server-ng/internal/store/backendtest"
 	"github.com/cinc-project/cinc-server-ng/internal/store/sqlite"
 )
 
@@ -19,20 +21,20 @@ type failingWrites struct {
 	inTx bool
 }
 
-func (f failingWrites) Put(org, coll, key string, val []byte, st store.Stamp) error {
+func (f failingWrites) Put(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
 	if coll == *f.coll {
 		return errors.New("disk full")
 	}
-	return f.Backend.Put(org, coll, key, val, st)
+	return f.Backend.Put(ctx, org, coll, key, val, st)
 }
 
-func (f failingWrites) CreateAll(org string, writes []store.Write, st store.Stamp) error {
-	write := func(tx store.Backend) error {
-		if err := tx.Create(org, writes[0].Collection, writes[0].Key, writes[0].Value, st); err != nil {
+func (f failingWrites) CreateAll(ctx context.Context, org string, writes []store.Write, st store.Stamp) error {
+	write := func(tx store.Tx) error {
+		if err := tx.Create(ctx, org, writes[0].Collection, writes[0].Key, writes[0].Value, st); err != nil {
 			return err
 		}
 		for _, w := range writes[1:] {
-			if err := tx.Put(org, w.Collection, w.Key, w.Value, st); err != nil {
+			if err := tx.Put(ctx, org, w.Collection, w.Key, w.Value, st); err != nil {
 				return err
 			}
 		}
@@ -41,11 +43,11 @@ func (f failingWrites) CreateAll(org string, writes []store.Write, st store.Stam
 	if f.inTx {
 		return write(f)
 	}
-	return f.Tx(write)
+	return f.Tx(ctx, write)
 }
 
-func (f failingWrites) Tx(fn func(tx store.Backend) error) error {
-	return f.Backend.Tx(func(tx store.Backend) error { return fn(failingWrites{tx, f.coll, true}) })
+func (f failingWrites) Tx(ctx context.Context, fn func(tx store.Tx) error) error {
+	return f.Backend.Tx(ctx, func(tx store.Tx) error { return fn(failingWrites{backendtest.AsBackend(tx), f.coll, true}) })
 }
 
 // Creating an actor stores its record, its ACL and, for a client, its place in
