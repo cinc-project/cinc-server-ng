@@ -270,18 +270,6 @@
     "candidate": "rows,start,total"
   },
   {
-    "step": "search nodes",
-    "field": "rows.length",
-    "reference": "0",
-    "candidate": "1"
-  },
-  {
-    "step": "search nodes",
-    "field": "total",
-    "reference": "0",
-    "candidate": "1"
-  },
-  {
     "step": "search nodes all",
     "field": "(body){members}",
     "reference": "total,start,rows",
