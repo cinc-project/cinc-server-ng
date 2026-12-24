@@ -107,7 +107,7 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 					writeError(w, http.StatusInternalServerError, err.Error())
 					return
 				}
-				if validator {
+				if validator || actor.asValidator {
 					writeError(w, http.StatusForbidden, "missing create permission")
 					return
 				}
@@ -411,9 +411,9 @@ const validatorField = "validator"
 // update on a client set the flag, and every client holds update on itself,
 // so there a client may clear or set its own. Here that is refused: under
 // enforcement the stored value is carried forward for anyone outside the org's
-// admins group, who may still set and clear it as on erchef. The flag decides
-// which clients a creator holds nothing on (writeCreatorACL) and who may not
-// create a validator, so it is not the client's to change. Without enforcement
+// admins group, who may still set and clear it as on erchef. The flag is the
+// right to register clients, so were it the client's to change, any node could
+// give itself that. Without enforcement
 // or an authenticated actor every caller may change it, as every caller may
 // change everything else.
 func (a *API) preserveValidatorFlag(r *http.Request, org *store.Org, name string, obj map[string]any) error {
@@ -723,11 +723,8 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 		delete(obj, "password")
 		rename := newName != name
 		// Deliberately unlike erchef, which refers to the validator by authz
-		// id: here code finds it by the name "<org>-validator". A new client
-		// gets the clients container's ACL less that name (creationACL), so a
-		// renamed validator, which the container still grants create, would
-		// be written into the ACL of every client created afterwards; and the
-		// org ACL upgrade (UpgradeOrgACLs) matches the validator by name.
+		// id: here code finds it by the name "<org>-validator", to match it with
+		// its stored key at startup and in the ACL upgrades (acl_policy.go).
 		if rename && segment == "clients" && name == org.Name()+"-validator" {
 			writeError(w, http.StatusBadRequest, "Cannot rename the validator client '"+name+"'")
 			return

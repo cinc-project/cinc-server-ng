@@ -392,7 +392,9 @@ func TestEnforceDisabledAllowsEverything(t *testing.T) {
 	}
 }
 
-func TestSeedGrantsValidatorClientCreate(t *testing.T) {
+// The clients container's ACL grants create to no client, the org's validator
+// included: that one registers clients by its flag.
+func TestSeedGrantsNoClientCreateOnClients(t *testing.T) {
 	st := store.New()
 	if _, err := CreateOrganization(st, "acme", "acme"); err != nil {
 		t.Fatal(err)
@@ -401,20 +403,14 @@ func TestSeedGrantsValidatorClientCreate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	allowed, err := actorAllowed(org, Actor{Name: "acme-validator", IsClient: true}, "containers", "clients", "create")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !allowed {
-		t.Fatal("the org validator should be granted create on the clients container")
-	}
-	// A non-validator client is still denied create.
-	allowed, err = actorAllowed(org, Actor{Name: "node1", IsClient: true}, "containers", "clients", "create")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if allowed {
-		t.Fatal("an ordinary client should not be granted create on clients")
+	for _, name := range []string{"acme-validator", "node1"} {
+		allowed, err := actorAllowed(org, Actor{Name: name, IsClient: true}, "containers", "clients", "create")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if allowed {
+			t.Errorf("client %s is granted create on the clients container", name)
+		}
 	}
 }
 
