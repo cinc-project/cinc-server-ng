@@ -260,9 +260,9 @@ func (c *coalescer) txView(tx *sql.Tx) *Backend {
 	return &Backend{db: c.b.db, rdb: c.b.rdb, q: tx, rq: tx}
 }
 
-// runBatch applies every job in one transaction and commits once. ErrConflict
-// and ErrOrgNotFound are normal write results (the row's statement succeeded as
-// a no-op), so they do not abort the batch. Any other apply error, or a commit
+// runBatch applies every job in one transaction and commits once. ErrConflict,
+// ErrNotFound and ErrOrgNotFound are normal write results (the row's statement
+// succeeded as a no-op; see noOp), so they do not abort the batch. Any other apply error, or a commit
 // failure, drops the whole batch to isolated single-job retries so one bad write cannot fail its
 // innocent neighbors and each job still gets its true result.
 func (c *coalescer) runBatch(batch []*writeJob) {
@@ -286,7 +286,7 @@ func (c *coalescer) runBatch(batch []*writeJob) {
 		return
 	}
 	for i, j := range batch {
-		j.done <- results[i] // nil or ErrConflict, now committed
+		j.done <- results[i] // nil or a no-op's error, now committed
 	}
 }
 
@@ -316,9 +316,11 @@ func (c *coalescer) runIsolated(batch []*writeJob) {
 }
 
 // noOp reports whether err is a write result whose statement changed nothing
-// and succeeded: a Create that found the key, or a write into a missing org.
+// and succeeded: a Create that found the key, an Update that did not, or a write
+// into a missing org.
 func noOp(err error) bool {
-	return errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrOrgNotFound)
+	return errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) ||
+		errors.Is(err, store.ErrOrgNotFound)
 }
 
 // fail reports err to every job in batch (used when a batch transaction cannot

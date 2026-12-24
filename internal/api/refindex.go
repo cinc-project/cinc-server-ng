@@ -19,13 +19,12 @@ import (
 // refIndex inverts those three collections into name -> documents, built once
 // per space on the first rename there and kept current from the write stream.
 // It is a superset, never exact: a write adds what its new value names, but
-// nothing is ever removed, because observers of two writes to the same key can
-// run in either order (each runs on its own writer's goroutine, after its
-// commit) and dropping on the later-observed one could lose a reference the
-// store still holds. A rename reads each candidate in its transaction and
-// rewrites only what does name the old name, so a stale candidate costs one
-// read. To keep stale entries from piling up, an index that has observed more
-// writes than it held when built is dropped and rebuilt on the next rename.
+// nothing is ever removed, because removing takes knowing what the document
+// named before, which the index does not keep. A rename reads each candidate
+// in its transaction and rewrites only what does name the old name, so a stale
+// candidate costs one read. To keep stale entries from piling up, an index
+// that has observed more writes than it held when built is dropped and rebuilt
+// on the next rename.
 //
 // What a rename rewrites is decided by the same decoding the index uses
 // (aclRefs, groupDocRefs, splitMemberKey), so the index cannot miss a document

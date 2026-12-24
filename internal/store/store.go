@@ -51,11 +51,12 @@ type Store struct {
 	// whose groups the transaction writes; Tx advances their counters again
 	// once it ends (see Tx).
 	txGroups *orgSet
-	// watch holds the registered write observers; events is where this Store's
-	// writes are delivered — the observers directly, or a transaction buffer
-	// that releases them on commit.
-	watch  *watchers
-	events emitter
+	// watch holds the registered write observers, and order the writes on
+	// their way to them. pending is set on a transaction's view, whose writes
+	// are reported once it commits.
+	watch   *watchers
+	order   *writeOrder
+	pending *txWrites
 	// counts tallies the store operations a request performs. Read
 	// amplification is what sets throughput on a durable backend — the fleet
 	// check-in path costs several reads per write — so it is worth being able
@@ -100,10 +101,9 @@ func New() *Store {
 // NewWithBackend returns a Store backed by b. Use this to run against a durable
 // backend such as SQLite.
 func NewWithBackend(b Backend) *Store {
-	w := &watchers{}
 	return &Store{
 		backend: b, groupsGens: &genTable{m: map[string]*atomic.Uint64{}},
-		watch: w, events: w, counts: &Counts{}, now: time.Now,
+		watch: &watchers{}, order: newWriteOrder(), counts: &Counts{}, now: time.Now,
 		gate: new(sync.RWMutex),
 	}
 }
@@ -115,7 +115,7 @@ func (s *Store) SetClock(now func() time.Time) { s.now = now }
 
 // org returns a handle on the named org (or the global space for "").
 func (s *Store) org(name string) *Org {
-	return &Org{backend: s.backend, name: name, groupsGen: s.groupsGens.get(name), txGroups: s.txGroups, events: s.events, counts: s.counts, now: s.now, gate: s.gate}
+	return &Org{backend: s.backend, name: name, groupsGen: s.groupsGens.get(name), txGroups: s.txGroups, watch: s.watch, order: s.order, pending: s.pending, counts: s.counts, now: s.now, gate: s.gate}
 }
 
 // Backend returns the underlying Backend, for callers (e.g. the server) that need
@@ -154,10 +154,18 @@ func (s *Store) CreateOrg(name string) (*Org, error) {
 	if err := s.backend.CreateOrg(name); err != nil {
 		return nil, err
 	}
-	if s.events != nil {
-		s.events.emit(Event{Org: name, Deleted: true})
-	}
+	s.reportOrg(name)
 	return s.org(name), nil
+}
+
+// reportOrg reports an org dropped or created: an event with no collection.
+func (s *Store) reportOrg(name string) {
+	ev := Event{Org: name, Deleted: true}
+	if s.pending != nil {
+		s.pending.add(ev)
+		return
+	}
+	s.order.reportOrg(ev, s.watch)
 }
 
 // Org returns the named organization and whether it exists.
@@ -179,11 +187,11 @@ func (s *Store) DeleteOrg(name string) (bool, error) {
 		defer s.gate.RUnlock()
 	}
 	existed, err := s.backend.DeleteOrg(name)
-	if err == nil && existed && s.events != nil {
+	if err == nil && existed {
 		// An org-wide drop, reported with no collection: derived indexes must
 		// discard everything they hold for this org, or a name that is deleted
 		// and recreated would inherit the old contents.
-		s.events.emit(Event{Org: name, Deleted: true})
+		s.reportOrg(name)
 	}
 	return existed, err
 }
@@ -230,16 +238,17 @@ func (s *Store) tx(fn func(tx *Store) error) error {
 	// advanced generation but reads the groups as they were, and would be kept
 	// as current. The generation of every org whose groups it wrote therefore
 	// advances again once the transaction has ended, committed or not.
-	buf := &txBuffer{}
+	pending := newTxWrites(s.order)
+	defer pending.done()
 	wroteGroups := &orgSet{}
 	err := s.backend.Tx(func(b Backend) error {
-		return fn(&Store{backend: b, groupsGens: s.groupsGens, txGroups: wroteGroups, watch: s.watch, events: buf, counts: s.counts, now: s.now})
+		return fn(&Store{backend: b, groupsGens: s.groupsGens, txGroups: wroteGroups, watch: s.watch, order: s.order, pending: pending, counts: s.counts, now: s.now})
 	})
 	for _, name := range wroteGroups.names() {
 		s.groupsGens.get(name).Add(1)
 	}
 	if err == nil {
-		buf.flushTo(s.events)
+		pending.flush(s.backend, s.watch)
 	}
 	return err
 }
@@ -295,10 +304,12 @@ type Org struct {
 	name      string
 	groupsGen *atomic.Uint64
 	txGroups  *orgSet
-	// events is where this handle's writes are reported: the registered
-	// observers directly, or a transaction buffer that releases them on commit.
-	events emitter
-	counts *Counts
+	// watch, order and pending are the Store's: where this handle's writes
+	// are reported.
+	watch   *watchers
+	order   *writeOrder
+	pending *txWrites
+	counts  *Counts
 	// now and by stamp this handle's writes (see Meta): the store's clock, and
 	// the actor set with As.
 	now func() time.Time
@@ -342,13 +353,30 @@ func (o *Org) SetMeta(coll, key string, m Meta) error {
 	return o.backend.SetMeta(o.name, coll, key, m)
 }
 
-// note records a committed write: it advances the groups generation when the
-// groups collection changed, and reports the write to any observers.
-func (o *Org) note(coll, key string, val []byte, deleted bool) {
-	o.noteWrite(coll)
-	if o.events != nil {
-		o.events.emit(Event{Org: o.name, Collection: coll, Key: key, Value: val, Deleted: deleted})
+// write makes one backend write of coll/key, storing val or deleting, and
+// reports it to the observers (see order.go), advancing the groups generation
+// if it is to the groups collection. fn does the write and returns whether it
+// changed anything.
+func (o *Org) write(coll, key string, val []byte, deleted bool, fn func() (changed bool, err error)) error {
+	var t ticket
+	if o.pending != nil {
+		o.pending.begin(o.name, coll, key)
+	} else {
+		t = o.order.begin(o.name, coll, key)
+		defer o.order.done(t)
 	}
+	changed, err := fn()
+	if err != nil || !changed {
+		return err
+	}
+	o.noteWrite(coll)
+	ev := Event{Org: o.name, Collection: coll, Key: key, Value: val, Deleted: deleted}
+	if o.pending != nil {
+		o.pending.add(ev)
+	} else {
+		o.order.report(t, ev, o.backend, o.watch)
+	}
+	return nil
 }
 
 // groupsColl is the collection whose writes advance the groups generation.
@@ -394,11 +422,9 @@ func (o *Org) Create(coll, key string, val []byte) error {
 		o.gate.RLock()
 		defer o.gate.RUnlock()
 	}
-	err := o.backend.Create(o.name, coll, key, val, o.stamp())
-	if err == nil {
-		o.note(coll, key, val, false)
-	}
-	return err
+	return o.write(coll, key, val, false, func() (bool, error) {
+		return true, o.backend.Create(o.name, coll, key, val, o.stamp())
+	})
 }
 
 // Put stores val under coll/key, overwriting any existing value.
@@ -410,11 +436,9 @@ func (o *Org) Put(coll, key string, val []byte) error {
 		o.gate.RLock()
 		defer o.gate.RUnlock()
 	}
-	err := o.backend.Put(o.name, coll, key, val, o.stamp())
-	if err == nil {
-		o.note(coll, key, val, false)
-	}
-	return err
+	return o.write(coll, key, val, false, func() (bool, error) {
+		return true, o.backend.Put(o.name, coll, key, val, o.stamp())
+	})
 }
 
 // Update stores val under coll/key only if a value is there to replace, and
@@ -428,11 +452,9 @@ func (o *Org) Update(coll, key string, val []byte) error {
 		o.gate.RLock()
 		defer o.gate.RUnlock()
 	}
-	err := o.backend.Update(o.name, coll, key, val, o.stamp())
-	if err == nil {
-		o.note(coll, key, val, false)
-	}
-	return err
+	return o.write(coll, key, val, false, func() (bool, error) {
+		return true, o.backend.Update(o.name, coll, key, val, o.stamp())
+	})
 }
 
 // Get returns the value at coll/key. The returned slice is the caller's to keep.
@@ -487,10 +509,13 @@ func (o *Org) Delete(coll, key string) ([]byte, bool, error) {
 		o.gate.RLock()
 		defer o.gate.RUnlock()
 	}
-	old, existed, err := o.backend.Delete(o.name, coll, key)
-	if err == nil && existed {
-		o.note(coll, key, nil, true)
-	}
+	var old []byte
+	var existed bool
+	err := o.write(coll, key, nil, true, func() (bool, error) {
+		var err error
+		old, existed, err = o.backend.Delete(o.name, coll, key)
+		return existed, err
+	})
 	return old, existed, err
 }
 
