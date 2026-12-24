@@ -859,7 +859,7 @@ func (s *Server) AdminKey() []byte { return s.adminKey }
 // unexpired keys, so that it authenticates as the admin (and, with no WebUIKey
 // configured, signs web-UI requests).
 func (s *Server) AdminKeyCurrent() bool {
-	pubs, _, ok, err := s.parseActorRecord(s.store.Global(), "users", s.opts.AdminName)
+	pubs, _, _, ok, err := s.parseActorRecord(s.store.Global(), "users", s.opts.AdminName)
 	if err != nil || !ok {
 		return false
 	}

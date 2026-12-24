@@ -98,7 +98,7 @@ func TestDistinctKeys(t *testing.T) {
 	aCopy := &rsa.PublicKey{N: new(big.Int).Set(a.N), E: a.E}
 	aOtherE := &rsa.PublicKey{N: new(big.Int).Set(a.N), E: 3}
 	got := distinctKeys([]*rsa.PublicKey{a, a, aCopy, b, aOtherE, b, nil})
-	want := []*rsa.PublicKey{a, b, aOtherE}
+	want := []int{0, 3, 4}
 	if len(got) != len(want) {
 		t.Fatalf("got %d keys, want %d", len(got), len(want))
 	}

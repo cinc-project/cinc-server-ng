@@ -56,12 +56,16 @@ type storedKey struct {
 	ExpirationDate string `json:"expiration_date"`
 }
 
-// SigningKeys returns the public keys (PEM) that authenticate the named actor
+// SigningKey is a key an actor may sign with: its name and its public half
+// (PEM).
+type SigningKey struct{ Name, PublicKey string }
+
+// SigningKeys returns the public keys that authenticate the named actor
 // at now: every key the keys API lists for it, minus the expired ones.
 // actorPublicKey is the public_key on the actor's record, which is the default
 // key unless a stored "default" row takes its place.
-func SigningKeys(org *store.Org, segment, name, actorPublicKey string, now time.Time) ([]string, error) {
-	var keys []string
+func SigningKeys(org *store.Org, segment, name, actorPublicKey string, now time.Time) ([]SigningKey, error) {
+	var keys []SigningKey
 	storedDefault := false
 	err := org.Range(keysColl(segment, name), func(keyName string, raw []byte) bool {
 		if keyName == defaultKeyName {
@@ -81,14 +85,14 @@ func SigningKeys(org *store.Org, segment, name, actorPublicKey string, now time.
 		if pub == "" || keyExpired(expiration, now) {
 			return true
 		}
-		keys = append(keys, pub)
+		keys = append(keys, SigningKey{keyName, pub})
 		return true
 	})
 	if err != nil {
 		return nil, err
 	}
 	if !storedDefault && actorPublicKey != "" {
-		keys = append(keys, actorPublicKey)
+		keys = append(keys, SigningKey{defaultKeyName, actorPublicKey})
 	}
 	return keys, nil
 }
@@ -392,6 +396,9 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, msg)
 			return
 		}
+		if refuseKeyInUse(w, r, segment, name, keyName) {
+			return
+		}
 		// As erchef's chef_key_base:maybe_generate_key_pair: create_key asks the
 		// server for a new pair in place of the key's public_key. The flag is a
 		// request, never part of the key.
@@ -567,6 +574,26 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 	}
 }
 
+// refuseKeyInUse writes erchef's 403 and returns true when the request, a
+// change to the key keyName of the actor name, was signed with that very key:
+// an actor may not take away the key it is using, the superuser included
+// (oc_chef_wm_named_key:auth_info).
+//
+// On a web-UI request, signed with the webui key, erchef takes the first of the
+// user's keys it happens to read for the one in use. Here none is, unless the
+// webui key is the admin's and the request is the admin's own (see
+// Actor.KeyName).
+func refuseKeyInUse(w http.ResponseWriter, r *http.Request, segment, name, keyName string) bool {
+	actor, ok := actorFromContext(r.Context())
+	if !ok || actor.KeyName == "" || actor.KeyName != keyName ||
+		actor.Name != name || actor.IsClient != (segment == "clients") {
+		return false
+	}
+	writeStringError(w, http.StatusForbidden,
+		"The key '"+keyName+"' was used to authenticate this request and cannot be modified or deleted.")
+	return true
+}
+
 // generateKeyPair makes a new RSA key pair, returning the public half and the
 // private half as PEM.
 func (a *API) generateKeyPair(ctx context.Context) (pub, priv string, err error) {
@@ -588,6 +615,9 @@ func (a *API) deleteKey(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 		name, keyName := r.PathValue("name"), r.PathValue("key")
+		if refuseKeyInUse(w, r, segment, name, keyName) {
+			return
+		}
 		// Shared, from the existence check through the writes, so a delete
 		// of the actor cannot land in between and have its record re-created.
 		defer a.actors.Lock(org.Name(), segment, name)()

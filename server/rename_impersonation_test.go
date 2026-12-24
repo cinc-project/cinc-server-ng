@@ -46,10 +46,11 @@ func TestWebUIRequestNeverRunsAsClient(t *testing.T) {
 		t.Errorf("webui as client body = %s, want %s", body, want)
 	}
 
-	// mallory takes the validator's name and drops her key.
+	// mallory takes the validator's name and drops her key, through the
+	// console: a request signed with that key could not.
 	mustStatus(t, signedAs(t, "mallory", malloryKey, "PUT", srv.URL()+"/users/mallory",
 		validUserBody(t, `{"name":"acme-validator"}`)), http.StatusCreated)
-	mustStatus(t, signedAs(t, "acme-validator", malloryKey, "DELETE",
+	mustStatus(t, webuiSignedAs(t, srv, "acme-validator", "DELETE",
 		srv.URL()+"/users/acme-validator/keys/default", ""), http.StatusOK)
 
 	// Her console session must not become the validator client.
@@ -111,7 +112,9 @@ func TestUserCannotTakeSameNamedClientsKey(t *testing.T) {
 
 	// Adding the client's key, or rotating a key to it, is refused.
 	mustStatus(t, signedAs(t, "web01", malloryKey, "POST", users+"/keys", keyBody(t, "stolen", clientPub)), http.StatusConflict)
-	mustStatus(t, signedAs(t, "web01", malloryKey, "PUT", users+"/keys/default", `{"public_key":`+jsonString(clientPub)+`}`), http.StatusConflict)
+	// (The key that signs a request cannot be changed by it, so another does.)
+	second := addKey(t, srv, users+"/keys", `{"name":"second","create_key":true,"expiration_date":"infinity"}`)
+	mustStatus(t, signedAs(t, "web01", second, "PUT", users+"/keys/default", `{"public_key":`+jsonString(clientPub)+`}`), http.StatusConflict)
 	mustStatus(t, signedV0(t, "web01", malloryKey, "PUT", users,
 		validUserBody(t, `{"name":"web01","public_key":`+jsonString(clientPub)+`}`)), http.StatusConflict)
 

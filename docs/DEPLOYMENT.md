@@ -262,7 +262,9 @@ with at the moment of each request: its unexpired keys, as
 `GET /users/pivotal/keys` lists them, and only while `pivotal` is the
 superuser. Rotating `pivotal`'s key through the keys API therefore rotates
 the webui key too: the old key stops working for the console at once, and
-the console must be given the new private key.
+the console must be given the new private key. A key cannot be changed or
+deleted by a request it signed, as on Chef Infra Server, so add the new key
+first and sign the removal of the old one with it.
 
 `--key-out` writes the private key the server bootstrapped `pivotal` with,
 the only one it holds. Once `pivotal` has replaced, deleted or let that key
