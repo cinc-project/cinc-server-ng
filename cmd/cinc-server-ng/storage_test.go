@@ -66,3 +66,51 @@ func TestStorageResetCredentialsNeedsSomewhereForTheKey(t *testing.T) {
 		t.Error("a refused reset created the database")
 	}
 }
+
+func TestStorageStatusMigrateAndCopy(t *testing.T) {
+	dir := t.TempDir()
+	db, copied := filepath.Join(dir, "x.db"), filepath.Join(dir, "copy.db")
+	command := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := run(append([]string{"storage"}, args...), &out)
+		return out.String(), err
+	}
+	for _, c := range []string{"status", "migrate"} {
+		if out, err := command(c, "--storage", "sqlite", "--db", db); err == nil {
+			t.Errorf("%s of a missing database: %s", c, out)
+		}
+	}
+	if _, err := os.Stat(db); err == nil {
+		t.Fatal("asking about a database created it")
+	}
+	if err := run([]string{"--init", "--storage", "sqlite", "--db", db}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := command("status", "--storage", "sqlite", "--db", db); err != nil || !strings.Contains(out, "in use:  no") || !strings.Contains(out, "(current)") {
+		t.Errorf("status = %s (%v)", out, err)
+	}
+	if out, err := command("migrate", "--storage", "sqlite", "--db", db); err != nil || !strings.Contains(out, "nothing to do") {
+		t.Errorf("migrate = %s (%v)", out, err)
+	}
+	if out, err := command("copy", "--from", "sqlite", "--from-opt", "path="+db, "--to", "sqlite", "--to-opt", "path="+copied); err != nil || !strings.Contains(out, "copied and compared 1 organizations") {
+		t.Errorf("copy = %s (%v)", out, err)
+	}
+	if err := run([]string{"--init", "--storage", "sqlite", "--db", copied}, io.Discard); err != nil {
+		t.Errorf("the copy does not start: %v", err)
+	}
+
+	b, err := sqlite.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if out, err := command("status", "--storage", "sqlite", "--db", db); err != nil || !strings.Contains(out, "in use:  yes, by process ") {
+		t.Errorf("status while in use = %s (%v)", out, err)
+	}
+	if out, err := command("migrate", "--storage", "sqlite", "--db", db); err == nil {
+		t.Errorf("migrate while in use = %s", out)
+	}
+	if !b.Held() {
+		t.Error("asking cost the owner its store")
+	}
+}

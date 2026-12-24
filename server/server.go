@@ -168,6 +168,12 @@ type Options struct {
 	// embedding tests inject a specific store.Backend (e.g. a shared in-memory
 	// SQLite DB).
 	Backend store.Backend
+	// StorageKeyFile is a file of keys that encrypt the private keys and
+	// password hashes in the store: 32 random bytes in base64 on each line. The
+	// first encrypts, and any of them decrypts, so that putting a new one first
+	// and restarting replaces it. Storage that is not local to this host needs
+	// one, and a store that has been given one cannot be opened without it.
+	StorageKeyFile string
 
 	// certs, set by a Runner, is the certificate it already loaded, and ctx ends
 	// an attempt to open the store.
@@ -284,10 +290,12 @@ func requireFresh(st *store.Store) error {
 // ResetCredentials gives the superuser of the store opts names a new key,
 // replacing every key it holds, and returns the private half as PEM. It is the
 // way back for a store New refuses with ErrAdminKeyMissing, and serves nothing
-// itself: no server may be running on the store.
+// itself: no server may be running on the store. If the storage key has been
+// lost, StorageKeyFile names a new one, and every credential the old one sealed
+// is discarded and logged.
 func ResetCredentials(opts Options) (keyPEM []byte, err error) {
 	opts.withDefaults()
-	st, err := buildStore(opts)
+	st, err := buildStore(opts, true)
 	if err != nil {
 		return nil, err
 	}
@@ -541,7 +549,7 @@ func New(opts Options) (_ *Server, err error) {
 			return nil, err
 		}
 	}
-	st, err := buildStore(opts)
+	st, err := buildStore(opts, false)
 	if err != nil {
 		return nil, err
 	}

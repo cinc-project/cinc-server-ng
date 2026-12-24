@@ -8,6 +8,7 @@ import (
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
+	"github.com/cinc-project/cinc-server-ng/internal/store/sealed"
 )
 
 // authenticate_user validates a user's password. Passwords are stored
@@ -109,6 +110,11 @@ func (a *API) authenticateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stored, ok, err := global.Get(PasswordsCollection, name)
+	if errors.Is(err, sealed.ErrUnreadable) {
+		// Only this user is out, until their password is set again.
+		a.log().Error("a user cannot log in", "user", name, "error", err)
+		ok, err = false, nil
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

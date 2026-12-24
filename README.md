@@ -341,6 +341,44 @@ takes over once the first has stopped. It gives up after `--storage-wait`: two
 minutes by default, `0` not to wait, or `forever` for a
 [standby](docs/DEPLOYMENT.md#run-one-active-instance).
 
+**Encrypted credentials.** The store holds the private keys of the superuser and
+the validators, and users' password hashes. To keep a copy of the database from
+giving those away, name a file of storage keys:
+
+```sh
+openssl rand -base64 32 > storage.key && chmod 600 storage.key
+cinc-server-ng --storage sqlite --db cinc.db --storage-key-file storage.key
+```
+
+- The credentials are encrypted at the first start with a key, and the store
+  cannot be opened without it afterwards. They may still be readable in older
+  backups and unused parts of the file, so rotate the superuser's and validators'
+  keys then.
+- Keep the key file apart from the database and its backups. A backup needs the
+  key it was made with.
+- To change the key, add the new one as the first line and restart. Keep the old
+  line for as long as you keep backups made with it.
+- If the key is lost, `storage reset-credentials` with a new key file discards what
+  the old one encrypted: the superuser gets a new key, and users need new
+  passwords. Nodes keep working. It discards the same for a wrong key file, so
+  check that first.
+- Nothing else is encrypted, such as data bags and node attributes. It also does not
+  stop someone who can write to the database, who could replace a public key.
+
+**Maintenance.** These work on a store that no server is using (`status` on any):
+
+| command | does |
+|---|---|
+| `storage status` | says whether a server is using it, and its schema version |
+| `storage migrate` | brings the schema up to date without starting a server |
+| `storage copy` | copies one into an empty one, and compares them |
+| `storage reset-credentials` | gives the superuser a new key |
+
+```sh
+cinc-server-ng storage copy --from sqlite --from-opt path=cinc.db \
+  --to sqlite --to-opt path=copy.db --to-key-file storage.key
+```
+
 **Backups** are delegated to the backend; cinc-server-ng ships no backup subsystem.
 For SQLite, any of these gives a consistent copy:
 
