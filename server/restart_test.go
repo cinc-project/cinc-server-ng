@@ -9,9 +9,14 @@ import (
 	"time"
 )
 
+// stopServer stops s, failing the test if it does not stop cleanly. The client
+// may have dialed a connection it then had no use for, and http.Server.Shutdown
+// waits up to 5 seconds for a request on one, so the deadline is longer than
+// that; closing the client's idle connections usually spares the wait.
 func stopServer(t *testing.T, s *Server) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	http.DefaultClient.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := s.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
