@@ -90,6 +90,9 @@ eq "admin key" "$(stat -c '%a %U' "$keys/pivotal.pem")" "600 $svc"
 eq "TLS directory" "$(stat -c '%a %U %G' $tls)" "750 root $svc"
 eq "TLS key" "$(stat -c '%a %U %G' $tls/server.key)" "640 root $svc"
 curl -s --cacert $tls/server.crt -o /dev/null "https://$(uname -n)/_status" || fail "the certificate does not verify for this host's name"
+text=$(openssl x509 -noout -text -in $tls/server.crt)
+grep -q 'CA:FALSE' <<<"$text" || fail "the certificate is not marked CA:FALSE: $text"
+if grep -q 'CA:TRUE' <<<"$text"; then fail "the certificate is marked as a CA: $text"; fi
 cinc-server-ng healthcheck --addr 127.0.0.1:443 --tls || fail "healthcheck"
 eq "database" "$(stat -c '%a %U' "$state/cinc.db")" "600 $svc"
 
