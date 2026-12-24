@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -96,10 +97,23 @@ func (a *API) searchDoc(coll, id string, raw []byte, mergeAttrs bool) (merged ma
 	if mergeAttrs {
 		searchable = nodeSearchDoc(doc)
 	}
-	fields = search.Flatten(searchable)
+	fields = searchFields(coll, searchable)
 
 	a.search.store(key, searchEntry{raw: raw, merged: searchable, fields: fields})
 	return searchable, fields, true
+}
+
+// searchFields flattens the searchable view of a document in coll. A data bag
+// item is searchable by the data_bag and chef_type erchef gives it when
+// indexing (chef_data_bag_item:ejson_for_indexing), which replace any of its
+// own but are no part of the item a partial search projects from.
+func searchFields(coll string, view map[string]any) map[string][]string {
+	if bag, ok := strings.CutPrefix(coll, dataBagItemsColl("")); ok {
+		view = maps.Clone(view)
+		view["data_bag"] = bag
+		view["chef_type"] = chefTypeDataBagItem
+	}
+	return search.Flatten(view)
 }
 
 // searchDocCached returns the cached searchable view for a document if one is
@@ -535,11 +549,14 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	if partial == nil {
 		rows := make([]json.RawMessage, len(window))
 		for i, m := range window {
-			if idx.aclObject != "" {
+			switch {
+			case idx.aclObject != "":
 				// A data bag item comes back through search in Chef's wrapped
 				// form, unlike the flat document a direct read returns.
 				rows[i] = wrapStoredDataBagItem(idx.aclObject, m.id, m.raw)
-			} else {
+			case idx.collection == "clients":
+				rows[i] = clientSearchRow(r, m.raw)
+			default:
 				rows[i] = m.raw
 			}
 		}
@@ -548,6 +565,13 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.writePartialSearch(w, r, org, idx, partial, total, start, window)
+}
+
+// clientSearchRow is a stored client as search returns it: the document a
+// direct read gives at the request's API version (both are erchef's
+// chef_client:assemble_client_ejson).
+func clientSearchRow(r *http.Request, raw []byte) []byte {
+	return enveloped("clients", orgSegment(r), actorView(r, raw))
 }
 
 // nodeSearchDoc produces the searchable view of a node, as erchef's

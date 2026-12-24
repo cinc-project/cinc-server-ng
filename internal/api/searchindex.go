@@ -166,14 +166,16 @@ func (f *fieldIndex) each(fn func(value string, ids *idSet) bool) bool {
 // postings view takes mu for each lookup it makes on the planner's behalf.
 type collIndex struct {
 	mu       sync.RWMutex
+	coll     string
 	merge    bool // node-style attribute precedence merge before flattening
 	fields   map[string]*fieldIndex
 	docTerms map[string][]term
 	all      map[string]struct{}
 }
 
-func newCollIndex(merge bool) *collIndex {
+func newCollIndex(coll string, merge bool) *collIndex {
 	return &collIndex{
+		coll:     coll,
 		merge:    merge,
 		fields:   map[string]*fieldIndex{},
 		docTerms: map[string][]term{},
@@ -194,7 +196,7 @@ func (c *collIndex) putRaw(id string, raw []byte) {
 	if c.merge {
 		searchable = nodeSearchDoc(doc)
 	}
-	c.put(id, search.Flatten(searchable))
+	c.put(id, searchFields(c.coll, searchable))
 }
 
 // put replaces a document's entry with the given flattened fields.
@@ -395,7 +397,7 @@ func (s *searchIndexes) get(org *store.Org, coll string, merge bool) (*collIndex
 		s.mu.Unlock()
 		return idx, nil
 	}
-	idx = newCollIndex(merge)
+	idx = newCollIndex(coll, merge)
 	idx.mu.Lock()
 	s.m[key] = idx
 	s.mu.Unlock()

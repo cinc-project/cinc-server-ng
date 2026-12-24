@@ -151,7 +151,7 @@ func heapInUse() uint64 {
 func TestSearchIndexWideDocumentHeap(t *testing.T) {
 	raw := wideNode(2_000_000)
 	before := heapInUse()
-	ci := newCollIndex(true)
+	ci := newCollIndex("nodes", true)
 	ci.putRaw("wide", raw)
 	retained := heapInUse() - before
 	fields := len(ci.fields)
@@ -170,7 +170,7 @@ func TestSearchIndexWideDocumentHeap(t *testing.T) {
 // A field moves between holding one value and several as documents come and
 // go; every lookup must answer the same through those transitions.
 func TestSearchIndexFieldValueTransitions(t *testing.T) {
-	ci := newCollIndex(false)
+	ci := newCollIndex("nodes", false)
 	look := func(what string, got search.DocIDs, want ...string) {
 		t.Helper()
 		ids := make([]string, 0, len(got))
