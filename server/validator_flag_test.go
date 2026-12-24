@@ -89,27 +89,6 @@ func TestOrgAdminSetsValidatorFlag(t *testing.T) {
 	}
 }
 
-// TestOrgValidatorWithoutFlagHoldsNothingOnClientsItRegisters: the org's
-// validator is granted create on the clients container by name, so it is
-// treated as the validator by that name too. With its flag cleared (here by
-// the superuser), it still holds nothing on the clients it registers, and
-// still may not create a validator.
-func TestOrgValidatorWithoutFlagHoldsNothingOnClientsItRegisters(t *testing.T) {
-	srv := startServer(t, Options{Orgs: []string{"acme"}, EnforceACL: true})
-	acme := srv.URL() + "/organizations/acme"
-	vkey := srv.ValidatorKey("acme")
-
-	mustStatus(t, signed(t, srv, "PUT", acme+"/clients/acme-validator", `{"name":"acme-validator","validator":false}`), http.StatusOK)
-	if got := clientValidatorFlag(t, srv, acme+"/clients/acme-validator"); got != false {
-		t.Fatalf("validator = %v after the superuser cleared it, want false", got)
-	}
-
-	createClientAndKey(t, srv, acme, "web01")
-	mustStatus(t, signedAs(t, "acme-validator", vkey, "POST", acme+"/clients/web01/keys", stealKeyBody), http.StatusForbidden)
-	assertClientACLActors(t, srv, acme+"/clients/web01/_acl?detail=granular", "web01")
-	mustStatus(t, signedAs(t, "acme-validator", vkey, "POST", acme+"/clients", `{"name":"evil","validator":true}`), http.StatusForbidden)
-}
-
 // TestUnflaggedOrgValidatorRemovedFromClientACLsOnStart: a durable store where
 // the org's validator had lost its flag and was granted, as creator, every
 // permission on the clients it registered is repaired on restart.

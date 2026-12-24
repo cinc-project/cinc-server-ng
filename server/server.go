@@ -377,8 +377,9 @@ func upgradeACLActors(st *store.Store) error {
 }
 
 // upgradeValidatorClientACLs takes each org's validators off the stored ACLs
-// of the clients they registered (see api.UpgradeValidatorClientACLs).
-func upgradeValidatorClientACLs(st *store.Store) error {
+// of the clients they registered, and off the clients container's (see
+// api.UpgradeValidatorClientACLs and api.UpgradeValidatorCreate).
+func upgradeValidatorClientACLs(st *store.Store, logger *slog.Logger) error {
 	names, err := st.ListOrgs()
 	if err != nil {
 		return err
@@ -393,6 +394,14 @@ func upgradeValidatorClientACLs(st *store.Store) error {
 		}
 		if err := api.UpgradeValidatorClientACLs(org); err != nil {
 			return fmt.Errorf("upgrade org %q client ACLs: %w", name, err)
+		}
+		flagged, err := api.UpgradeValidatorCreate(org)
+		if err != nil {
+			return fmt.Errorf("upgrade org %q clients container ACL: %w", name, err)
+		}
+		if len(flagged) > 0 {
+			logger.Warn("these clients are flagged validator, which now lets them register clients; "+
+				"clear the flag of any that should not", "org", name, "clients", flagged)
 		}
 	}
 	return nil
@@ -605,7 +614,7 @@ func New(opts Options) (*Server, error) {
 
 	// Versions before it gave a validator every permission on each client it
 	// registered. It runs after upgradeACLActors, which types the lists it edits.
-	if err := upgradeValidatorClientACLs(st); err != nil {
+	if err := upgradeValidatorClientACLs(st, opts.Logger); err != nil {
 		return nil, err
 	}
 

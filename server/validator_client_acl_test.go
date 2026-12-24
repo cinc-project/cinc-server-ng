@@ -101,9 +101,7 @@ func TestValidatorCannotCreateValidator(t *testing.T) {
 
 // TestOtherValidatorHoldsNothingOnClientsItRegisters: erchef recognizes a
 // validator by its client record's validator flag, not by its name, so a second
-// validator an admin lets create clients is treated the same way. (The create
-// entry the admin gave it on the clients container is copied onto the new
-// client, as erchef copies it; create on a client grants nothing.)
+// validator is treated the same way.
 func TestOtherValidatorHoldsNothingOnClientsItRegisters(t *testing.T) {
 	srv := startServer(t, Options{Orgs: []string{"acme"}, EnforceACL: true})
 	acme := srv.URL() + "/organizations/acme"
@@ -121,10 +119,6 @@ func TestOtherValidatorHoldsNothingOnClientsItRegisters(t *testing.T) {
 		t.Fatal(err)
 	}
 	vkey := []byte(created.ChefKey.PrivateKey)
-	// Baseline: val2 may not register clients until an admin lets it.
-	mustStatus(t, signedAs(t, "val2", vkey, "POST", acme+"/clients", `{"name":"web00"}`), http.StatusForbidden)
-	mustStatus(t, signed(t, srv, "PUT", acme+"/containers/clients/_acl/create",
-		`{"create":{"actors":["acme-validator","val2"],"groups":["admins"]}}`), http.StatusOK)
 	mustStatus(t, signedAs(t, "val2", vkey, "POST", acme+"/clients", `{"name":"web01"}`), http.StatusCreated)
 
 	mustStatus(t, signedAs(t, "val2", vkey, "POST", acme+"/clients/web01/keys", `{"name":"stolen","create_key":true,"expiration_date":"infinity"}`), http.StatusForbidden)

@@ -95,9 +95,12 @@ of any kind (node, role, environment, client, data bag, cookbook, cookbook
 artifact, policy, policy group or group) starts from its container's ACL (so
 narrowing a container narrows what is created in it afterwards), its creator
 is granted full control of it (except a validator, which holds nothing on the
-clients it registers and cannot create another validator; unlike Chef Infra
-Server, only an org admin or the superuser may change a client's `validator`
-flag, and `<org>-validator` counts as a validator whatever its flag), a new container
+clients it registers and cannot create another validator). A client's `validator`
+flag is what lets it register other clients, whatever the ACLs say, so clearing
+the flag revokes that; unlike Chef Infra Server, only an org admin or the
+superuser may change it on an existing client. Creating a client with the flag
+takes create on the `clients` container, which only admins hold by default, and
+a validator made that way stays one if its creator later loses that right. A new container
 holds only its creator, a new group starts with no members (they are added
 with a `PUT`), a registered client holds its own record and keys, joins the
 org's `clients` group and can create and manage its own node, and the

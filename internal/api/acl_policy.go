@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -123,16 +122,6 @@ func orgACL() map[string]any {
 	return policyACL(grant{"admins", aclPerms}, grant{"users", []string{"read"}})
 }
 
-// validatorClientsACL is the clients container ACL stored at org creation:
-// erchef's, plus the org's validator on create so the validator key can
-// register clients. (erchef keeps the validator out of the ACL and lets it
-// create clients through a special case in the clients handler instead.)
-func validatorClientsACL(validator string) map[string]any {
-	acl := containerACL("clients")
-	acl["create"].(map[string]any)["clients"] = []string{validator}
-	return acl
-}
-
 // legacyClientsACL is the clients container ACL versions before this table
 // stored at org creation: the permissive object default, which gives the
 // clients group read on the clients container, with the validator on create.
@@ -168,7 +157,56 @@ func UpgradeOrgACLs(org *store.Org) error {
 	if !bytes.Equal(raw, mustEncode(legacyClientsACL(validator))) {
 		return nil
 	}
-	return org.Put("acls", key, mustEncode(validatorClientsACL(validator)))
+	return org.Put("acls", key, mustEncode(containerACL("clients")))
+}
+
+// validatorCreateUpgrade records UpgradeValidatorCreate in upgradesColl.
+const validatorCreateUpgrade = "validator_create"
+
+// UpgradeValidatorCreate makes the validator flag alone decide who registers
+// clients in an org from before it did, as in erchef. Those versions put the
+// org's validator on create in the clients container's ACL when they created
+// the org, and that entry was its right to register clients. It would outlive
+// the flag, so it is taken off, and the rest of the ACL left as it is.
+//
+// It returns the other clients flagged validator, sorted: the flag gave them
+// nothing before, and a client could set its own until 0.23.1, so an admin
+// should hear of them. It does all this once per org, so that an admin may add
+// the validator back. It must run after UpgradeACLActors, which types the list
+// it edits.
+func UpgradeValidatorCreate(org *store.Org) (flagged []string, err error) {
+	if _, done, err := org.Get(upgradesColl, validatorCreateUpgrade); err != nil || done {
+		return nil, err
+	}
+	validator := org.Name() + "-validator"
+	key := aclKey("containers", "clients")
+	raw, ok, err := org.Get("acls", key)
+	if err != nil {
+		return nil, err
+	}
+	var acl map[string]any
+	if ok && json.Unmarshal(raw, &acl) == nil {
+		if ace, ok := acl["create"].(map[string]any); ok {
+			users, clients, groups := aceMembers(ace)
+			if slices.Contains(clients, validator) {
+				kept := slices.DeleteFunc(slices.Clone(clients), func(c string) bool { return c == validator })
+				acl["create"] = typedACE(users, kept, groups)
+				if err := org.Put("acls", key, mustEncode(acl)); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if err := org.Range("clients", func(name string, raw []byte) bool {
+		if name != validator && flaggedValidator(raw) {
+			flagged = append(flagged, name)
+		}
+		return true
+	}); err != nil {
+		return nil, err
+	}
+	slices.Sort(flagged)
+	return flagged, org.Put(upgradesColl, validatorCreateUpgrade, []byte(`{}`))
 }
 
 // UpgradeValidatorClientACLs takes the org's validators off the stored ACLs of
@@ -176,9 +214,9 @@ func UpgradeOrgACLs(org *store.Org) error {
 // permission on each client it registered, which let anyone with the validator
 // key add a key to those clients; erchef creates them as the authz superuser
 // and the validator holds nothing on them. A validator is a client flagged
-// validator or the org's validator by name, as in isValidatorClient, so the
-// org's validator is taken off even if its flag was cleared. A validator's own ACL keeps it, and ACLs
-// of other object types are left alone. It is idempotent, and on a store with
+// validator or the org's validator by name: those versions let it register
+// clients by that name, so it is taken off even if its flag was cleared. A
+// validator's own ACL keeps it, and ACLs of other object types are left alone. It is idempotent, and on a store with
 // nothing to convert it reads the clients and acls collections once and writes
 // nothing. It must run after UpgradeACLActors, which types the clients lists
 // it edits.
@@ -190,10 +228,7 @@ func UpgradeValidatorClientACLs(org *store.Org) error {
 			validators = append(validators, key)
 			return true
 		}
-		if !bytes.Contains(raw, []byte(`"validator"`)) {
-			return true
-		}
-		if doc, err := chefjson.DecodeObject(raw); err == nil && doc["validator"] == true {
+		if flaggedValidator(raw) {
 			validators = append(validators, key)
 		}
 		return true

@@ -171,6 +171,21 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 		}
 		return r, true
 	}
+	// A validator registers clients by its flag, whatever the clients
+	// container's ACL says: erchef makes that one create as the authz superuser
+	// (oc_chef_wm_base:create_in_container). createActor refuses it another
+	// validator.
+	if actor.IsClient && check.aclType == "containers" && check.aclName == "clients" && check.perm == "create" {
+		validator, err := isValidatorClient(org, actor.Name)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return r, false
+		}
+		if validator {
+			actor.asValidator = true
+			return r.WithContext(WithActor(r.Context(), actor)), true
+		}
+	}
 	for c := check; c != nil; c = c.also {
 		typ, name, perm, err := effectivePerm(org, c)
 		if err != nil {
@@ -818,6 +833,10 @@ type Actor struct {
 	// credential checks (authenticate_user), while object operations still run
 	// as this actor under its own ACLs.
 	ViaWebUI bool
+	// asValidator marks a request allowed because its client is a validator
+	// (authorize). It stays one to the end, though the flag be cleared
+	// meanwhile: it may not create a validator, nor is it granted the client.
+	asValidator bool
 	// KeyName names the actor's key that signed the request, or is empty when
 	// none of its own did (a web-UI request signed with another key). When the
 	// actor holds the key under several names it is the first in name order.

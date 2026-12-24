@@ -109,12 +109,9 @@ func createOrganization(st *store.Store, name, fullName string, key *rsa.Private
 	validator := name + "-validator"
 	clientDoc := fmt.Sprintf(`{"name":%q,"clientname":%q,"validator":true,"public_key":%q}`,
 		validator, validator, string(pubPEM))
-	// The clients container ACL is erchef's plus the validator on create, so
-	// the validator key can register clients/nodes (see validatorClientsACL).
-	// Every other container (nodes included, where the clients group holds
-	// create), each default group and the organization fall back to erchef's
-	// org policy (fallbackACL) and need no stored row.
-	clientsACL := validatorClientsACL(validator)
+	// The containers, default groups and organization fall back to erchef's org
+	// policy (fallbackACL) and need no stored ACL. The validator's flag is what
+	// lets it register clients.
 	privPEM := auth.EncodePrivateKeyPEM(key)
 
 	// Provision the org atomically: a failure partway through (more likely on a
@@ -132,9 +129,6 @@ func createOrganization(st *store.Store, name, fullName string, key *rsa.Private
 			return err
 		}
 		if err := org.Put("clients", validator, []byte(clientDoc)); err != nil {
-			return err
-		}
-		if err := org.Put("acls", aclKey("containers", "clients"), mustEncode(clientsACL)); err != nil {
 			return err
 		}
 		if keepKey {

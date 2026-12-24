@@ -61,7 +61,13 @@ func seedAuthz(org *store.Org) error {
 			}
 		}
 	}
-	return org.Put(upgradesColl, publicKeyReadersGroup, []byte(`{}`))
+	// A new org needs none of these.
+	for _, done := range []string{publicKeyReadersGroup, validatorCreateUpgrade} {
+		if err := org.Put(upgradesColl, done, []byte(`{}`)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // upgradesColl records, in each org, the one-time upgrades that need no

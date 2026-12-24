@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -103,8 +104,8 @@ func creatorACL(org *store.Org, typ, name string, creator Actor) (store.Write, e
 	if creator.IsClient {
 		kind = "clients"
 	}
-	validator := false
-	if typ == "clients" && creator.IsClient {
+	validator := creator.asValidator
+	if typ == "clients" && creator.IsClient && !validator {
 		if validator, err = isValidatorClient(org, creator.Name); err != nil {
 			return store.Write{}, err
 		}
@@ -121,32 +122,28 @@ func creatorACL(org *store.Org, typ, name string, creator Actor) (store.Write, e
 	return store.Write{Collection: "acls", Key: aclKey(typ, name), Value: mustEncode(acl)}, nil
 }
 
-// isValidatorClient reports whether name is a client of org that acts as a
-// validator: its record is flagged validator, which is how erchef recognizes
-// one (#chef_client{validator = true}) whatever its name, or it is the org's
-// validator, "<org>-validator".
-//
-// The name is there because it is what lets the org's validator create clients
-// here: erchef lets a validator create clients because of its flag and keeps
-// it out of the clients container's ACL, while this server grants that create
-// to the name (validatorClientsACL). Were the exemption keyed off the flag
-// alone, the org's validator with its flag cleared would keep the create the
-// container grants its name and be granted, as creator, every client it
-// registered from then on. The org's validator cannot be renamed (scopedPut),
-// so the name stays bound to it.
+// isValidatorClient reports whether name is a client of org flagged validator,
+// which is how erchef recognizes one (#chef_client{validator = true}), whatever
+// its name. The flag is the whole of a validator's right to register clients
+// (authorize). An update may change it only for an org admin
+// (preserveValidatorFlag). As in erchef, whoever holds create on the clients
+// container may create a client with it, bar a validator: by default the
+// admins, and the validator so made stays one if their create is taken away.
 func isValidatorClient(org *store.Org, name string) (bool, error) {
 	raw, ok, err := org.Get("clients", name)
 	if err != nil || !ok {
 		return false, err
 	}
-	if name == org.Name()+"-validator" {
-		return true, nil
+	return flaggedValidator(raw), nil
+}
+
+// flaggedValidator reports whether a stored client is flagged validator.
+func flaggedValidator(raw []byte) bool {
+	if !bytes.Contains(raw, []byte(`"`+validatorField+`"`)) {
+		return false // most clients, without decoding them
 	}
 	doc, err := chefjson.DecodeObject(raw)
-	if err != nil {
-		return false, nil
-	}
-	return doc["validator"] == true, nil
+	return err == nil && doc[validatorField] == true
 }
 
 // grantAll adds name, as an actor of kind ("users" or "clients"), to every
@@ -162,9 +159,7 @@ func grantAll(acl map[string]any, kind, name string) {
 
 // creationACL is the ACL a new object of type typ starts from before its
 // creator is added: a copy of its container's effective ACL, typed as users,
-// clients and groups. The clients container stored here also names the org's
-// validator on create, which erchef handles in its clients handler rather than
-// in the ACL, so that entry is left off the copy.
+// clients and groups.
 func creationACL(org *store.Org, typ string) (map[string]any, error) {
 	if typ == "users" {
 		return defaultACL(), nil
@@ -173,15 +168,10 @@ func creationACL(org *store.Org, typ string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	validator := org.Name() + "-validator"
 	acl := map[string]any{}
 	for _, p := range aclPerms {
 		ace, _ := container[p].(map[string]any)
-		clients := aceStrings(ace["clients"])
-		if typ == "clients" {
-			clients = slices.DeleteFunc(clients, func(c string) bool { return c == validator })
-		}
-		acl[p] = typedACE(aceStrings(ace["users"]), clients, aceStrings(ace["groups"]))
+		acl[p] = typedACE(aceStrings(ace["users"]), aceStrings(ace["clients"]), aceStrings(ace["groups"]))
 	}
 	return acl, nil
 }
@@ -344,9 +334,9 @@ func loadACL(org *store.Org, typ, name string) (map[string]any, error) {
 //
 // The organization, its containers and its default groups instead report the
 // ACL erchef's org creation policy (oc_chef_authz_org_creator) gives them; see
-// acl_policy.go. None of them gets an ACL written when it is created here
-// (bar the clients container, for the validator), so the policy has to live in
-// the fallback, and it is what keeps authority over the org with the admins:
+// acl_policy.go. None of them gets an ACL written when it is created here, so
+// the policy has to live in the fallback, and it is what keeps authority over
+// the org with the admins:
 //
 //   - The organization. Update on it is what invites, rescinds and removes
 //     members. The users group holds read on it and nothing else; the clients
@@ -365,12 +355,6 @@ func fallbackACL(org *store.Org, typ, name string) (map[string]any, error) {
 	case "organizations":
 		return orgACL(), nil
 	case "containers":
-		// The clients container's ACL is stored at org creation with the
-		// validator on create; should that row go (the superuser deleted the
-		// container), fall back to the same ACL so registration keeps working.
-		if name == "clients" {
-			return validatorClientsACL(org.Name() + "-validator"), nil
-		}
 		return containerACL(name), nil
 	case "groups":
 		if slices.Contains(defaultGroups, name) {
