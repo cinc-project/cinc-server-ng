@@ -44,7 +44,20 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 		}
 		dropCaseVariants(obj, keyField)
 		name, _ := obj["name"].(string)
-		if name == "" {
+		if segment == "clients" {
+			if _, named := obj["name"]; !named && obj["clientname"] == nil {
+				writeError(w, http.StatusBadRequest, "Field 'name' missing")
+				return
+			}
+			var msg string
+			if name, msg = clientDestinationName(obj, ""); msg == "" {
+				msg = validateClientFields(obj, requestAPIVersion(r) >= 1)
+			}
+			if msg != "" {
+				writeError(w, http.StatusBadRequest, msg)
+				return
+			}
+		} else if name == "" {
 			// users may use "username" as the identity field
 			name, _ = obj["username"].(string)
 		}
@@ -61,10 +74,6 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 			lowerEmail(obj)
 			dropRequestedPrivilege(r, obj)
 			email = str(obj["email"])
-		}
-		if segment == "clients" && !clientNameRE.MatchString(name) {
-			writeError(w, http.StatusBadRequest, invalidClientNameMessage(name))
-			return
 		}
 		if pub := bodyPublicKey(obj); pub != "" && !validPublicKey(pub) {
 			writeError(w, http.StatusBadRequest, invalidPublicKeyMessage)
@@ -637,6 +646,9 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 		newName := name
 		if segment == "clients" {
 			dest, msg := clientDestinationName(obj, name)
+			if msg == "" {
+				msg = validateClientFields(obj, requestAPIVersion(r) >= 1)
+			}
 			if msg != "" {
 				writeError(w, http.StatusBadRequest, msg)
 				return
@@ -964,6 +976,27 @@ func clientDestinationName(obj map[string]any, pathName string) (string, string)
 		obj["clientname"] = s
 	}
 	return s, ""
+}
+
+// validateClientFields checks the types of a client body's optional fields, as
+// chef_client:client_spec does on create and update, and returns the 400
+// message for the first that is wrong. v1 is an API version of 1 or later.
+func validateClientFields(obj map[string]any, v1 bool) string {
+	if v, ok := obj["public_key"]; ok && v1 && !isString(v) {
+		return "Field 'public_key' invalid"
+	}
+	bools := []string{validatorField}
+	if !v1 {
+		bools = append(bools, "private_key")
+	}
+	for _, field := range bools {
+		if v, ok := obj[field]; ok {
+			if _, isBool := v.(bool); !isBool {
+				return "Field '" + field + "' invalid"
+			}
+		}
+	}
+	return ""
 }
 
 func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {

@@ -53,8 +53,10 @@ func malformedUpdate(r *http.Request, coll, name string) string {
 		if json.NewDecoder(r.Body).Decode(&obj) != nil || obj == nil {
 			return invalidJSON
 		}
-		_, msg := clientDestinationName(obj, name)
-		return msg
+		if _, msg := clientDestinationName(obj, name); msg != "" {
+			return msg
+		}
+		return validateClientFields(obj, requestAPIVersion(r) >= 1)
 	}
 	return ""
 }

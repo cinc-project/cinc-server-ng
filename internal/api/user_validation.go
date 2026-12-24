@@ -36,7 +36,7 @@ var userEmailRE = regexp.MustCompile(`(?i)^(?:[a-z0-9!#$%&'*+/=?^_` + "`" + `{|}
 // display_name is required on both. A locally authenticated user (no
 // external_authentication_uid) must carry a valid email on both, and a
 // password on create. Any password sent must be a string of at least 6
-// characters.
+// characters. The other fields erchef knows must have their types.
 func validateUser(obj, stored map[string]any, create bool) string {
 	if name, present := userNameField(obj); present {
 		if s, ok := name.(string); !ok || !userNameRE.MatchString(s) {
@@ -49,9 +49,26 @@ func validateUser(obj, stored map[string]any, create bool) string {
 	case !isString(v):
 		return "Field 'display_name' invalid"
 	}
+	// Null counts as absent here and below, where erchef refuses it: an update
+	// uses it to remove a field (mergeUser).
+	for _, field := range []string{"first_name", "last_name", "middle_name", "twitter_account",
+		"city", "country", "external_authentication_uid"} {
+		if v := obj[field]; v != nil && !isString(v) {
+			return "Field '" + field + "' invalid"
+		}
+	}
 	if pw, ok := obj["password"]; ok && pw != nil {
 		if s, ok := pw.(string); !ok || len(s) < minPasswordLen {
 			return "Password must have at least 6 characters"
+		}
+	}
+	if !create {
+		for _, field := range []string{"recovery_authentication_enabled", "private_key"} {
+			if v := obj[field]; v != nil {
+				if _, isBool := v.(bool); !isBool {
+					return "Field '" + field + "' invalid"
+				}
+			}
 		}
 	}
 	if externalAuthUID(obj, stored) != nil {
