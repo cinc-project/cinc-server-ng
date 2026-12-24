@@ -151,6 +151,17 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 				"expiration_date": "infinity",
 				"private_key":     string(auth.EncodePrivateKeyPEM(key)),
 			}
+			if !v1 {
+				resp["private_key"] = string(auth.EncodePrivateKeyPEM(key))
+			}
+		}
+		// At v0 erchef returns the keys at the top level instead, where
+		// chef-client's registration, which pins v0, reads them: a generated
+		// private key, and for a client the public key, generated or not
+		// (finalize_create_body in chef_wm_clients and oc_chef_wm_users).
+		// chef_key is an addition there.
+		if !v1 && segment == "clients" {
+			resp["public_key"] = obj["public_key"]
 		}
 		// The private key is never persisted; the public key lives top-level on
 		// the stored actor, and a password is kept out-of-band (for
