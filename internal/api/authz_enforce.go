@@ -618,10 +618,9 @@ func classifyEnvRoleRead(method, seg string, rest []string) (*authzCheck, bool) 
 	}
 	roleCheck := func(role, env string) *authzCheck {
 		c := &authzCheck{aclType: "roles", aclName: role, perm: "read",
-			existColl: "roles", existKey: role, existMsg: "Cannot find role " + role}
+			existColl: "roles", existKey: role, existMsg: notFoundMessage("roles", role)}
 		if env != "" {
-			typ, key, msg := envExist(env)
-			c.alsoExist = []existence{{typ, key, msg}}
+			c.alsoExist = []existence{{"environments", env, notFoundMessage("environments", env)}}
 		}
 		return c
 	}

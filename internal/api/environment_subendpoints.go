@@ -22,7 +22,7 @@ func (a *API) registerEnvironmentSubRoutes(mux *recordingMux) {
 	mux.HandleFunc("POST "+e+"/cookbook_versions", a.envCookbookVersions)
 	mux.HandleFunc("GET "+e+"/recipes", a.envRecipes)
 	mux.HandleFunc("GET "+e+"/nodes", a.envNodes)
-	mux.HandleFunc("GET "+e+"/roles/{role}", a.envRole)
+	mux.HandleFunc("GET "+e+"/roles/{role}", a.roleEnvironment)
 
 	const r = "/organizations/{org}/roles/{role}"
 	mux.HandleFunc("GET "+r+"/environments", a.roleEnvironments)
@@ -396,25 +396,29 @@ func (a *API) unreadableCookbooks(r *http.Request, org *store.Org, solved map[st
 	return denied, nil
 }
 
-func (a *API) envRole(w http.ResponseWriter, r *http.Request) {
+// roleEnvironment answers GET /roles/{role}/environments/{env} and
+// /environments/{env}/roles/{role}, one resource in erchef
+// (chef_wm_environment_roles): the role's run list in that environment.
+func (a *API) roleEnvironment(w http.ResponseWriter, r *http.Request) {
 	org := a.org(w, r)
 	if org == nil {
-		return
-	}
-	exists, err := envExists(org, r.PathValue("env"))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !exists {
-		writeError(w, http.StatusNotFound, "Cannot find environment "+r.PathValue("env"))
 		return
 	}
 	role, ok := loadRole(w, org, r.PathValue("role"))
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"run_list": roleRunList(role, r.PathValue("env"))})
+	env := r.PathValue("env")
+	exists, err := envExists(org, env)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !exists {
+		writeError(w, http.StatusNotFound, notFoundMessage("environments", env))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"run_list": roleRunList(role, env)})
 }
 
 func (a *API) roleEnvironments(w http.ResponseWriter, r *http.Request) {
@@ -438,18 +442,6 @@ func (a *API) roleEnvironments(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, envs)
 }
 
-func (a *API) roleEnvironment(w http.ResponseWriter, r *http.Request) {
-	org := a.org(w, r)
-	if org == nil {
-		return
-	}
-	role, ok := loadRole(w, org, r.PathValue("role"))
-	if !ok {
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"run_list": roleRunList(role, r.PathValue("env"))})
-}
-
 func loadRole(w http.ResponseWriter, org *store.Org, name string) (map[string]any, bool) {
 	raw, ok, err := org.Get("roles", name)
 	if err != nil {
@@ -457,30 +449,26 @@ func loadRole(w http.ResponseWriter, org *store.Org, name string) (map[string]an
 		return nil, false
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find role "+name)
+		writeError(w, http.StatusNotFound, notFoundMessage("roles", name))
 		return nil, false
 	}
 	role, err := chefjson.DecodeObject(raw)
 	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return nil, false
 	}
 	return role, true
 }
 
-// roleRunList returns the role's run list for env: its env_run_lists entry if
-// present, otherwise the base run_list (always used for _default).
-func roleRunList(role map[string]any, env string) []any {
-	if env != "_default" {
-		if erl, ok := role["env_run_lists"].(map[string]any); ok {
-			if rl, ok := erl[env].([]any); ok {
-				return rl
-			}
-		}
+// roleRunList returns the role's run list in env: run_list for _default, and
+// for any other its env_run_lists entry. A list the role does not have is nil,
+// which answers null: there is no falling back to run_list.
+func roleRunList(role map[string]any, env string) any {
+	if env == "_default" {
+		return role["run_list"]
 	}
-	if rl, ok := role["run_list"].([]any); ok {
-		return rl
-	}
-	return []any{}
+	envRunLists, _ := role["env_run_lists"].(map[string]any)
+	return envRunLists[env]
 }
 
 // depsolverItem is one run list item as erchef's depsolver reads it: a
