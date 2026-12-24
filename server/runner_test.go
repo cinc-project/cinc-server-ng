@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -242,5 +243,29 @@ func TestStandbyStatsNeedPassword(t *testing.T) {
 	r := startRunner(t, opts, RunnerOptions{StorageWait: WaitForever})
 	if code, _ := getAny(t, r.URL()+"/_stats"); code != 401 {
 		t.Errorf("without a password = %d, want 401", code)
+	}
+}
+
+// A waiting server gives a slow body no longer than a serving one does, or
+// clients that send none could take all of its connections.
+func TestStandbyBodyDeadline(t *testing.T) {
+	opts := Options{Storage: "sqlite", BodyTimeout: 300 * time.Millisecond,
+		StorageOpts: map[string]string{"path": filepath.Join(t.TempDir(), "x.db")}}
+	startServer(t, opts)
+	r := startRunner(t, opts, RunnerOptions{StorageWait: WaitForever})
+	for _, path := range []string{"/organizations/acme/nodes", "/_status", "/_live", "/_stats"} {
+		req, err := http.NewRequest("POST", r.URL()+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := net.Dial("tcp", req.URL.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sendHead(t, conn, req, 200)
+		if !serverHangsUp(conn, 3*time.Second) {
+			t.Errorf("%s: the connection is still open long after BodyTimeout", path)
+		}
+		_ = conn.Close()
 	}
 }

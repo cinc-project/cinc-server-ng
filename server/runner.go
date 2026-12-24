@@ -58,6 +58,7 @@ type Runner struct {
 	draining atomic.Bool
 	losses   atomic.Int64
 	stats    *metrics.Registry // what /_stats has to say while not serving
+	waiting  http.Handler      // notServing, with a server's limits on bodies
 
 	ctx     context.Context // ends with Stop
 	cancel  context.CancelFunc
@@ -95,6 +96,7 @@ func NewRunner(opts Options, run RunnerOptions) (*Runner, error) {
 	r.state.Store(stateStarting)
 	r.stats = metrics.NewRegistry()
 	r.measure(r.stats)
+	r.waiting = (&Server{opts: r.opts}).limitBody(http.HandlerFunc(r.notServing))
 	return r, nil
 }
 
@@ -126,6 +128,11 @@ func (r *Runner) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		s.handler.ServeHTTP(w, req)
 		return
 	}
+	r.waiting.ServeHTTP(w, req)
+}
+
+// notServing answers a request while there is no server to pass it to.
+func (r *Runner) notServing(w http.ResponseWriter, req *http.Request) {
 	switch req.URL.Path {
 	case api.LivePath:
 		api.WriteLive(w)
