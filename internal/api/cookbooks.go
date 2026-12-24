@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -429,15 +430,15 @@ func (a *API) listCookbooks(w http.ResponseWriter, r *http.Request) {
 // without building — and sorting — the version map for every other cookbook the
 // way cookbookVersions does. Returns nil if the cookbook has no versions.
 func cookbookVersionsFor(org *store.Org, name string) ([]string, error) {
-	var vers []string
-	err := org.Range("cookbooks", func(key string, _ []byte) bool {
-		if cb, version, ok := strings.Cut(key, "/"); ok && cb == name {
-			vers = append(vers, version)
-		}
-		return true
-	})
+	keys, err := org.Keys("cookbooks") // not Range, which reads every manifest
 	if err != nil {
 		return nil, err
+	}
+	var vers []string
+	for _, key := range keys {
+		if version, ok := strings.CutPrefix(key, name+"/"); ok {
+			vers = append(vers, version)
+		}
 	}
 	sort.Slice(vers, func(i, j int) bool { return compareVersions(vers[i], vers[j]) > 0 })
 	return vers, nil
@@ -665,14 +666,16 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// An overwrite drops the previous manifest's references just as a delete
-	// does, so it has to collect what those were the last reference to. Run
+	// An overwrite drops references of the previous manifest just as a delete
+	// does, so it has to collect what those were the last reference to. Only
+	// what the new manifest leaves out can be: the rest is not worth reading
+	// every manifest in the org for, and usually there is nothing else. Run
 	// after the Put, so gcOrphanedBlobs sees the new manifest and keeps anything
 	// it still points at.
 	if existed {
 		var old map[string]any
 		if json.Unmarshal(prev, &old) == nil {
-			if err := a.gcOrphanedBlobs(org, manifestChecksums(old)); err != nil {
+			if err := a.gcOrphanedBlobs(org, droppedChecksums(old, m)); err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -756,15 +759,13 @@ func deleteVersionedACL(org *store.Org, coll, name string) error {
 // hasVersion reports whether a versioned collection (cookbooks or cookbook
 // artifacts, keyed "name/version") holds any version of name.
 func hasVersion(org *store.Org, coll, name string) (bool, error) {
-	var found bool
-	err := org.Range(coll, func(key string, _ []byte) bool {
-		if cb, _, ok := strings.Cut(key, "/"); ok && cb == name {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found, err
+	keys, err := org.Keys(coll) // not Range, which reads every manifest
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(keys, func(key string) bool {
+		return strings.HasPrefix(key, name+"/")
+	}), nil
 }
 
 func (a *API) cookbooksLatest(w http.ResponseWriter, r *http.Request) {
@@ -861,6 +862,16 @@ func manifestChecksums(m map[string]any) []string {
 		}
 	})
 	return sums
+}
+
+// droppedChecksums returns the checksums manifest prev references and next does
+// not.
+func droppedChecksums(prev, next map[string]any) []string {
+	kept := map[string]bool{}
+	for _, sum := range manifestChecksums(next) {
+		kept[sum] = true
+	}
+	return slices.DeleteFunc(manifestChecksums(prev), func(sum string) bool { return kept[sum] })
 }
 
 // referencedChecksums returns the set of file-store checksums still referenced

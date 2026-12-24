@@ -1,8 +1,13 @@
 package api
 
 import (
+	"fmt"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
 // A file an open sandbox told its client needs no upload is not collected when
@@ -80,5 +85,79 @@ func TestBlobGCKeepsFilesOfOpenSandboxes(t *testing.T) {
 				t.Fatalf("file of an expired sandbox = %d, want 404", got)
 			}
 		})
+	}
+}
+
+// An overwrite that drops no file has nothing to collect, so it must not read
+// every other manifest in the org to find that out.
+func TestOverwriteDroppingNoFilesScansNoManifests(t *testing.T) {
+	st := store.New()
+	_, base, _ := newSweepAPI(t, st)
+	x, y := uploadBlob(t, base, "x"), uploadBlob(t, base, "y")
+	put := func(name string, want int, sums ...string) {
+		t.Helper()
+		if resp, b := do(t, "PUT", base+"/cookbooks/"+name+"/1.0.0", cookbookChecksumManifest(name, "1.0.0", sums...)); resp.StatusCode != want {
+			t.Fatalf("put %s = %d: %s", name, resp.StatusCode, b)
+		}
+	}
+	for i := range 50 {
+		put(fmt.Sprintf("other%d", i), 201, x)
+	}
+	put("web", 201, x)
+	for _, sums := range [][]string{{x}, {x, y}} { // unchanged, then one added
+		before := st.Counts().Reads.Load()
+		put("web", 200, sums...)
+		if got := st.Counts().Reads.Load() - before; got > 10 {
+			t.Errorf("overwrite to %d files read %d documents, want no scan of the other 50 manifests", len(sums), got)
+		}
+	}
+	// Baseline: dropping a file still collects it.
+	put("web", 200, x)
+	if got := fileStatus(t, base, y); got != 404 {
+		t.Fatalf("dropped file = %d, want 404", got)
+	}
+}
+
+// bodyCounter counts the document bodies Range hands out.
+type bodyCounter struct {
+	store.Backend
+	bodies atomic.Int64
+}
+
+func (b *bodyCounter) Range(org, coll string, fn func(string, []byte) bool) error {
+	return b.Backend.Range(org, coll, func(k string, raw []byte) bool {
+		b.bodies.Add(1)
+		return fn(k, raw)
+	})
+}
+
+// Listing one cookbook's versions, and asking whether a cookbook has any, need
+// only the keys: on SQLite reading the bodies too costs a copy of each manifest.
+func TestCookbookVersionLookupsReadNoManifests(t *testing.T) {
+	be := &bodyCounter{Backend: store.NewMemoryBackend()}
+	st := store.NewWithBackend(be)
+	_, base, _ := newSweepAPI(t, st)
+	x := uploadBlob(t, base, "x")
+	for _, v := range []string{"1.0.0", "1.10.0", "1.9.0"} {
+		if resp, b := doAt(t, "2", "PUT", base+"/cookbooks/web/"+v, manifest("web", v, x)); resp.StatusCode != 201 {
+			t.Fatalf("put %s = %d: %s", v, resp.StatusCode, b)
+		}
+	}
+	org, _, err := st.Org("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.bodies.Store(0)
+	vers, err := cookbookVersionsFor(org, "web")
+	if err != nil || !slices.Equal(vers, []string{"1.10.0", "1.9.0", "1.0.0"}) {
+		t.Fatalf("versions = %v, %v", vers, err)
+	}
+	for name, want := range map[string]bool{"web": true, "we": false, "webs": false} {
+		if got, err := hasVersion(org, "cookbooks", name); err != nil || got != want {
+			t.Errorf("hasVersion(%s) = %v, %v; want %v", name, got, err, want)
+		}
+	}
+	if got := be.bodies.Load(); got != 0 {
+		t.Errorf("read %d manifests, want 0", got)
 	}
 }
