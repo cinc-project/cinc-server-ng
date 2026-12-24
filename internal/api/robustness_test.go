@@ -38,7 +38,7 @@ func TestObjectNameRoundTrip(t *testing.T) {
 
 	for _, name := range trickyNames {
 		t.Run(name, func(t *testing.T) {
-			body, _ := json.Marshal(map[string]any{"name": name, "marker": "v"})
+			body, _ := json.Marshal(map[string]any{"name": name})
 			resp, b := do(t, "POST", srv.URL+base, string(body))
 			wantError(t, "create", resp, b, "Field 'name' invalid")
 			if resp, _ := do(t, "GET", srv.URL+base+"/"+url.PathEscape(name), ""); resp.StatusCode != http.StatusNotFound {

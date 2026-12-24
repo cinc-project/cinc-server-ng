@@ -3,6 +3,7 @@ package repo
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store"
@@ -97,7 +98,6 @@ func TestLoadNormalizesRunLists(t *testing.T) {
 	writeRepo(t, dir, map[string]string{
 		"nodes/web01.json":        `{"name":"web01","run_list":["nginx","recipe[nginx]"]}`,
 		"roles/web.json":          `{"name":"web","run_list":["a","a"],"env_run_lists":{"prod":["b"]}}`,
-		"environments/prod.json":  `{"name":"prod","run_list":["c"]}`,
 		"policy_groups/prod.json": `{"name":"prod","run_list":["d"]}`,
 	})
 	st := store.New()
@@ -106,9 +106,8 @@ func TestLoadNormalizesRunLists(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	for _, c := range []struct{ coll, key, want string }{
-		{"nodes", "web01", `{"name":"web01","run_list":["recipe[nginx]"]}`},
-		{"roles", "web", `{"name":"web","run_list":["recipe[a]"],"env_run_lists":{"prod":["recipe[b]"]}}`},
-		{"environments", "prod", `{"name":"prod","run_list":["c"]}`},
+		{"nodes", "web01", `{"name":"web01","run_list":["recipe[nginx]"],"chef_environment":"_default","json_class":"Chef::Node","chef_type":"node","normal":{},"default":{},"override":{},"automatic":{}}`},
+		{"roles", "web", `{"name":"web","run_list":["recipe[a]"],"env_run_lists":{"prod":["recipe[b]"]},"json_class":"Chef::Role","chef_type":"role","default_attributes":{},"override_attributes":{}}`},
 		{"policy_groups", "prod", `{"name":"prod","run_list":["d"]}`},
 	} {
 		raw, _, err := org.Get(c.coll, c.key)
@@ -210,7 +209,7 @@ func TestLoadStoresDocumentsAsTheAPIDoes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ coll, key, want string }{
-		{"nodes", "web", `{"normal":{"z":12345678901234567890,"a":1.0,"m":1000.0},"name":"web","name":"other"}`},
+		{"nodes", "web", `{"normal":{"z":12345678901234567890,"a":1.0,"m":1000.0},"name":"web","name":"other","chef_environment":"_default","json_class":"Chef::Node","chef_type":"node","default":{},"override":{},"automatic":{},"run_list":[]}`},
 		{"databag_items:bag", "i1", `{"zeta":1,"id":"i1","s":"café/"}`},
 	} {
 		raw, ok, err := org.Get(c.coll, c.key)
@@ -219,6 +218,40 @@ func TestLoadStoresDocumentsAsTheAPIDoes(t *testing.T) {
 		}
 		if string(raw) != c.want {
 			t.Errorf("%s/%s\n got %s\nwant %s", c.coll, c.key, raw, c.want)
+		}
+	}
+}
+
+// TestLoadFillsInMissingFields: an object file gets the fields erchef would
+// add if it were uploaded, and the name it is stored under.
+func TestLoadFillsInMissingFields(t *testing.T) {
+	root := t.TempDir()
+	for file, body := range map[string]string{
+		"nodes/web.json":        `{"run_list":["a"]}`,
+		"environments/dev.json": `{"name":"dev"}`,
+	} {
+		path := filepath.Join(root, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	org, err := store.New().CreateOrg("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(org, root); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"nodes/web":        `{"run_list":["recipe[a]"],"chef_environment":"_default","json_class":"Chef::Node","chef_type":"node","normal":{},"default":{},"override":{},"automatic":{},"name":"web"}`,
+		"environments/dev": `{"name":"dev","description":"","json_class":"Chef::Environment","chef_type":"environment","default_attributes":{},"override_attributes":{},"cookbook_versions":{}}`,
+	} {
+		coll, name, _ := strings.Cut(key, "/")
+		if got, _, err := org.Get(coll, name); err != nil || string(got) != want {
+			t.Errorf("%s\n got %s (%v)\nwant %s", key, got, err, want)
 		}
 	}
 }

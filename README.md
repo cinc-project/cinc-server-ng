@@ -167,7 +167,8 @@ default groups and its `<org>-validator` client cannot be renamed either
 group memberships and every ACL entry naming it (and a user its keys, org
 memberships and invitations), and the old name keeps nothing, so an object
 later created under it starts fresh. As on Chef Infra Server, a renamed client
-loses its default key until one is added.
+loses its default key until one is added. An environment is renamed the same way and keeps
+its ACL; nodes and roles that name it keep the old name, as on Chef Infra Server.
 
 ## Use as a binary
 

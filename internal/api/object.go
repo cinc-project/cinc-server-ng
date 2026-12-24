@@ -77,18 +77,6 @@ func (a *API) listObjects(segment string) http.HandlerFunc {
 	}
 }
 
-// decodeNamedBody reads the request body as a JSON object and returns it in
-// the form erchef stores (chefjson.Normalize) plus the value of its first
-// "name" member.
-func decodeNamedBody(r *http.Request) (raw []byte, name string, err error) {
-	raw, err = decodeObjectBody(r)
-	if err != nil {
-		return nil, "", err
-	}
-	name, _ = chefjson.String(raw, "name")
-	return raw, name, nil
-}
-
 // errNotObject reports a request body that is valid JSON but not an object.
 var errNotObject = errors.New("request body is not a JSON object")
 
@@ -126,21 +114,14 @@ func (a *API) createObject(segment string) http.HandlerFunc {
 		if org == nil {
 			return
 		}
-		raw, name, err := decodeNamedBody(r)
+		raw, err := decodeObjectBody(r)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
-		if msg := validateObjectBody(segment, "", raw); msg != "" {
+		raw, name, msg := prepareObject(segment, "", raw)
+		if msg != "" {
 			writeError(w, http.StatusBadRequest, msg)
-			return
-		}
-		if raw, err = normalizeRunLists(segment, raw); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid JSON body")
-			return
-		}
-		if name == "" {
-			writeError(w, http.StatusBadRequest, "Field 'name' missing")
 			return
 		}
 		if err := org.Create(segment, name, raw); errors.Is(err, store.ErrConflict) {
@@ -190,17 +171,20 @@ func (a *API) putObject(segment string) http.HandlerFunc {
 		if !exists(w, r, org, segment, name, notFoundMessage(segment, name)) {
 			return
 		}
-		raw, _, err := decodeNamedBody(r)
+		raw, err := decodeObjectBody(r)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
-		if msg := validateObjectBody(segment, name, raw); msg != "" {
+		raw, newName, msg := prepareObject(segment, name, raw)
+		if msg != "" {
 			writeError(w, http.StatusBadRequest, msg)
 			return
 		}
-		if raw, err = normalizeRunLists(segment, raw); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid JSON body")
+		// Only an environment gets here with another name in its body: for a
+		// node or role that is a mismatch, refused above.
+		if newName != name {
+			a.renameEnvironment(w, r, org, name, newName, raw)
 			return
 		}
 		if err := org.Put(segment, name, raw); err != nil {

@@ -15,10 +15,10 @@ import (
 //
 // Which envelope appears on which route is not consistent, and what follows was
 // established by diffing against a real server rather than by deciding what
-// would be tidy. Creating a data bag item returns it flat with two fields
-// added; reading it back returns it flat with none; deleting it, or finding it
-// through search, returns it fully wrapped with the item's own fields moved
-// under raw_data.
+// would be tidy. Creating or updating a data bag item returns it flat with two
+// fields added; reading it back returns it flat with none; deleting it, or
+// finding it through search, returns it fully wrapped with the item's own
+// fields moved under raw_data.
 //
 // These are applied to responses only. The stored document keeps its plain
 // shape, because that is what search flattens and what the authentication layer
@@ -40,9 +40,9 @@ func dataBagItemName(bag, id string) string {
 	return "data_bag_item_" + bag + "_" + id
 }
 
-// withCreateEnvelope returns a created data bag item as Chef returns it: the
-// item's own fields, plus the two that say what it is.
-func withCreateEnvelope(bag string, item []byte) []byte {
+// withTypeAndBag returns a created or updated data bag item as Chef returns it:
+// the item's own fields, plus the two that say what it is.
+func withTypeAndBag(bag string, item []byte) []byte {
 	tree, err := chefjson.Parse(item)
 	if err != nil {
 		return item

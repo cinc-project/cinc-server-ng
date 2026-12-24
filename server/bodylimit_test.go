@@ -22,7 +22,7 @@ func TestMaxBodyBytesRejectsOversizedRequest(t *testing.T) {
 		t.Fatalf("small body = %d, want 201", resp.StatusCode)
 	}
 
-	big := `{"name":"big","blob":"` + strings.Repeat("a", 2048) + `"}`
+	big := `{"name":"big","normal":{"blob":"` + strings.Repeat("a", 2048) + `"}}`
 	resp, err = http.Post(url, "application/json", strings.NewReader(big))
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +39,7 @@ func TestMaxBodyBytesNegativeDisablesLimit(t *testing.T) {
 	srv := startServer(t, Options{DisableAuth: true, MaxBodyBytes: -1})
 	url := srv.URL() + "/organizations/acme/nodes"
 
-	big := `{"name":"big","blob":"` + strings.Repeat("a", 8192) + `"}`
+	big := `{"name":"big","normal":{"blob":"` + strings.Repeat("a", 8192) + `"}}`
 	resp, err := http.Post(url, "application/json", strings.NewReader(big))
 	if err != nil {
 		t.Fatal(err)

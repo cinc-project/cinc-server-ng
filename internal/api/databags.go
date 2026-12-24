@@ -225,7 +225,7 @@ func (a *API) createDataBagItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeRaw(w, http.StatusCreated, withCreateEnvelope(bag, raw))
+	writeRaw(w, http.StatusCreated, withTypeAndBag(bag, raw))
 }
 
 func (a *API) getDataBagItem(w http.ResponseWriter, r *http.Request) {
@@ -267,11 +267,35 @@ func (a *API) putDataBagItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	raw, ok, err := itemForUpdate(raw, item)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if !ok {
+		writeError(w, http.StatusBadRequest, "DataBagItem name mismatch.")
+		return
+	}
 	if err := org.Put(dataBagItemsColl(bag), item, raw); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeRaw(w, http.StatusOK, raw)
+	writeRaw(w, http.StatusOK, withTypeAndBag(bag, raw))
+}
+
+// itemForUpdate is chef_data_bag_item:normalized_data_bag_for_update: an item
+// that leaves out its id takes the one in the URL, and one with any other id
+// (null included) is refused with ok false.
+func itemForUpdate(raw []byte, urlID string) (_ []byte, ok bool, err error) {
+	doc, err := chefjson.DecodeObject(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	id, has := doc["id"]
+	if !has {
+		return chefjson.AppendMember(raw, "id", chefjson.Marshal(urlID)), true, nil
+	}
+	return raw, id == urlID, nil
 }
 
 func (a *API) deleteDataBagItem(w http.ResponseWriter, r *http.Request) {

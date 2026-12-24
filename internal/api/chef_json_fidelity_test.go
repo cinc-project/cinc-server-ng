@@ -59,7 +59,8 @@ func TestNodeStringsAndDuplicatesLikeErchef(t *testing.T) {
 
 	do(t, "POST", base+"/nodes", `{"name":"q-keys","normal":{"ék":"café","a\/b":"\u0001","k":1,"k":2}}`)
 	resp, body := do(t, "GET", base+"/nodes/q-keys", "")
-	wantStatusBody(t, "GET", resp, body, 200, `{"name":"q-keys","normal":{"ék":"café","a/b":"\u0001","k":1,"k":2}}`)
+	wantStatusBody(t, "GET", resp, body, 200, `{"name":"q-keys","normal":{"ék":"café","a/b":"\u0001","k":1,"k":2},`+
+		`"chef_environment":"_default","json_class":"Chef::Node","chef_type":"node","default":{},"override":{},"automatic":{},"run_list":[]}`)
 
 	// A repeated name is kept verbatim, and the first one names the node.
 	if resp, body := do(t, "POST", base+"/nodes", `{"name":"p-node4a","name":"p-node4b"}`); resp.StatusCode != 201 ||
@@ -67,7 +68,8 @@ func TestNodeStringsAndDuplicatesLikeErchef(t *testing.T) {
 		t.Fatalf("create with repeated name = %d: %s", resp.StatusCode, body)
 	}
 	resp, body = do(t, "GET", base+"/nodes/p-node4a", "")
-	wantStatusBody(t, "GET first name", resp, body, 200, `{"name":"p-node4a","name":"p-node4b"}`)
+	wantStatusBody(t, "GET first name", resp, body, 200, `{"name":"p-node4a","name":"p-node4b",`+
+		`"chef_environment":"_default","json_class":"Chef::Node","chef_type":"node","normal":{},"default":{},"override":{},"automatic":{},"run_list":[]}`)
 	if resp, _ := do(t, "GET", base+"/nodes/p-node4b", ""); resp.StatusCode != 404 {
 		t.Errorf("GET second name = %d, want 404", resp.StatusCode)
 	}
@@ -119,7 +121,8 @@ func TestRepeatedNameValidatesTheFirstLikeErchef(t *testing.T) {
 		t.Fatalf("valid first name = %d: %s", resp.StatusCode, body)
 	}
 	resp, body = do(t, "GET", base+"/roles/q-role-a", "")
-	wantStatusBody(t, "GET", resp, body, 200, `{"name":"q-role-a","name":"q-role-b!","json_class":"Chef::Role"}`)
+	wantStatusBody(t, "GET", resp, body, 200, `{"name":"q-role-a","name":"q-role-b!","json_class":"Chef::Role",`+
+		`"chef_type":"role","default_attributes":{},"override_attributes":{},"run_list":[],"env_run_lists":{}}`)
 
 	resp, body = do(t, "POST", base+"/roles", `{"name":"q-role c!","name":"q-role-d"}`)
 	wantStatusBody(t, "invalid first name", resp, body, 400, `{"error":["Field 'name' invalid"]}`)
