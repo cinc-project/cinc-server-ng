@@ -354,7 +354,9 @@ const (
 	sqlObjUpdate  = `UPDATE objects SET body=?, updated_at=?, updated_by=? WHERE org=? AND collection=? AND key=?`
 	sqlObjMeta    = `SELECT created_at, updated_at, updated_by FROM objects WHERE org=? AND collection=? AND key=?`
 	sqlObjSetMeta = `UPDATE objects SET created_at=?, updated_at=?, updated_by=? WHERE org=? AND collection=? AND key=?`
-	sqlObjDelete  = `DELETE FROM objects WHERE org=? AND collection=? AND key=?`
+	// One statement, so of several deletes racing for a row exactly one gets
+	// its body back.
+	sqlObjDelete = `DELETE FROM objects WHERE org=? AND collection=? AND key=? RETURNING body`
 
 	sqlHasOrg     = `SELECT 1 FROM orgs WHERE name=?`
 	sqlBlobGet    = `SELECT content FROM blobs WHERE org=? AND checksum=?`
@@ -664,15 +666,22 @@ func (b *Backend) Delete(org, coll, key string) ([]byte, bool, error) {
 	var old []byte
 	var existed bool
 	err := b.coalesce(func(tb *Backend) error {
-		o, ok, err := tb.Get(org, coll, key)
-		if err != nil || !ok {
-			old, existed = nil, false
+		old, existed = nil, false
+		var body []byte
+		var err error
+		if tb.stObjDelete != nil {
+			err = tb.stObjDelete.QueryRow(org, coll, key).Scan(&body)
+		} else {
+			// The write connection, or the transaction's.
+			err = tb.q.QueryRow(sqlObjDelete, org, coll, key).Scan(&body)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		if _, err := tb.exec(tb.stObjDelete, sqlObjDelete, org, coll, key); err != nil {
-			return err
-		}
-		old, existed = o, true
+		old, existed = body, true
 		return nil
 	})
 	return old, existed, err

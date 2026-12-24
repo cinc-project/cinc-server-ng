@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	t.Run("CreatePreservesOriginal", func(t *testing.T) { testCreatePreservesOriginal(t, seeded(t)) })
 	t.Run("UpdateOnlyExisting", func(t *testing.T) { testUpdateOnlyExisting(t, seeded(t)) })
 	t.Run("DeleteSemantics", func(t *testing.T) { testDeleteSemantics(t, seeded(t)) })
+	t.Run("DeleteRace", func(t *testing.T) { testDeleteRace(t, seeded(t)) })
 	t.Run("KeysSorted", func(t *testing.T) { testKeysSorted(t, seeded(t)) })
 	t.Run("CollectionsSorted", func(t *testing.T) { testCollectionsSorted(t, seeded(t)) })
 	t.Run("RangeEarlyStop", func(t *testing.T) { testRangeEarlyStop(t, seeded(t)) })
@@ -639,5 +641,43 @@ func testMetaDeleteOrg(t *testing.T, b store.Backend) {
 	}
 	if _, ok, err := b.Meta("acme", "nodes", "web"); err != nil || ok {
 		t.Fatalf("Meta after DeleteOrg: ok=%v err=%v", ok, err)
+	}
+}
+
+// testDeleteRace deletes one object from several goroutines at once: exactly
+// one delete removes it, and says so.
+func testDeleteRace(t *testing.T, b store.Backend) {
+	const rounds, deleters = 100, 4
+	for i := range rounds {
+		if err := b.Put("acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
+			t.Fatal(err)
+		}
+		var removed atomic.Int32
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range deleters {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				old, existed, err := b.Delete("acme", "nodes", "web")
+				switch {
+				case err != nil:
+					t.Errorf("Delete: %v", err)
+				case existed:
+					removed.Add(1)
+					if string(old) != `{"n":1}` {
+						t.Errorf("Delete returned %q", old)
+					}
+				case old != nil:
+					t.Errorf("Delete of nothing returned %q", old)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if n := removed.Load(); n != 1 {
+			t.Fatalf("round %d: %d deletes reported removing the object, want 1", i, n)
+		}
 	}
 }
