@@ -89,7 +89,7 @@ func benchRenameUser(b *testing.B, orgs, n int, mk func(b *testing.B) *store.Sto
 	for i := range b.N {
 		from, to := names[i%2], names[(i+1)%2]
 		obj := map[string]any{"username": to}
-		if err := a.renameUser(r, from, to, mustEncode(obj), obj); err != nil {
+		if err := a.renameUser(r, from, to, mustEncode(obj), nil); err != nil {
 			b.Fatal(err)
 		}
 	}

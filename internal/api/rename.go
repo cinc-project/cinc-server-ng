@@ -388,9 +388,9 @@ func (a *API) renameClient(r *http.Request, scope *store.Org, oldName, newName s
 }
 
 // renameUser moves global user oldName to newName, storing doc as its record
-// and, when set, password as its password: across the global space and every
+// and, when set, password (a hash) as its password: across the global space and every
 // organization. It returns store.ErrConflict when newName is taken.
-func (a *API) renameUser(r *http.Request, oldName, newName string, doc []byte, obj map[string]any) error {
+func (a *API) renameUser(r *http.Request, oldName, newName string, doc, password []byte) error {
 	return renameTx(a.store, func(tx *store.Store) error {
 		global := tx.Global()
 		if err := global.As(actorID(r)).Create("users", newName, doc); err != nil {
@@ -417,8 +417,10 @@ func (a *API) renameUser(r *http.Request, oldName, newName string, doc []byte, o
 				return err
 			}
 		}
-		if _, err := StashPassword(global, newName, obj); err != nil {
-			return err
+		if password != nil {
+			if err := global.Put(PasswordsCollection, newName, password); err != nil {
+				return err
+			}
 		}
 		orgs, err := tx.ListOrgs()
 		if err != nil {
