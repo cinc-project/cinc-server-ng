@@ -117,19 +117,20 @@ func TestSearchIndexDroppedWithOrg(t *testing.T) {
 	}
 }
 
-// wideNode builds a node of about size bytes whose normal attributes are as
-// many short, distinct keys as fit: the cheapest way, per body byte, to give
-// the index a distinct field.
+// wideNode builds a node of about size bytes with as many short, distinct
+// attribute keys as fit, nested one level so that each is indexed under both its
+// path and its own key: the cheapest way, per body byte, to give the index a
+// distinct field.
 func wideNode(size int) []byte {
 	var b strings.Builder
-	b.WriteString(`{"name":"wide","normal":{`)
+	b.WriteString(`{"name":"wide","normal":{"a":{`)
 	for i := 0; b.Len() < size-32; i++ {
 		if i > 0 {
 			b.WriteByte(',')
 		}
 		fmt.Fprintf(&b, `"%x":0`, i)
 	}
-	b.WriteString(`}}`)
+	b.WriteString(`}}}`)
 	return []byte(b.String())
 }
 

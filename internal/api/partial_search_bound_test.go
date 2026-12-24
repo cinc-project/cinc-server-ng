@@ -91,26 +91,26 @@ func TestPartialSearchRefusesTooLongAPath(t *testing.T) {
 	assertJSONError(t, body)
 }
 
-// A node's own large subtree projected under many keys must not be expanded
+// A node's own large attribute projected under many keys must not be expanded
 // into an unbounded response: the result is refused before anything is
 // written once it would outgrow the whole objects plus a fixed allowance.
 func TestPartialSearchOutputIsBounded(t *testing.T) {
 	srv, _ := newTestAPI(t)
 	base := srv.URL + "/organizations/acme"
-	blob := strings.Repeat("a", 100<<10) // a 100 KiB normal subtree
+	blob := strings.Repeat("a", 100<<10) // a 100 KiB attribute
 	resp, b := do(t, "POST", base+"/nodes", `{"name":"big","normal":{"blob":"`+blob+`"}}`)
 	if resp.StatusCode != 201 {
 		t.Fatal(b)
 	}
 
-	// Baseline: projecting the subtree a few times is answered in full.
-	resp, body := do(t, "POST", base+"/search/node?q=name:big", partialBody(3, []string{"normal"}))
+	// Baseline: projecting the attribute a few times is answered in full.
+	resp, body := do(t, "POST", base+"/search/node?q=name:big", partialBody(3, []string{"blob"}))
 	if resp.StatusCode != 200 || len(body) < 3*len(blob) {
 		t.Fatalf("3 keys = %d, %d bytes", resp.StatusCode, len(body))
 	}
 
 	// 1000 copies would be a 100 MB response from a 100 KB node.
-	resp, body = do(t, "POST", base+"/search/node?q=name:big", partialBody(1000, []string{"normal"}))
+	resp, body = do(t, "POST", base+"/search/node?q=name:big", partialBody(1000, []string{"blob"}))
 	if resp.StatusCode != 413 {
 		t.Fatalf("1000 keys = %d (%d bytes), want 413", resp.StatusCode, len(body))
 	}
