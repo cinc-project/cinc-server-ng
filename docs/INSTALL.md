@@ -5,11 +5,10 @@ running server with an organization, a user and a first node. The packages are
 tested on Debian 12 and 13, Ubuntu 22.04 and 24.04, and Rocky Linux 8, 9 and 10.
 
 You need a machine for the server with port 443 free, and a workstation with
-the [`cinc` command line](https://github.com/cinc-project/cinc-cli), a single
-binary from its [releases
+the [`cinc` command line](https://github.com/cinc-project/cinc-cli), v0.32.0 or
+later, a single binary from its [releases
 page](https://github.com/cinc-project/cinc-cli/releases). Nodes and the
-workstation must be able to resolve the server's
-host name; `chef.example.com` stands for it below. Set that name on the server
+workstation must be able to resolve the server's host name; `chef.example.com` stands for it below. Set that name on the server
 before starting it for the first time (`sudo hostnamectl set-hostname
 chef.example.com`), because the generated certificate is made out to it.
 
@@ -58,26 +57,24 @@ If a firewall is running, open the port: `sudo ufw allow 443/tcp`, or
 
 ## 3. Connect the cinc command line
 
-The workstation needs two files from the server: the admin key and the
-certificate. Only root can read them there, so make copies you can fetch:
+The workstation needs the admin key. Only root can read it on the server, so
+make a copy you can fetch, and print the certificate's fingerprint while you
+are there:
 
 ```sh
 # On the server
 sudo install -m 0600 -o "$USER" /etc/cinc-server-ng/keys/pivotal.pem ~/pivotal.pem
-sudo install -m 0644 -o "$USER" /etc/cinc-server-ng/tls/server.crt ~/server.crt
+sudo openssl x509 -noout -fingerprint -sha256 -in /etc/cinc-server-ng/tls/server.crt
 ```
 
 ```sh
 # On the workstation
-mkdir -p ~/.cinc/trusted_certs
+mkdir -p ~/.cinc
 scp chef.example.com:pivotal.pem ~/.cinc/pivotal.pem
-scp chef.example.com:server.crt ~/.cinc/trusted_certs/chef.example.com.crt
-ssh chef.example.com rm pivotal.pem server.crt
+ssh chef.example.com rm pivotal.pem
 ```
 
 `pivotal` has full control of the server, so treat its key like a root password.
-`cinc` trusts the certificates in `~/.cinc/trusted_certs`; with a certificate
-from a public CA you don't need that file.
 
 Create a profile. The organization in the URL is the one you create next:
 
@@ -85,6 +82,14 @@ Create a profile. The organization in the URL is the one you create next:
 cinc config create \
   --server-url https://chef.example.com/organizations/myorg \
   --client-name pivotal --client-key ~/.cinc/pivotal.pem
+```
+
+The server's certificate is self-signed, so `cinc` shows you its fingerprint and
+asks whether to trust it. Answer `y` only if it is the one the server printed: a
+different one means something is intercepting the connection. With a certificate
+from a public CA there is no question.
+
+```sh
 cinc org list
 ```
 
@@ -126,8 +131,9 @@ registers it and does a first run. The node's SSH host key must already be in
 your `known_hosts`.
 
 To set a node up by hand instead, install Cinc Client on it, copy
-`myorg-validator.pem` to `/etc/cinc/` and the server's certificate to
-`/etc/cinc/trusted_certs/`, and write `/etc/cinc/client.rb`:
+`myorg-validator.pem` to `/etc/cinc/` and the server's certificate,
+`/etc/cinc-server-ng/tls/server.crt`, to `/etc/cinc/trusted_certs/`, and write
+`/etc/cinc/client.rb`:
 
 ```ruby
 chef_server_url        'https://chef.example.com/organizations/myorg'
@@ -205,5 +211,6 @@ no longer need them.
   `sudo chgrp cinc-server-ng <key> && sudo chmod 640 <key>`.
 - **A client says the certificate is not valid for the host name**: it was
   generated for another name. Delete both files in `/etc/cinc-server-ng/tls`,
-  set the host name, restart the service, and copy the new certificate to the
-  workstation and nodes.
+  set the host name and restart the service. Then run `cinc config create` again
+  on the workstation to trust the new certificate, and copy it to
+  `/etc/cinc/trusted_certs/` on the nodes.

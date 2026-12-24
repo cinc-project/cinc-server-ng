@@ -78,9 +78,8 @@ signal; use a reloader sidecar that signals the process (with
 `shareProcessNamespace: true`), or terminate TLS at the ingress instead.
 
 **Clients.** Point `chef_server_url` at `https://`. For a certificate from a
-private CA, put the CA certificate in the client's `trusted_certs` directory,
-or fetch the server's chain with `knife ssl fetch`, then check it with
-`knife ssl check`.
+private CA, put the CA certificate in the client's `trusted_certs` directory. If
+the certificate is self-signed, `cinc config create` offers to trust it.
 
 ## Behind a reverse proxy or load balancer
 
