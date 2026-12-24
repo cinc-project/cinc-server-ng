@@ -922,7 +922,7 @@ func writeCreateConflict(w http.ResponseWriter, segment string) {
 		writeError(w, http.StatusConflict, "Username or email address already in use.")
 		return
 	}
-	writeError(w, http.StatusConflict, "Object already exists")
+	writeError(w, http.StatusConflict, conflictMessage(segment))
 }
 
 // writeRenameConflict is erchef's 409 for an update that renames an actor onto
@@ -933,7 +933,7 @@ func writeRenameConflict(w http.ResponseWriter, segment, name string) {
 		writeError(w, http.StatusConflict, "User '"+name+"' already exists")
 		return
 	}
-	writeError(w, http.StatusConflict, "Client already exists")
+	writeError(w, http.StatusConflict, conflictMessage(segment))
 }
 
 // clientDestinationName is the name a client update gives the client, as

@@ -102,7 +102,7 @@ func (a *API) createInvite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	} else if ok {
-		writeStringError(w, http.StatusConflict, "The invitation already exists.")
+		writeStringError(w, http.StatusConflict, "The invite already exists.")
 		return
 	}
 	// Record who issued the invite so acceptance can verify they still have the

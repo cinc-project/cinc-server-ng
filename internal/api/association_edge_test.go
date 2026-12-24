@@ -43,7 +43,7 @@ func TestAssociationConflicts(t *testing.T) {
 	if resp.StatusCode != 409 {
 		t.Fatalf("dup invite = %d, want 409: %s", resp.StatusCode, body)
 	}
-	if msg := decodeStringError(t, body); msg != "The invitation already exists." {
+	if msg := decodeStringError(t, body); msg != "The invite already exists." {
 		t.Fatalf("dup invite body = %q", msg)
 	}
 }

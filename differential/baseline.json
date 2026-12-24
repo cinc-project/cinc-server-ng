@@ -150,12 +150,6 @@
     "candidate": "invalid JSON body"
   },
   {
-    "step": "node create conflict",
-    "field": "error[0]",
-    "reference": "Node already exists",
-    "candidate": "Object already exists"
-  },
-  {
     "step": "org acl",
     "field": "(body){members}",
     "reference": "create,read,update,delete,grant",

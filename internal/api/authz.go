@@ -161,7 +161,7 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	} else if ok {
-		writeError(w, http.StatusConflict, "Object already exists")
+		writeError(w, http.StatusConflict, conflictMessage("groups"))
 		return
 	}
 	if err := a.clearMembers(org, name); err != nil {
@@ -170,7 +170,7 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	err := org.Create("groups", name, groupJSON(name, "", nil, nil, nil))
 	if errors.Is(err, store.ErrConflict) {
-		writeError(w, http.StatusConflict, "Object already exists")
+		writeError(w, http.StatusConflict, conflictMessage("groups"))
 		return
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

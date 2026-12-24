@@ -227,7 +227,7 @@ func (a *API) createDataBagItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := org.Create(dataBagItemsColl(bag), id, raw); errors.Is(err, store.ErrConflict) {
-		writeError(w, http.StatusConflict, "Data bag item already exists")
+		writeError(w, http.StatusConflict, "Data Bag Item '"+id+"' already exists in Data Bag '"+bag+"'.")
 		return
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
