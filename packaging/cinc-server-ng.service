@@ -17,7 +17,7 @@ Environment=CINC_SERVER_NG_TLS_KEY=/etc/cinc-server-ng/tls/server.key
 EnvironmentFile=-/etc/cinc-server-ng/cinc-server-ng.env
 # "+" runs it as root, which owns the certificate directory.
 ExecStartPre=+/usr/lib/cinc-server-ng/ensure-tls-cert
-# No organizations at first: they are created with "knife org create". A flag
+# No organizations at first: they are created with "cinc org create". A flag
 # repeated in CINC_SERVER_NG_OPTS wins over the one here.
 ExecStart=/usr/bin/cinc-server-ng --addr :443 --orgs= --key-out /etc/cinc-server-ng/keys/pivotal.pem $CINC_SERVER_NG_OPTS
 # Reloads the TLS certificate and key.

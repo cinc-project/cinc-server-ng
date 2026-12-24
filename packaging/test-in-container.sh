@@ -43,7 +43,7 @@ wait_up() {
   fail "no answer from $1/_status"
 }
 
-# request METHOD PATH [BODY]: a request signed as pivotal, as knife would sign
+# request METHOD PATH [BODY]: a request signed as pivotal, as a client signs
 # it (Mixlib::Authentication 1.3). Prints the body, then the status code.
 request() {
   local method=$1 path=$2 body=${3:-} ts hash n=0 line

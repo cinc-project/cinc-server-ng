@@ -18,9 +18,9 @@ fqdn=$(hostname -f 2>/dev/null || echo "$short")
 umask 077
 tmp=$(mktemp -d "$dir/.new.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-# "knife ssl fetch" names the file it saves after the common name, so it must
-# differ between servers. It is limited to 64 characters; the alternative names,
-# which clients check, are not.
+# The host name, so certificates from several servers can be told apart in a
+# client's trusted_certs. It is limited to 64 characters; the alternative
+# names, which clients check, are not.
 cn=$(printf %.64s "$fqdn")
 openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
   -subj "/O=cinc-server-ng/CN=$cn" \

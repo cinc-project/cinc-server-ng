@@ -36,13 +36,14 @@ cinc-server-ng is installed. To get started:
      It listens on https://<this host>:443, with a self-signed certificate
      until you add your own in /etc/cinc-server-ng/tls.
 
-  2. Copy the admin key to your workstation, for the user "pivotal":
+  2. Set up the cinc command line on your workstation with the admin user
+     "pivotal", whose key is:
 
        /etc/cinc-server-ng/keys/pivotal.pem
 
   3. Create your first organization from there:
 
-       knife org create myorg "My Organization" -f myorg-validator.pem
+       cinc org create myorg "My Organization" --filename myorg-validator.pem
 
 Settings:  /etc/cinc-server-ng/cinc-server-ng.env
 Logs:      journalctl -u cinc-server-ng

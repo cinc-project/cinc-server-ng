@@ -5,8 +5,10 @@ running server with an organization, a user and a first node. The packages are
 tested on Debian 12 and 13, Ubuntu 22.04 and 24.04, and Rocky Linux 8, 9 and 10.
 
 You need a machine for the server with port 443 free, and a workstation with
-`knife` ([Cinc Workstation](https://cinc.sh/start/workstation/) or Chef
-Workstation). Nodes and the workstation must be able to resolve the server's
+the [`cinc` command line](https://github.com/cinc-project/cinc-cli), a single
+binary from its [releases
+page](https://github.com/cinc-project/cinc-cli/releases). Nodes and the
+workstation must be able to resolve the server's
 host name; `chef.example.com` stands for it below. Set that name on the server
 before starting it for the first time (`sudo hostnamectl set-hostname
 chef.example.com`), because the generated certificate is made out to it.
@@ -54,55 +56,78 @@ a self-signed certificate and the key of the superuser, `pivotal`.
 If a firewall is running, open the port: `sudo ufw allow 443/tcp`, or
 `sudo firewall-cmd --permanent --add-service=https && sudo firewall-cmd --reload`.
 
-## 3. Connect knife
+## 3. Connect the cinc command line
 
-Copy the contents of `/etc/cinc-server-ng/keys/pivotal.pem` from the server
-(only root can read it there) to `~/.cinc/pivotal.pem` on your workstation, and
-`chmod 600` it. It has full control of the server, so treat it like a root
-password. Then create `~/.cinc/credentials` (`~/.chef/` for Chef Workstation):
-
-```toml
-[default]
-client_name     = "pivotal"
-client_key      = "/home/you/.cinc/pivotal.pem"
-chef_server_url = "https://chef.example.com/organizations/myorg"
-```
-
-Trust the self-signed certificate, and check the connection:
+The workstation needs two files from the server: the admin key and the
+certificate. Only root can read them there, so make copies you can fetch:
 
 ```sh
-knife ssl fetch
-knife ssl check
+# On the server
+sudo install -m 0600 -o "$USER" /etc/cinc-server-ng/keys/pivotal.pem ~/pivotal.pem
+sudo install -m 0644 -o "$USER" /etc/cinc-server-ng/tls/server.crt ~/server.crt
 ```
 
-`knife ssl fetch` trusts whatever answers. To be sure it is your server, compare
-the output of `openssl x509 -noout -fingerprint -sha256 -in <file>` for the file
-it saved with that for `/etc/cinc-server-ng/tls/server.crt` on the server.
+```sh
+# On the workstation
+mkdir -p ~/.cinc/trusted_certs
+scp chef.example.com:pivotal.pem ~/.cinc/pivotal.pem
+scp chef.example.com:server.crt ~/.cinc/trusted_certs/chef.example.com.crt
+ssh chef.example.com rm pivotal.pem server.crt
+```
+
+`pivotal` has full control of the server, so treat its key like a root password.
+`cinc` trusts the certificates in `~/.cinc/trusted_certs`; with a certificate
+from a public CA you don't need that file.
+
+Create a profile. The organization in the URL is the one you create next:
+
+```sh
+cinc config create \
+  --server-url https://chef.example.com/organizations/myorg \
+  --client-name pivotal --client-key ~/.cinc/pivotal.pem
+cinc org list
+```
+
+An empty list means you are connected: a new server has no organizations.
 
 ## 4. Create an organization and a user
 
 ```sh
-knife org create myorg "My Organization" -f myorg-validator.pem
-knife user create alice --email alice@example.com --password '<password>' -f alice.pem
-knife org user add myorg alice --admin
+cinc org create myorg "My Organization" --filename myorg-validator.pem
+cinc user create alice --email alice@example.com --key-file ~/.cinc/alice.pem
+cinc org member add alice
+cinc group member add admins alice
 ```
 
-`myorg-validator.pem` lets new nodes register themselves. For everyday work, put
-`alice` and the path of `alice.pem` in `~/.cinc/credentials` in place of
-`pivotal`.
+`cinc user create` asks for a password. The last command makes `alice` an admin
+of the organization; leave it out for an ordinary member.
+`myorg-validator.pem` lets new nodes register themselves, and the server does
+not show it again, so keep it safe.
+
+For everyday work, switch the profile to `alice`:
+
+```sh
+cinc config create \
+  --server-url https://chef.example.com/organizations/myorg \
+  --client-name alice --client-key ~/.cinc/alice.pem
+```
 
 ## 5. Add a node
 
 From the workstation, over SSH:
 
 ```sh
-knife bootstrap node1.example.com -U <ssh-user> --sudo -N node1
+cinc node bootstrap node1.example.com --ssh-user <user> --node-name node1
+cinc node list
 ```
 
-This copies the certificates you trusted in step 3 to the node. To set a node up
-by hand instead, install Cinc Client on it, copy `myorg-validator.pem` to
-`/etc/cinc/` and the certificate to `/etc/cinc/trusted_certs/`, and write
-`/etc/cinc/client.rb`:
+This installs Cinc Client on the node, copies the certificates you trust to it,
+registers it and does a first run. The node's SSH host key must already be in
+your `known_hosts`.
+
+To set a node up by hand instead, install Cinc Client on it, copy
+`myorg-validator.pem` to `/etc/cinc/` and the server's certificate to
+`/etc/cinc/trusted_certs/`, and write `/etc/cinc/client.rb`:
 
 ```ruby
 chef_server_url        'https://chef.example.com/organizations/myorg'
@@ -110,8 +135,8 @@ validation_client_name 'myorg-validator'
 validation_key         '/etc/cinc/myorg-validator.pem'
 ```
 
-Run `sudo cinc-client` on it, then `knife node list` shows it. Delete the
-validator key from the node after that first run.
+Run `sudo cinc-client` on it. Delete the validator key from the node after that
+first run.
 
 ## Files
 
@@ -174,9 +199,11 @@ no longer need them.
 `journalctl -u cinc-server-ng -n 50` has the reason. The common ones:
 
 - **`bind: address already in use`**: another program has port 443. Stop it, or
-  set `CINC_SERVER_NG_OPTS="--addr :8443"` and add the port to `chef_server_url`.
+  set `CINC_SERVER_NG_OPTS="--addr :8443"` and add the port to the server URL in
+  your profile.
 - **`permission denied` on the TLS key**: run
   `sudo chgrp cinc-server-ng <key> && sudo chmod 640 <key>`.
-- **knife reports a host name mismatch**: the certificate was generated for
-  another name. Delete both files in `/etc/cinc-server-ng/tls`, set the host
-  name, restart the service, and run `knife ssl fetch` again.
+- **A client says the certificate is not valid for the host name**: it was
+  generated for another name. Delete both files in `/etc/cinc-server-ng/tls`,
+  set the host name, restart the service, and copy the new certificate to the
+  workstation and nodes.

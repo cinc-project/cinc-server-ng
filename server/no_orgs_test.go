@@ -22,7 +22,7 @@ func listOrgs(t *testing.T, srv *Server) (int, string) {
 }
 
 // An empty, non-nil Orgs starts a server with no organizations, for an
-// operator who creates them over the API (knife org create).
+// operator who creates them over the API (cinc org create).
 func TestEmptyOrgsCreatesNone(t *testing.T) {
 	srv := startServer(t, Options{Orgs: []string{}, EnforceACL: true})
 	if code, body := listOrgs(t, srv); code != 200 || strings.TrimSpace(body) != "{}" {

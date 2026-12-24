@@ -13,9 +13,9 @@ license: Apache-2.0
 description: |
   Chef Infra Server API server in a single binary
   A drop-in replacement for Chef Infra Server and chef-zero. It serves
-  unmodified chef-client, cinc-client and knife, and keeps its state in memory
-  or in a SQLite database. The package includes a systemd service, which is not
-  enabled or started on installation.
+  unmodified cinc-client and other Chef-compatible clients, and keeps its state
+  in memory or in a SQLite database. The package includes a systemd service,
+  which is not enabled or started on installation.
 
 contents:
   - src: ${PKG_BINARY}
