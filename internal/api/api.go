@@ -6,6 +6,7 @@ package api
 
 import (
 	"crypto/rsa"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -30,6 +31,8 @@ type API struct {
 	// checked against object ACLs and group membership before reaching a
 	// handler. When clear (the default) every authenticated actor is permitted.
 	enforceACL bool
+	// logger receives the causes of internal server errors (WithLogger).
+	logger *slog.Logger
 	// fileStoreKey signs the pre-signed cookbook file-store URLs the server
 	// hands to clients. When empty (the default) those URLs carry no grant and
 	// the file store is open, matching the permissive zero value the rest of the
@@ -193,7 +196,7 @@ func (a *API) Handler() http.Handler {
 	if a.enforceACL {
 		h = a.authzMiddleware(h)
 	}
-	h = WithoutTrailingSlash(WithAPIVersion(h))
+	h = a.withCauseLogging(WithoutTrailingSlash(WithAPIVersion(h)))
 	if a.externalURL != "" {
 		h = withExternalURL(a.externalURL, h)
 	}
