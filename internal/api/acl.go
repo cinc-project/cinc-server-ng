@@ -494,13 +494,23 @@ func (a *API) updateACLPermDoc(w http.ResponseWriter, r *http.Request, scope, me
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	// The body is either {"<perm>": {actors, groups}} or the ace object itself.
-	ace := body
-	if inner, ok := body[perm].(map[string]any); ok {
-		ace = inner
+	ace, msg := aceFromBody(body, perm)
+	if msg == "" {
+		msg = splitACEShapeError(ace)
 	}
-	if msg := splitACEShapeError(ace); msg != "" {
+	if msg != "" {
 		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+
+	// The five permissions share one document, so the rest of the write (read
+	// it, replace one ACE, store it) is held against other writers of the
+	// scope's ACLs: a concurrent PUT of another permission, whose revocation
+	// would otherwise be undone, and the delete or rename of a member, which
+	// takes its name out of every ACL. Both hold this lock.
+	unlock := a.membership.Lock(scope.Name())
+	defer unlock()
+	if !aclObjectFound(w, scope, typ, name) {
 		return
 	}
 
@@ -569,5 +579,6 @@ func removesAdminsFromGrant(r *http.Request, scope *store.Org, typ, name, perm s
 		return false, err
 	}
 	current, _ := acl["grant"].(map[string]any)
-	return slices.Contains(jsonStrings(current["groups"]), "admins"), nil
+	// anyStrings: a fallback ACL is built in memory, so its lists are []string.
+	return slices.Contains(anyStrings(current["groups"]), "admins"), nil
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -101,6 +102,41 @@ func isSplitACE(ace map[string]any) bool {
 	_, users := ace["users"]
 	_, clients := ace["clients"]
 	return users || clients
+}
+
+// aceFromBody returns the ACE a PUT of perm carries, or the 400 message for a
+// body that is not {"<perm>": {"groups": [...], "actors": [...]}}, with optional
+// "users" and "clients" (erchef's oc_chef_authz_acl:acl_spec, checked with
+// chef_object_base:strictly_valid). Reading a missing list as an empty one
+// would revoke the permission from everyone.
+func aceFromBody(body map[string]any, perm string) (map[string]any, string) {
+	for _, key := range slices.Sorted(maps.Keys(body)) {
+		if key != perm {
+			return nil, "Invalid key " + key + " in request body"
+		}
+	}
+	v, ok := body[perm]
+	if !ok {
+		return nil, "Field '" + perm + "' missing"
+	}
+	ace, ok := v.(map[string]any)
+	if !ok {
+		return nil, "Field '" + perm + "' invalid"
+	}
+	for _, field := range []string{"groups", "actors", "clients", "users"} {
+		v, ok := ace[field]
+		if !ok {
+			if field == "groups" || field == "actors" {
+				return nil, "Field '" + field + "' missing"
+			}
+			continue
+		}
+		list, ok := v.([]any)
+		if !ok || len(jsonStrings(v)) != len(list) {
+			return nil, "Field '" + field + "' invalid"
+		}
+	}
+	return ace, ""
 }
 
 // splitACEShapeError is validate_actors_clients_users: users and clients come

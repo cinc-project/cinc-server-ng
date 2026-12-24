@@ -72,7 +72,7 @@ func TestACLPutStoreReadsDoNotScaleWithListedNames(t *testing.T) {
 			do(t, "POST", base+"/nodes", `{"name":"web01"}`)
 
 			before := st.Counts().Reads.Load()
-			resp, body := do(t, "PUT", base+"/nodes/web01/_acl/read", tc.body)
+			resp, body := do(t, "PUT", base+"/nodes/web01/_acl/read", `{"read":`+tc.body+`}`)
 			reads := st.Counts().Reads.Load() - before
 			if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, tc.want) {
 				t.Fatalf("PUT = %d, want 400 naming %q: %.200s", resp.StatusCode, tc.want, body)
@@ -102,7 +102,7 @@ func TestACLPutResolvesLongListsOfRealNames(t *testing.T) {
 	actors = strings.Replace(actors, "[", `["alice",`, 1)
 	grp := nameList(len(groups), func(i int) string { return groups[i] })
 	if resp, body := do(t, "PUT", base+"/nodes/web01/_acl/read",
-		`{"actors":`+actors+`,"groups":`+grp+`}`); resp.StatusCode != http.StatusOK {
+		`{"read":{"actors":`+actors+`,"groups":`+grp+`}}`); resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT read = %d: %s", resp.StatusCode, body)
 	}
 	read := granularACLOf(t, base+"/nodes/web01/_acl")["read"]
