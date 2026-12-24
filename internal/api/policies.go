@@ -113,6 +113,8 @@ func (a *API) deletePolicy(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	unlock := a.policyWrites.Lock(org.Name())
+	defer unlock()
 	name := r.PathValue("name")
 	coll := policyRevColl(name)
 	revIDs, err := org.Keys(coll)
@@ -204,6 +206,9 @@ func (a *API) createPolicyRevision(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Taken once the body has been read, which a slow client can draw out.
+	unlock := a.policyWrites.Lock(org.Name())
+	defer unlock()
 	// The first revision creates the policy.
 	isNew, err := a.isNewObject(org, "policies", name)
 	if err != nil {
@@ -229,6 +234,8 @@ func (a *API) deletePolicyRevision(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	unlock := a.policyWrites.Lock(org.Name())
+	defer unlock()
 	name, rev := r.PathValue("name"), r.PathValue("rev")
 	raw, ok, err := org.Delete(policyRevColl(name), rev)
 	if err != nil {
@@ -355,6 +362,8 @@ func (a *API) deletePolicyGroup(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	unlock := a.policyWrites.Lock(org.Name())
+	defer unlock()
 	group := r.PathValue("group")
 	raw, ok, err := org.Delete(policyGroupsColl, group)
 	if err != nil {
@@ -417,6 +426,9 @@ func (a *API) putGroupPolicy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Taken once the body has been read, which a slow client can draw out.
+	unlock := a.policyWrites.Lock(org.Name())
+	defer unlock()
 	// A push may create the policy, the group or both, and each new one takes
 	// its container's ACL (oc_chef_wm_policy_group_policy_rev).
 	newPolicy, err := a.isNewObject(org, "policies", policy)
@@ -466,6 +478,8 @@ func (a *API) deleteGroupPolicy(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	unlock := a.policyWrites.Lock(org.Name())
+	defer unlock()
 	groupName := r.PathValue("group")
 	g, ok, err := loadGroup(org, groupName)
 	if err != nil {
