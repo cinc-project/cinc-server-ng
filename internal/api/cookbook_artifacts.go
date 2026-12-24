@@ -2,7 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -102,21 +104,7 @@ func (a *API) putArtifactVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	name, ident := r.PathValue("name"), r.PathValue("identifier")
 
-	// Artifacts are content-addressed and immutable: an existing identifier is
-	// never overwritten.
-	if _, existed, err := org.Get("cookbook_artifacts", cookbookKey(name, ident)); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	} else if existed {
-		writeError(w, http.StatusConflict,
-			"Cookbook artifact "+name+" with identifier "+ident+" already exists")
-		return
-	}
-
 	raw, err := decodeManifestBody(r)
-	if err == nil {
-		err = checkManifestShape(r, raw)
-	}
 	if err != nil {
 		writeManifestError(w, err)
 		return
@@ -124,6 +112,24 @@ func (a *API) putArtifactVersion(w http.ResponseWriter, r *http.Request) {
 	m, err := chefjson.DecodeObject(raw)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if msg := validateArtifact(m, name, ident); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	if err := checkManifestShape(r, raw); err != nil {
+		writeManifestError(w, err)
+		return
+	}
+	// Artifacts are content-addressed and immutable: an existing identifier is
+	// never overwritten. This answers the usual repeat before its files are
+	// checked; Create below settles a race between two uploads.
+	if _, existed, err := org.Get("cookbook_artifacts", cookbookKey(name, ident)); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if existed {
+		writeArtifactExists(w)
 		return
 	}
 	// The first identifier of a name creates the artifact, whose ACL every
@@ -137,11 +143,14 @@ func (a *API) putArtifactVersion(w http.ResponseWriter, r *http.Request) {
 		if !requireBlobs(w, org, m) {
 			return false
 		}
-		if err := org.Put("cookbook_artifacts", cookbookKey(name, ident), raw); err != nil {
+		err := org.Create("cookbook_artifacts", cookbookKey(name, ident), raw)
+		switch {
+		case errors.Is(err, store.ErrConflict):
+			writeArtifactExists(w)
+		case err != nil:
 			writeError(w, http.StatusInternalServerError, err.Error())
-			return false
 		}
-		return true
+		return err == nil
 	}) {
 		return
 	}
@@ -151,6 +160,43 @@ func (a *API) putArtifactVersion(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeRaw(w, http.StatusCreated, a.withFileURLs(raw, r, org.Name()))
+}
+
+// validateArtifact checks an artifact body the way erchef does
+// (oc_chef_cookbook_artifact_version:validation_constraints, then
+// oc_chef_wm_named_cookbook_artifact_version:validate_url_param): it has a valid
+// name and identifier, and they are the URL's. It returns erchef's message, or
+// "" when the body is valid.
+func validateArtifact(m map[string]any, urlName, urlIdent string) string {
+	fields := []struct {
+		name, url string
+		re        *regexp.Regexp
+	}{
+		{"name", urlName, cookbookNameRE},
+		{"identifier", urlIdent, policyNameRE}, // chef_regex's policy_identifier
+	}
+	for _, f := range fields {
+		v, ok := m[f.name]
+		if !ok {
+			return "Field '" + f.name + "' missing"
+		}
+		if s, isStr := v.(string); !isStr || !f.re.MatchString(s) {
+			return "Field '" + f.name + "' invalid"
+		}
+	}
+	for _, f := range fields {
+		if s := m[f.name].(string); s != f.url {
+			return "Field '" + f.name + "' invalid : " + f.url + " does not match " + s
+		}
+	}
+	return ""
+}
+
+// writeArtifactExists answers the 409 for an identifier already uploaded:
+// oc_chef_wm_named_cookbook_artifact_version:conflict_message, whose error is a
+// string where every other one is a list.
+func writeArtifactExists(w http.ResponseWriter) {
+	writeJSON(w, http.StatusConflict, map[string]string{"error": "Cookbook artifact already exists"})
 }
 
 func (a *API) deleteArtifactVersion(w http.ResponseWriter, r *http.Request) {

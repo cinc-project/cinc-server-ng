@@ -12,13 +12,13 @@ func fileStatus(t *testing.T, base, checksum string) int {
 	return resp.StatusCode
 }
 
-// multiChecksumManifest builds a minimal manifest referencing several checksums,
-// used to exercise shared/orphaned checksum behavior across versions.
-func multiChecksumManifest(checksums ...string) string {
-	return checksumManifest(`{"recipes":[`, checksums)
+// artifactChecksumManifest builds a minimal artifact manifest referencing
+// several checksums, used to exercise shared/orphaned checksum behavior.
+func artifactChecksumManifest(name, ident string, checksums ...string) string {
+	return checksumManifest(`{"name":"`+name+`","identifier":"`+ident+`","recipes":[`, checksums)
 }
 
-// cookbookChecksumManifest is multiChecksumManifest for a cookbook version,
+// cookbookChecksumManifest is artifactChecksumManifest for a cookbook version,
 // with the name, cookbook_name and metadata erchef requires of one.
 func cookbookChecksumManifest(name, version string, checksums ...string) string {
 	return checksumManifest(`{"name":"`+name+`-`+version+`","cookbook_name":"`+name+
@@ -77,7 +77,7 @@ func TestArtifactDeleteGCsButKeepsCrossReferenced(t *testing.T) {
 	if resp, _ := do(t, "PUT", base+"/cookbooks/web/1.0.0", cookbookChecksumManifest("web", "1.0.0", crossRef)); resp.StatusCode != 201 {
 		t.Fatalf("put cookbook failed")
 	}
-	if resp, b := do(t, "PUT", base+"/cookbook_artifacts/web/abc123", multiChecksumManifest(crossRef, artifactOnly)); resp.StatusCode != 201 {
+	if resp, b := do(t, "PUT", base+"/cookbook_artifacts/web/abc123", artifactChecksumManifest("web", "abc123", crossRef, artifactOnly)); resp.StatusCode != 201 {
 		t.Fatalf("put artifact = %d: %s", resp.StatusCode, b)
 	}
 
@@ -98,11 +98,11 @@ func TestArtifactIsImmutable(t *testing.T) {
 	base := srv.URL + "/organizations/acme"
 	c := uploadBlob(t, base, "artifact content")
 
-	if resp, b := do(t, "PUT", base+"/cookbook_artifacts/foo/id1", multiChecksumManifest(c)); resp.StatusCode != 201 {
+	if resp, b := do(t, "PUT", base+"/cookbook_artifacts/foo/id1", artifactChecksumManifest("foo", "id1", c)); resp.StatusCode != 201 {
 		t.Fatalf("first artifact PUT = %d: %s", resp.StatusCode, b)
 	}
 	// Re-uploading the same identifier must conflict, not overwrite.
-	resp, b := do(t, "PUT", base+"/cookbook_artifacts/foo/id1", multiChecksumManifest(c))
+	resp, b := do(t, "PUT", base+"/cookbook_artifacts/foo/id1", artifactChecksumManifest("foo", "id1", c))
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("re-PUT artifact = %d, want 409; body %s", resp.StatusCode, b)
 	}
