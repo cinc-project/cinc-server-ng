@@ -125,7 +125,7 @@ func (a *API) createObject(segment string) http.HandlerFunc {
 			return
 		}
 		if err := org.Create(segment, name, raw); errors.Is(err, store.ErrConflict) {
-			writeError(w, http.StatusConflict, "Object already exists")
+			writeError(w, http.StatusConflict, conflictMessage(segment))
 			return
 		} else if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -205,7 +205,8 @@ func (a *API) putObject(segment string) http.HandlerFunc {
 // in erchef: it must find the object rather than create it, since creation goes
 // through POST on the collection (which also grants the creator its ACL). The
 // read the authorization layer already made for this object is reused, so the
-// check costs nothing extra on the enforced hot path.
+// check costs nothing extra on the enforced hot path. A body erchef would refuse
+// is a 400 even so (refuseMalformedUpdate).
 func exists(w http.ResponseWriter, r *http.Request, org *store.Org, coll, key, msg string) bool {
 	_, ok, err := viewObject(r, org, coll, key)
 	if err != nil {
@@ -213,6 +214,9 @@ func exists(w http.ResponseWriter, r *http.Request, org *store.Org, coll, key, m
 		return false
 	}
 	if !ok {
+		if refuseMalformedUpdate(w, r, coll, key) {
+			return false
+		}
 		writeError(w, http.StatusNotFound, msg)
 		return false
 	}

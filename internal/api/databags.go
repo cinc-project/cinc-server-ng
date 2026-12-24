@@ -7,6 +7,7 @@ import (
 	"regexp"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
+	"github.com/cinc-project/cinc-server-ng/internal/chefobj"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -226,7 +227,7 @@ func (a *API) createDataBagItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := org.Create(dataBagItemsColl(bag), id, raw); errors.Is(err, store.ErrConflict) {
-		writeError(w, http.StatusConflict, "Data bag item already exists")
+		writeError(w, http.StatusConflict, "Data Bag Item '"+id+"' already exists in Data Bag '"+bag+"'.")
 		return
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -339,19 +340,7 @@ func decodeItem(r *http.Request) (raw []byte, id string, err error) {
 	if err != nil {
 		return nil, "", err
 	}
-	// Chef::DataBagItem#to_json nests the item's own fields under raw_data
-	// beside its class metadata; unwrap that form so the item is stored as its
-	// fields, the same as a bare body. An item that merely has a raw_data field
-	// (no Chef::DataBagItem json_class) is kept as is.
-	if class, _ := chefjson.String(raw, "json_class"); class == "Chef::DataBagItem" {
-		if tree, err := chefjson.Parse(raw); err == nil {
-			if inner, ok := tree.(*chefjson.Object).Get("raw_data"); ok {
-				if innerObj, ok := inner.(*chefjson.Object); ok {
-					raw = chefjson.Marshal(innerObj)
-				}
-			}
-		}
-	}
+	raw = chefobj.UnwrapDataBagItem(raw)
 	id, _ = chefjson.String(raw, "id")
 	return raw, id, nil
 }

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/cinc-project/cinc-server-ng/internal/chefobj"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -150,7 +151,7 @@ func loadCookbook(org *store.Org, cbDir, dirName string) error {
 			"dependencies":     meta.dependencies,
 		},
 	}
-	return org.Put("cookbooks", meta.name+"/"+meta.version, canonicalize(manifest))
+	return org.Put("cookbooks", meta.name+"/"+chefobj.CanonicalVersion(meta.version), canonicalize(manifest))
 }
 
 // readCookbookMetadata reads metadata.json if present, else parses metadata.rb,
@@ -197,7 +198,8 @@ func readCookbookMetadata(cbDir, dirName string) (cookbookMetadata, error) {
 			meta.name = m[1]
 		}
 		if m := rbVersion.FindStringSubmatch(text); m != nil {
-			meta.version = m[1]
+			// Chef::Version gives a metadata.rb version three parts.
+			meta.version = chefobj.CanonicalVersion(m[1])
 		}
 		if m := rbLicense.FindStringSubmatch(text); m != nil {
 			meta.license = m[1]

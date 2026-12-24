@@ -320,7 +320,7 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 		// The default key made with the actor is a key like any other, so a
 		// second "default" conflicts with it even though it has no stored row.
 		if keyName == defaultKeyName && str(actor["public_key"]) != "" {
-			writeError(w, http.StatusConflict, "Key already exists")
+			writeKeyConflict(w, keyName)
 			return
 		}
 
@@ -336,7 +336,7 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			} else if exists {
-				writeError(w, http.StatusConflict, "Key already exists")
+				writeKeyConflict(w, keyName)
 				return
 			}
 			newPub, priv, err := a.generateKeyPair(r.Context())
@@ -358,7 +358,7 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 		if keyName == defaultKeyName && str(actor["public_key"]) != "" {
-			writeError(w, http.StatusConflict, "Key already exists")
+			writeKeyConflict(w, keyName)
 			return
 		}
 		if hasPub && a.refuseSameNameKey(w, segment, name, pub) {
@@ -368,7 +368,7 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 		expiration, _ := body["expiration_date"].(string)
 		stored := map[string]any{"name": keyName, "public_key": pub, "expiration_date": expiration}
 		if err := org.Create(keysColl(segment, name), keyName, mustEncode(stored)); errors.Is(err, store.ErrConflict) {
-			writeError(w, http.StatusConflict, "Key already exists")
+			writeKeyConflict(w, keyName)
 			return
 		} else if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -554,11 +554,11 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 		// A rename may not take a name another key already answers to,
 		// including the default key made with the actor.
 		if newName == defaultKeyName && str(actor["public_key"]) != "" {
-			writeError(w, http.StatusConflict, "Key already exists")
+			writeKeyConflict(w, newName)
 			return
 		}
 		if err := org.Create(coll, newName, raw); errors.Is(err, store.ErrConflict) {
-			writeError(w, http.StatusConflict, "Key already exists")
+			writeKeyConflict(w, newName)
 			return
 		} else if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -676,3 +676,9 @@ func (a *API) deleteKey(segment string, scope scopeFunc) http.HandlerFunc {
 }
 
 func str(v any) string { s, _ := v.(string); return s }
+
+// writeKeyConflict is erchef's 409 for a key name the actor already has
+// (oc_chef_wm_keys:conflict_message).
+func writeKeyConflict(w http.ResponseWriter, key string) {
+	writeStringError(w, http.StatusConflict, "a key with the name '"+key+"' already exists for this actor.")
+}

@@ -227,7 +227,7 @@ func (a *API) createOrganization(w http.ResponseWriter, r *http.Request) {
 	}
 	priv, err := createOrganization(a.store, name, fullName, key, actorID(r), member, false)
 	if errors.Is(err, store.ErrConflict) {
-		writeError(w, http.StatusConflict, "Organization already exists")
+		writeStringError(w, http.StatusConflict, "Organization already exists")
 		return
 	}
 	if err != nil {

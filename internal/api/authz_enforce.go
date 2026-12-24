@@ -127,6 +127,9 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 			return r, false
 		}
 		if !ok {
+			if refuseMalformedUpdate(w, r, check.existColl, check.existKey) {
+				return r, false
+			}
 			writeError(w, http.StatusNotFound, check.existMsg)
 			return r, false
 		}

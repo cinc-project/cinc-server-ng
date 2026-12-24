@@ -168,7 +168,7 @@ func loadDataBags(org *store.Org, dir string) (bags, items int, err error) {
 		return 0, 0, err
 	}
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || hidden(e.Name()) {
 			continue
 		}
 		bag := e.Name()
@@ -182,11 +182,17 @@ func loadDataBags(org *store.Org, dir string) (bags, items int, err error) {
 			return 0, 0, err
 		}
 		for _, path := range files {
-			obj, raw, err := readObject(path)
+			_, raw, err := readObject(path)
 			if err != nil {
 				return 0, 0, err
 			}
-			if err := org.Put(dataBagItemsColl(bag), objectKey(obj, "id", path), raw); err != nil {
+			// A file knife download wrote holds the wrapped form.
+			raw = chefobj.UnwrapDataBagItem(raw)
+			item, err := chefjson.DecodeObject(raw)
+			if err != nil {
+				return 0, 0, fmt.Errorf("%s: %w", path, err)
+			}
+			if err := org.Put(dataBagItemsColl(bag), objectKey(item, "id", path), raw); err != nil {
 				return 0, 0, err
 			}
 			items++
@@ -195,7 +201,11 @@ func loadDataBags(org *store.Org, dir string) (bags, items int, err error) {
 	return bags, items, nil
 }
 
-// jsonFiles returns the *.json files in dir, or nil if dir does not exist.
+// hidden reports whether Chef ignores a file or directory of this name in a
+// chef-repo (name_valid? in Chef::ChefFS::FileSystem::Repository).
+func hidden(name string) bool { return strings.HasPrefix(name, ".") }
+
+// jsonFiles returns the *.json files in dir that Chef would read, or nil if dir does not exist.
 func jsonFiles(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -206,7 +216,7 @@ func jsonFiles(dir string) ([]string, error) {
 	}
 	var out []string
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+		if !e.IsDir() && !hidden(e.Name()) && strings.HasSuffix(e.Name(), ".json") {
 			out = append(out, filepath.Join(dir, e.Name()))
 		}
 	}

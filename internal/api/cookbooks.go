@@ -17,6 +17,7 @@ import (
 
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
+	"github.com/cinc-project/cinc-server-ng/internal/chefobj"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -583,6 +584,41 @@ func resolveVersion(org *store.Org, name, version string) (string, bool, error) 
 	return vers[0], true, nil // sorted newest first
 }
 
+// findVersion looks up a cookbook version and returns the spelling it is stored
+// under. A version is its numbers, as in erchef, so 1.0 names the version stored
+// as 1.0.0; new versions are stored in that three-part form. An older
+// cinc-server-ng stored the spelling it was sent, which is found by comparing.
+// When there is no such version, stored is the spelling to store it under.
+func findVersion(org *store.Org, name, version string) (raw []byte, stored string, ok bool, err error) {
+	canonical := chefobj.CanonicalVersion(version)
+	if raw, ok, err = org.Get("cookbooks", cookbookKey(name, canonical)); err != nil || ok {
+		return raw, canonical, ok, err
+	}
+	versions, err := cookbookVersionsFor(org, name)
+	if err != nil {
+		return nil, "", false, err
+	}
+	for _, v := range versions {
+		if chefobj.CanonicalVersion(v) == canonical {
+			raw, ok, err = org.Get("cookbooks", cookbookKey(name, v))
+			return raw, v, ok, err
+		}
+	}
+	return nil, canonical, false, nil
+}
+
+// writeVersionNotFound answers a request for a cookbook version that is not
+// stored: 400 for one that is no version at all, as erchef answers it, and 404
+// otherwise. A chef-repo loaded at startup may hold a version erchef would not
+// accept, so the lookup comes first.
+func writeVersionNotFound(w http.ResponseWriter, name, version string) {
+	if !validCookbookVersion(version) {
+		writeError(w, http.StatusBadRequest, "Invalid cookbook version '"+version+"'.")
+		return
+	}
+	writeError(w, http.StatusNotFound, "Cannot find a cookbook named "+name+" version "+version)
+}
+
 func (a *API) getCookbookVersion(w http.ResponseWriter, r *http.Request) {
 	org := a.org(w, r)
 	if org == nil {
@@ -598,13 +634,13 @@ func (a *API) getCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find a cookbook named "+name)
 		return
 	}
-	raw, ok, err := org.Get("cookbooks", cookbookKey(name, version))
+	raw, _, ok, err := findVersion(org, name, version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find a cookbook named "+name+" version "+version)
+		writeVersionNotFound(w, name, version)
 		return
 	}
 
@@ -639,7 +675,7 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	prev, existed, err := org.Get("cookbooks", cookbookKey(name, version))
+	prev, version, existed, err := findVersion(org, name, version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -657,7 +693,7 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 	// (chef_wm_cookbook_version is_conflict/from_json) never clears "frozen?".
 	if existed && storedFrozen(prev) {
 		if !isForced(r) {
-			writeError(w, http.StatusConflict, "The cookbook "+name+" at version "+version+
+			writeError(w, http.StatusConflict, "The cookbook "+name+" at version "+chefobj.CanonicalVersion(version)+
 				" is frozen. Use the 'force' option to override.")
 			return
 		}
@@ -742,13 +778,18 @@ func (a *API) deleteCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find a cookbook named "+name)
 		return
 	}
-	raw, ok, err := org.Delete("cookbooks", cookbookKey(name, version))
+	_, stored, _, err := findVersion(org, name, version)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	raw, ok, err := org.Delete("cookbooks", cookbookKey(name, stored))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find a cookbook named "+name+" version "+version)
+		writeVersionNotFound(w, name, version)
 		return
 	}
 	if err := deleteVersionedACL(org, "cookbooks", name); err != nil {

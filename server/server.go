@@ -707,6 +707,7 @@ func New(opts Options) (*Server, error) {
 		api.WithClock(opts.Now),
 		api.WithExternalURL(opts.ExternalURL),
 		api.WithSuperuser(opts.AdminName),
+		api.WithLogger(opts.Logger),
 	)
 	s.api = apiInstance
 	handler := s.enforceBodySize(apiInstance.Handler())

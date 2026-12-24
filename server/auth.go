@@ -80,7 +80,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if strings.EqualFold(r.Header.Get("X-Ops-Request-Source"), "web") {
 			candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
 			if err != nil {
-				serverError(w, err)
+				s.serverError(w, r, err)
 				return
 			}
 			// As on the signed path below, the body is read and a signature
@@ -111,7 +111,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 			webuiPubs, own, err := s.webuiKeys(candidates[0])
 			if err != nil {
-				serverError(w, err)
+				s.serverError(w, r, err)
 				return
 			}
 			if len(webuiPubs) == 0 {
@@ -144,7 +144,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// the key, not the name, says which of them signed.
 		candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
 		if err != nil {
-			serverError(w, err)
+			s.serverError(w, r, err)
 			return
 		}
 		// The body is read, and a signature checked, whether or not anyone
@@ -441,11 +441,13 @@ func unauthorized(w http.ResponseWriter, msg string) {
 
 // serverError reports a backend failure (e.g. a store read error during auth
 // resolution) as a JSON 500, so a storage fault is never silently treated as an
-// authentication failure.
-func serverError(w http.ResponseWriter, err error) {
+// authentication failure. The caller is not yet authenticated, and the cause is
+// only logged, as the api package does for its own.
+func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
+	s.opts.Logger.Error("internal server error", "method", clipForLog(r.Method), "path", clipForLog(r.URL.Path), "error", err)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusInternalServerError)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": []string{err.Error()}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": []string{"internal service error"}})
 }
 
 // readSignedBody reads a signed request's body, which the outer limitBody

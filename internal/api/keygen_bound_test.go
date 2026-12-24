@@ -30,8 +30,8 @@ func TestCreateActorConflictGeneratesNoKey(t *testing.T) {
 	cases := []struct {
 		name, path, version, body, conflict string
 	}{
-		{"client at v0", "/organizations/acme/clients", "", `{"name":"web"}`, "Object already exists"},
-		{"client with create_key", "/organizations/acme/clients", "1", `{"name":"web","create_key":true}`, "Object already exists"},
+		{"client at v0", "/organizations/acme/clients", "", `{"name":"web"}`, "Client already exists"},
+		{"client with create_key", "/organizations/acme/clients", "1", `{"name":"web","create_key":true}`, "Client already exists"},
 		{"user at v0", "/users", "", userBody(`{"name":"alice"}`), "Username or email address already in use."},
 		{"user with create_key", "/users", "1", userBody(`{"name":"alice","create_key":true}`), "Username or email address already in use."},
 	}
@@ -68,8 +68,8 @@ func TestAddExistingKeyGeneratesNoKey(t *testing.T) {
 		t.Fatalf("first add generated %d keys, want 1", got)
 	}
 	resp, got := do(t, "POST", url, body)
-	if resp.StatusCode != http.StatusConflict || strings.TrimSpace(got) != `{"error":["Key already exists"]}` {
-		t.Errorf("repeat add = %d %s, want 409 Key already exists", resp.StatusCode, got)
+	if resp.StatusCode != http.StatusConflict || strings.TrimSpace(got) != `{"error":"a key with the name 'k1' already exists for this actor."}` {
+		t.Errorf("repeat add = %d %s, want 409 already exists", resp.StatusCode, got)
 	}
 	if got := n.Load(); got != 1 {
 		t.Errorf("repeat add generated a key (%d in all), want none", got-1)

@@ -109,6 +109,19 @@ func (a *API) envCookbooks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if len(fcv) == 0 {
+		// A cookbook with no version the environment allows is left out, but
+		// when that is all of them erchef lists each with none
+		// (chef_sql:fetch_environment_filtered_cookbook_versions).
+		all, err := cookbookVersions(org)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for name := range all {
+			fcv[name] = nil
+		}
+	}
 	writeJSON(w, http.StatusOK, collectionListBody(r, org, "cookbooks", "version", fcv, limit))
 }
 
@@ -138,8 +151,15 @@ func (a *API) envCookbook(w http.ResponseWriter, r *http.Request) {
 	}
 	versions, ok := all[name]
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find a cookbook named "+name)
-		return
+		// Only an unknown cookbook is a 404. One with no version the
+		// environment allows is listed with none.
+		if ok, err = hasVersion(org, "cookbooks", name); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		} else if !ok {
+			writeError(w, http.StatusNotFound, "Cannot find a cookbook named "+name)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, collectionListBody(r, org, "cookbooks", "version", map[string][]string{name: versions}, limit))
 }
@@ -263,6 +283,12 @@ func (a *API) envCookbookVersions(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	// The body is judged before the environment is looked up, as in erchef.
+	runList, msg := depsolverRunList(r)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
 	constraints, ok, err := envConstraints(org, r.PathValue("env"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -272,14 +298,6 @@ func (a *API) envCookbookVersions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find environment "+r.PathValue("env"))
 		return
 	}
-	var body struct {
-		RunList []string `json:"run_list"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-
 	all, err := cookbookVersions(org)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -294,7 +312,7 @@ func (a *API) envCookbookVersions(w http.ResponseWriter, r *http.Request) {
 	// erchef first refuses run list cookbooks with no version at all, then
 	// (in dep_selector) items no version satisfies under the environment's
 	// constraints and the item's own pin, each reported in full.
-	items := depsolverRunListItems(body.RunList)
+	items := depsolverRunListItems(runList)
 	var missing []string
 	for _, it := range items {
 		if len(all[it.cookbook]) == 0 {
@@ -479,6 +497,32 @@ func (it depsolverItem) solutionConstraint() string {
 		v += ".0"
 	}
 	return "(" + it.cookbook + " = " + v + ")"
+}
+
+// depsolverRunList reads the run list to solve from the request, or returns the
+// 400 message. A body without one has an empty one, and every item must be one a
+// node's run list could hold (chef_depsolver:parse_binary_json).
+func depsolverRunList(r *http.Request) (items []string, msg string) {
+	const invalidJSON = "invalid JSON body"
+	raw, err := decodeObjectBody(r)
+	if err != nil {
+		return nil, invalidJSON
+	}
+	doc, err := chefjson.DecodeObject(raw)
+	if err != nil {
+		return nil, invalidJSON
+	}
+	runList, ok := doc["run_list"]
+	if !ok {
+		return nil, ""
+	}
+	if !validRunList(runList) {
+		return nil, "Field 'run_list' is not a valid run list"
+	}
+	for _, item := range runList.([]any) {
+		items = append(items, item.(string)) // validRunList admits only strings
+	}
+	return items, ""
 }
 
 // depsolverRunListItems parses run list items as

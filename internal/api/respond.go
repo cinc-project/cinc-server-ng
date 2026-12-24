@@ -72,8 +72,14 @@ func writeEscapingLineSeparators(w io.Writer, row []byte) {
 	}
 }
 
-// writeError writes a Chef-style error body: {"error":["message", ...]}.
+// writeError writes a Chef-style error body: {"error":["message", ...]}. For a
+// 500 the messages are the cause, which is logged, and the body says only that
+// the server failed (see internal_error.go).
 func writeError(w http.ResponseWriter, status int, messages ...string) {
+	if status == http.StatusInternalServerError {
+		logCause(w, messages)
+		messages = []string{internalErrorMessage}
+	}
 	writeJSON(w, status, map[string]any{"error": messages})
 }
 
