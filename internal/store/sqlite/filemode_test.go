@@ -116,3 +116,30 @@ func TestOpenStripsGroupPermissions(t *testing.T) {
 	t.Cleanup(func() { b2.Close() })
 	assertMode(t, db, 0o600)
 }
+
+// The path may carry connection parameters after a "?", which are not part of
+// the file's name: the database file itself is secured, and no file named
+// with the parameters is left behind.
+func TestOpenSecuresFileOfPathWithQuery(t *testing.T) {
+	withUmask(t, 0)
+	dir := t.TempDir()
+	db := filepath.Join(dir, "cinc.db")
+	b, err := sqlite.Open(db + "?_pragma=cache_size(-2000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	if err := b.CreateOrg("acme"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{db, db + "-wal", db + "-shm"} {
+		assertMode(t, p, 0o600)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Errorf("files next to the database: %v, want it and its two sidecars", entries)
+	}
+}
