@@ -117,6 +117,11 @@ jobs:
           echo "the server never became ready:"
           sudo cinc-server-ctl status || true
           curl -sSk https://localhost/_status || true
+          # nginx has been seen restarting until the wait ran out, and only its
+          # own logs and the listening ports can say why.
+          echo "--- nginx output ---";    sudo tail -30 /var/log/cinc-project/nginx/current || true
+          echo "--- nginx error log ---"; sudo tail -30 /var/log/cinc-project/nginx/error.log || true
+          echo "--- listening ports ---"; sudo ss -ltnp || true
           exit 1
 
       - name: Provision the org and the shared identity
