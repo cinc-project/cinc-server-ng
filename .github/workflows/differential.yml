@@ -49,7 +49,7 @@ jobs:
     env:
       ORG: diffs
       DIFF_USER: diffuser
-      CINC_SERVER_VERSION: 15.10.125
+      CINC_SERVER_VERSION: 15.10.127
     steps:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

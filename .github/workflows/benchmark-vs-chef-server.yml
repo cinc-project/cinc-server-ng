@@ -250,7 +250,7 @@ jobs:
           echo "BASE=$base" >> "$GITHUB_ENV"
 
       - name: Install benchstat
-        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261009192801-be2c69fb417e
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
 
       - name: Benchmark, interleaved
         run: |
