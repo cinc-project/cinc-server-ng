@@ -13,7 +13,7 @@ import (
 // so it can never undo another writer's work, and no reader outside the
 // transaction sees its writes before commit. Commit is optimistic: if another
 // writer changed an object the transaction writes after the transaction read
-// it, the commit fails with ErrConflict rather than overwrite that change.
+// it, the commit fails with ErrRetry rather than overwrite that change.
 // Nothing is copied up front: the cost of a transaction is that of what it
 // touches.
 //
@@ -32,12 +32,12 @@ type memTx struct {
 	dropped map[string]bool
 	// seen records each object as the transaction first read it from the
 	// backend (every write reads first, to keep the creation time or refuse
-	// a Create). Commit fails with ErrConflict if an object the transaction
+	// a Create). Commit fails with ErrRetry if an object the transaction
 	// writes has changed in the backend since: its write was derived from
 	// what it read, and applying it would undo the other writer's change.
 	seen map[objRef]seenObj
 	// createdOrgs lists the orgs the transaction created: commit fails with
-	// ErrConflict if another writer created one first.
+	// ErrRetry if another writer created one first.
 	createdOrgs []string
 }
 
@@ -447,7 +447,7 @@ func (t *memTx) orgsRemain() error {
 func (t *memTx) Close() error { return nil }
 
 // commit applies the overlay to the backend under its write lock. It fails
-// with ErrConflict, applying nothing, if another writer has meanwhile changed
+// with ErrRetry, applying nothing, if another writer has meanwhile changed
 // an object this transaction writes (see seen), or created an org it created;
 // and with ErrOrgNotFound if another writer deleted an org it writes into.
 // Objects of an org the transaction dropped (or created) are not checked: the
@@ -458,7 +458,7 @@ func (t *memTx) commit() error {
 	defer m.mu.Unlock()
 	for _, name := range t.createdOrgs {
 		if t.orgs[name] && m.orgs[name] {
-			return ErrConflict
+			return ErrRetry
 		}
 	}
 	if err := t.orgsRemain(); err != nil {
@@ -473,7 +473,7 @@ func (t *memTx) commit() error {
 				was, read := t.seen[objRef{org, coll, key}]
 				now, ok := m.data[org][coll][key]
 				if !read || was.ok != ok || !bytes.Equal(was.val, now) {
-					return ErrConflict
+					return ErrRetry
 				}
 			}
 		}

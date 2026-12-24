@@ -211,12 +211,18 @@ type coalescer struct {
 	b    *Backend       // owns db/rdb; used to build per-batch tx views
 	ch   chan *writeJob // submitted writes awaiting a batch
 	done chan struct{}  // closed when the loop has drained and exited
+	// mu is held shared to submit and exclusively to close ch, so a write that
+	// outlives the server's shutdown finds closed set, not a closed channel.
+	mu     sync.RWMutex
+	closed bool
 	// once guards the shutdown, so closing a Backend twice is a no-op rather
 	// than a panic on an already-closed channel. Shutdown paths overlap in
 	// practice — a deferred stop alongside an explicit one — and crashing the
 	// process is a much worse outcome than doing nothing.
 	once sync.Once
 }
+
+var errClosed = errors.New("sqlite: store is closed")
 
 func newCoalescer(b *Backend) *coalescer {
 	c := &coalescer{b: b, ch: make(chan *writeJob, 1024), done: make(chan struct{})}
@@ -228,7 +234,13 @@ func newCoalescer(b *Backend) *coalescer {
 // result (including the commit error, if the batch failed to commit).
 func (c *coalescer) submit(apply func(tb *Backend) error) error {
 	j := &writeJob{apply: apply, done: make(chan error, 1)}
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return store.NotApplied(errClosed)
+	}
 	c.ch <- j
+	c.mu.RUnlock()
 	return <-j.done
 }
 
@@ -269,7 +281,7 @@ func (c *coalescer) txView(tx *sql.Tx) *Backend {
 func (c *coalescer) runBatch(batch []*writeJob) {
 	tx, err := c.b.db.Begin()
 	if err != nil {
-		c.fail(batch, err)
+		c.fail(batch, store.NotApplied(err))
 		return
 	}
 	tb := c.txView(tx)
@@ -299,13 +311,13 @@ func (c *coalescer) runIsolated(batch []*writeJob) {
 	for _, j := range batch {
 		tx, err := c.b.db.Begin()
 		if err != nil {
-			j.done <- err
+			j.done <- store.NotApplied(err)
 			continue
 		}
 		err = j.apply(c.txView(tx))
 		if err != nil && !noOp(err) {
 			tx.Rollback()
-			j.done <- err
+			j.done <- store.NotApplied(err)
 			continue
 		}
 		if cerr := tx.Commit(); cerr != nil {
@@ -332,12 +344,14 @@ func (c *coalescer) fail(batch []*writeJob, err error) {
 	}
 }
 
-// close stops the writer goroutine and waits for it to drain. After close, no
-// further writes may be submitted (the same don't-use-after-Close contract the
-// Backend already carries).
+// close stops the writer goroutine and waits for it to drain. A write
+// submitted after it is refused.
 func (c *coalescer) close() {
 	c.once.Do(func() {
+		c.mu.Lock()
+		c.closed = true
 		close(c.ch)
+		c.mu.Unlock()
 		<-c.done
 	})
 }
@@ -923,7 +937,7 @@ func (b *Backend) HasOrg(name string) (bool, error) {
 func (b *Backend) Tx(fn func(tx store.Backend) error) error {
 	sqlTx, err := b.db.Begin()
 	if err != nil {
-		return err
+		return store.NotApplied(err)
 	}
 	// Inside the transaction both reads and writes use the tx connection so it
 	// observes its own uncommitted writes (the reader pool would only see the last
@@ -953,8 +967,7 @@ func (b *Backend) Ping(ctx context.Context) error {
 
 func (b *Backend) Close() error {
 	// Stop the coalescing writer first so no batch is mid-commit on the writer
-	// pool when we close it (and so its goroutine exits). After this, submitting a
-	// write panics — the same don't-use-after-Close contract the Backend carries.
+	// pool when we close it (and so its goroutine exits).
 	if b.cw != nil {
 		b.cw.close()
 	}

@@ -66,6 +66,9 @@ type Backend interface {
 	// its writes together when fn returns nil, and discards them when fn returns a
 	// non-nil error (which Tx propagates). Implementations must not be entered
 	// recursively. Reads inside fn observe fn's own prior writes.
+	//
+	// If another writer changed an object after fn read it and fn writes that
+	// object, Tx stores nothing and returns ErrRetry.
 	Tx(fn func(tx Backend) error) error
 
 	Close() error

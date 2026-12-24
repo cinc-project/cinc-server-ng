@@ -270,6 +270,68 @@ func buildStore(opts Options) (*store.Store, error) {
 // serverKeyAdmin is the server_keys key under which the admin private key lives.
 const serverKeyAdmin = "admin"
 
+// ErrAdminKeyMissing is returned by New for a store that holds data but not the
+// superuser's private key, as after restoring a backup made without the
+// server_keys collection. Making a new key would lock out every holder of the
+// old one, so that takes an explicit ResetCredentials.
+var ErrAdminKeyMissing = errors.New("the store holds data but not the superuser's private key (server_keys/" + serverKeyAdmin + "): " +
+	"restore it from a backup, or make a new one with \"cinc-server-ng storage reset-credentials\"")
+
+// requireFresh returns ErrAdminKeyMissing unless st holds no users and no
+// organizations, that is, unless a first install is what it needs.
+func requireFresh(st *store.Store) error {
+	orgs, err := st.ListOrgs()
+	if err != nil {
+		return err
+	}
+	users, err := st.Global().Keys("users")
+	if err != nil {
+		return err
+	}
+	if len(orgs) > 0 || len(users) > 0 {
+		return ErrAdminKeyMissing
+	}
+	return nil
+}
+
+// ResetCredentials gives the superuser of the store opts names a new key,
+// replacing every key it holds, and returns the private half as PEM. It is the
+// way back for a store New refuses with ErrAdminKeyMissing, and serves nothing
+// itself: no server may be running on the store.
+func ResetCredentials(opts Options) (keyPEM []byte, err error) {
+	opts.withDefaults()
+	st, err := buildStore(opts)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := st.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	st.SetClock(opts.Now)
+	keys, err := generateKeys(1)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeAdmin(st, opts.AdminName, keys[0]); err != nil {
+		return nil, err
+	}
+	return auth.EncodePrivateKeyPEM(keys[0]), nil
+}
+
+// writeAdmin stores the superuser with key as its only key, and the key's
+// private half, together: one without the other is a store nobody can
+// administer.
+func writeAdmin(st *store.Store, name string, key *rsa.PrivateKey) error {
+	return st.Tx(func(tx *store.Store) error {
+		if err := api.PutSuperuser(tx, name, &key.PublicKey); err != nil {
+			return err
+		}
+		return storeServerKey(tx, serverKeyAdmin, key)
+	})
+}
+
 // loadServerKey reads a persisted bootstrap private key from the global
 // server_keys collection. It returns (key, fresh, err): fresh is true when no key
 // was stored yet, signalling the caller to generate and persist one.
@@ -323,6 +385,7 @@ type Server struct {
 	// has. Both are nil until Start.
 	stopSweep chan struct{}
 	sweepDone chan struct{}
+	failed    chan error // see Failed
 }
 
 // upgradeOrgACLs brings every org in st to erchef's org ACL policy (see
@@ -466,7 +529,7 @@ type orgPlan struct {
 // New builds a Server: it creates the store, bootstraps the admin user and the
 // configured organizations, and wires the API behind the auth layer. It does
 // not begin listening; call Start for that.
-func New(opts Options) (*Server, error) {
+func New(opts Options) (_ *Server, err error) {
 	opts.withDefaults()
 	if opts.DisableAuth && opts.EnforceACL {
 		return nil, errors.New("EnforceACL requires authentication; do not set DisableAuth")
@@ -496,6 +559,11 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			_ = st.Close() // already failing; a close error adds nothing
+		}
+	}()
 	if opts.Now != nil {
 		// Writes are stamped on the server's clock (store.Meta), the one tests pin.
 		st.SetClock(opts.Now)
@@ -515,6 +583,11 @@ func New(opts Options) (*Server, error) {
 	adminPriv, adminFresh, err := loadServerKey(st, serverKeyAdmin)
 	if err != nil {
 		return nil, err
+	}
+	if adminFresh {
+		if err := requireFresh(st); err != nil {
+			return nil, err
+		}
 	}
 	plans := make([]orgPlan, len(opts.Orgs))
 	nGen := 0
@@ -557,15 +630,7 @@ func New(opts Options) (*Server, error) {
 
 	// On a fresh store, write the admin user record and persist its private key.
 	if adminFresh {
-		pubPEM, err := auth.EncodePublicKeyPEM(&adminPriv.PublicKey)
-		if err != nil {
-			return nil, err
-		}
-		adminDoc := fmt.Sprintf(`{"username":%q,"admin":true,"public_key":%q}`, opts.AdminName, string(pubPEM))
-		if err := st.Global().Put("users", opts.AdminName, []byte(adminDoc)); err != nil {
-			return nil, err
-		}
-		if err := storeServerKey(st, serverKeyAdmin, adminPriv); err != nil {
+		if err := writeAdmin(st, opts.AdminName, adminPriv); err != nil {
 			return nil, err
 		}
 	}
@@ -706,6 +771,7 @@ func New(opts Options) (*Server, error) {
 		certs:         certs,
 
 		bootstrapWarning: bootstrapWarning,
+		failed:           make(chan error, 1),
 	}
 	if err := s.dropRetiredValidatorKeys(plans); err != nil {
 		return nil, err
@@ -792,14 +858,16 @@ func (s *Server) Start() error {
 		serve = func(ln net.Listener) error { return s.httpSrv.ServeTLS(ln, "", "") }
 	}
 	go func() {
+		// ErrServerClosed is Stop. Anything else means the process is up but
+		// answers nobody.
 		if err := serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			// Serve errors after Close are expected; nothing to do here.
-			_ = err
+			s.opts.Logger.Error("stopped serving: the listener failed", "error", err)
+			s.failed <- fmt.Errorf("serve %s: %w", s.url, err)
 		}
 	}()
 
 	s.stopSweep, s.sweepDone = make(chan struct{}), make(chan struct{})
-	go s.sweepSandboxes()
+	go s.sweepSandboxes(s.stopSweep, s.sweepDone)
 
 	// Warm the serving path so the first real client request is not the one that
 	// pays for cold connection handling, code paths, pools, and GC heap growth.
@@ -808,15 +876,15 @@ func (s *Server) Start() error {
 }
 
 // sweepSandboxes reclaims expired sandboxes and the files only they named,
-// every Options.sandboxSweepEvery until Stop. A failed sweep is logged and
-// retried on the next tick.
-func (s *Server) sweepSandboxes() {
-	defer close(s.sweepDone)
+// every Options.sandboxSweepEvery until stop is closed, and then closes done. A
+// failed sweep is logged and retried on the next tick.
+func (s *Server) sweepSandboxes(stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
 	tick := time.NewTicker(s.opts.sandboxSweepEvery)
 	defer tick.Stop()
 	for {
 		select {
-		case <-s.stopSweep:
+		case <-stop:
 			return
 		case <-tick.C:
 			if err := s.api.SweepSandboxes(); err != nil {
@@ -826,16 +894,27 @@ func (s *Server) sweepSandboxes() {
 	}
 }
 
+// Failed delivers the error that ended serving, if the listener fails after
+// Start. Nothing is delivered for a Stop. The server does not recover: its
+// caller should stop it, and exit if serving is what it is for.
+func (s *Server) Failed() <-chan error { return s.failed }
+
+// closeGrace is how long Stop waits for the store to close once its deadline
+// has passed. Closing usually takes milliseconds, and a store left open may
+// hold a lock its successor needs.
+const closeGrace = 2 * time.Second
+
 // Stop gracefully shuts the server down and releases the store backend (e.g.
-// closes the SQLite handle).
+// closes the SQLite handle). It returns ctx's error if work was still in
+// progress when ctx ended.
 func (s *Server) Stop(ctx context.Context) error {
 	if s.httpSrv == nil {
 		return s.store.Close()
 	}
+	var swept <-chan struct{}
 	if s.stopSweep != nil {
 		close(s.stopSweep)
-		<-s.sweepDone
-		s.stopSweep = nil
+		s.stopSweep, swept = nil, s.sweepDone
 	}
 	err := s.httpSrv.Shutdown(ctx)
 	if err != nil {
@@ -843,7 +922,29 @@ func (s *Server) Stop(ctx context.Context) error {
 		// than leave them running against a closed store.
 		_ = s.httpSrv.Close()
 	}
-	if cerr := s.store.Close(); err == nil {
+	if swept != nil {
+		select {
+		case <-swept:
+		case <-ctx.Done():
+			// Its next store call fails once the store is closed.
+			if err == nil {
+				err = ctx.Err()
+			}
+		}
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.store.Close() }()
+	var cerr error
+	select {
+	case cerr = <-closed:
+	case <-ctx.Done():
+		select {
+		case cerr = <-closed:
+		case <-time.After(closeGrace):
+			cerr = ctx.Err()
+		}
+	}
+	if err == nil {
 		err = cerr
 	}
 	return err
