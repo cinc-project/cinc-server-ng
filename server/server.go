@@ -36,7 +36,8 @@ import (
 type Options struct {
 	// Addr is the listen address. Defaults to "127.0.0.1:0" (random port).
 	Addr string
-	// Orgs are the organizations to create at startup. Defaults to ["acme"].
+	// Orgs are the organizations to create at startup. Nil defaults to
+	// ["acme"]; empty but not nil creates none, leaving them to the API.
 	Orgs []string
 	// AdminName is the bootstrap admin user. Defaults to "pivotal".
 	AdminName string
@@ -183,7 +184,7 @@ func (o *Options) withDefaults() {
 	if o.Storage == "" {
 		o.Storage = "memory"
 	}
-	if len(o.Orgs) == 0 {
+	if o.Orgs == nil {
 		o.Orgs = []string{"acme"}
 	}
 	if o.AdminName == "" {
@@ -625,6 +626,9 @@ func New(opts Options) (*Server, error) {
 
 	// Load a chef-repo into the first organization, if configured.
 	if opts.Repo != "" {
+		if len(opts.Orgs) == 0 {
+			return nil, errors.New("loading a chef-repo needs an organization to load it into")
+		}
 		org, ok, err := st.Org(opts.Orgs[0])
 		if err != nil {
 			return nil, err

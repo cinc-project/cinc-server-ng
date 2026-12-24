@@ -80,7 +80,7 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 
 	var f cliFlags
 	fs.StringVar(&f.addr, "addr", "127.0.0.1:8889", "listen address (host:port)")
-	fs.StringVar(&f.orgsCSV, "orgs", "acme", "comma-separated organizations to create")
+	fs.StringVar(&f.orgsCSV, "orgs", "acme", "comma-separated organizations to create at startup; empty for none, to create them over the API (knife org create)")
 	fs.StringVar(&f.admin, "admin", "pivotal", "bootstrap admin user name")
 	fs.StringVar(&f.keyFile, "key-out", "", "write the admin private key to this file")
 	fs.BoolVar(&f.noAuth, "no-auth", false, "disable request signature verification (also disables ACL enforcement)")
@@ -334,8 +334,10 @@ func readPasswordFile(path string) (string, error) {
 	return strings.TrimSuffix(s, "\n"), nil
 }
 
+// splitCSV returns the non-empty items of a comma-separated list. The result is
+// never nil: to server.Options.Orgs, nil means the default organization.
 func splitCSV(s string) []string {
-	var out []string
+	out := []string{}
 	for part := range strings.SplitSeq(s, ",") {
 		if p := strings.TrimSpace(part); p != "" {
 			out = append(out, p)

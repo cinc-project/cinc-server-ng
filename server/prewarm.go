@@ -41,7 +41,11 @@ func (s *Server) prewarmClient() *http.Client {
 // matters. None of the requests mutate the store. It returns how many requests
 // completed, so a caller can tell the warm-up actually reached the handlers.
 func (s *Server) prewarm() int {
-	base := s.url + "/organizations/" + s.opts.Orgs[0]
+	org := "_prewarm_" // names no org; the unsigned requests stop before the lookup
+	if len(s.opts.Orgs) > 0 {
+		org = s.opts.Orgs[0]
+	}
+	base := s.url + "/organizations/" + org
 	reqs := []struct{ method, path, body string }{
 		{"GET", base + "/nodes", ""},                        // list path + response buffer pool
 		{"GET", base + "/nodes/_prewarm_", ""},              // object lookup miss + error JSON
