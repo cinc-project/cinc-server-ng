@@ -39,9 +39,7 @@ func (a *API) listOrgInvites(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
-	// classifyOrgMembership deliberately leaves the read routes unclassified and
-	// defers to the handler's own membership check — so this handler has to make
-	// one. A pending invitation names who the org is recruiting.
+	// A pending invitation names who the org is recruiting.
 	if !a.orgViewAllowed(w, r, org) {
 		return
 	}

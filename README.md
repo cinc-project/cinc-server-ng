@@ -120,7 +120,9 @@ container). Reading keys through an org (`GET .../clients/<name>/keys` and
 `GET .../users/<name>/keys`, with or without a key name) takes membership of
 the org's `public_key_read_access` group, not read on the client or user, as in
 erchef: the group nests `users` and `clients`, so by default anyone in the org
-may. An org from before 0.16.0 is given the group once, at startup. Objects loaded from a chef-repo or state directory, or
+may. An org from before 0.16.0 is given the group once, at startup. Listing an
+org's members and invitations takes read on the org, which the `users` group
+holds by default. Objects loaded from a chef-repo or state directory, or
 stored by an older version without such an ACL, are given it at startup. A user
 who is not a member of the org (never invited, or removed from it) is refused
 every request under `/organizations/<org>` with `403`, whatever ACLs or groups

@@ -300,7 +300,7 @@ func PathSegments(escapedPath string) []string {
 
 // classifyRequest maps a request to the authorization it requires, or reports
 // ok=false for requests that carry no ACL restriction (search, the authenticate
-// endpoints, file-store transfers, association management, and server-global
+// endpoints, file-store transfers, and server-global
 // routes), which are allowed through unchanged. path is the escaped request
 // path, split as the router splits it (PathSegments).
 func classifyRequest(method, path string) (*authzCheck, bool) {
@@ -432,13 +432,18 @@ func classifySandbox(method string, rest []string) (*authzCheck, bool) {
 //   - Removing a member, inviting, and rescinding an invitation need update on
 //     the organization, which Chef's org policy gives the admins group only
 //     (see fallbackACL). A user may always remove themself.
+//   - Listing members and invitations, and reading a member, need read on the
+//     organization, which the policy gives admins and users. For one member
+//     erchef also asks for read on that user, which every member holds through
+//     a per-org group it adds to the user's ACL; users' ACLs here govern
+//     nothing but themselves, so that is not checked.
 //
 // Any other write to these paths is held to update on the organization too,
-// rather than left unclassified. The read routes need only membership, which
-// the org membership gate has already checked.
+// rather than left unclassified.
 func classifyOrgMembership(method, org string, rest []string) (*authzCheck, bool) {
+	read := method == http.MethodGet || method == http.MethodHead
 	switch method {
-	case http.MethodPost, http.MethodPut, http.MethodDelete:
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete:
 	default:
 		return nil, false
 	}
@@ -449,9 +454,14 @@ func classifyOrgMembership(method, org string, rest []string) (*authzCheck, bool
 		return &authzCheck{superuserOnly: true, perm: "create"}, true
 	}
 	c := &authzCheck{aclType: "organizations", aclName: org, perm: "update"}
-	if rest[0] == "users" && len(rest) == 2 && method == http.MethodDelete {
+	if read {
+		c.perm = "read"
+	}
+	if rest[0] == "users" && len(rest) == 2 && (read || method == http.MethodDelete) {
 		user := rest[1]
-		c.allowSelf = user
+		if !read {
+			c.allowSelf = user
+		}
 		// A membership that does not exist is a 404 before it is a 403.
 		c.existColl, c.existKey = assocColl, user
 		c.existMsg = "Cannot find user " + user + " in organization " + org

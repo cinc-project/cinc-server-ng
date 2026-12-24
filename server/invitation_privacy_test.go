@@ -6,9 +6,8 @@ import (
 )
 
 // Pending invitations name who an organization is trying to recruit, and which
-// organizations are courting a given user. classifyOrgMembership leaves the read
-// routes to the handler's own membership check — so the handlers have to make
-// one.
+// organizations are courting a given user, so neither listing is open to
+// everyone: the org's takes read on the org, the user's is the user's own.
 func TestInvitationListingsRequireStanding(t *testing.T) {
 	srv := startServer(t, Options{Orgs: []string{"acme"}, EnforceACL: true})
 	acme := srv.URL() + "/organizations/acme"

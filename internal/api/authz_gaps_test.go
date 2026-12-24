@@ -90,6 +90,7 @@ func TestClassifyOrgMembershipRoutes(t *testing.T) {
 	// admins group holds (fallbackACL). A user may always remove themself, and
 	// a missing membership is a 404 before it is a 403.
 	orgUpdate := authzCheck{aclType: "organizations", aclName: "acme", perm: "update"}
+	orgRead := authzCheck{aclType: "organizations", aclName: "acme", perm: "read"}
 	cases := []struct {
 		method, path string
 		want         authzCheck
@@ -102,6 +103,14 @@ func TestClassifyOrgMembershipRoutes(t *testing.T) {
 		{"POST", "/organizations/acme/association_requests", orgUpdate},
 		{"DELETE", "/organizations/acme/association_requests/bob-acme", orgUpdate},
 		{"PUT", "/organizations/acme/users/bob", orgUpdate},
+		// Reading them needs read on the organization.
+		{"GET", "/organizations/acme/users", orgRead},
+		{"HEAD", "/organizations/acme/users", orgRead},
+		{"GET", "/organizations/acme/association_requests", orgRead},
+		{"GET", "/organizations/acme/users/bob", authzCheck{
+			aclType: "organizations", aclName: "acme", perm: "read",
+			existColl: assocColl, existKey: "bob", existMsg: "Cannot find user bob in organization acme",
+		}},
 	}
 	for _, c := range cases {
 		got, ok := classifyRequest(c.method, c.path)
