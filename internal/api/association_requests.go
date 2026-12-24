@@ -2,8 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
-	"slices"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
@@ -211,8 +211,12 @@ func (a *API) userInvites(user string) ([]map[string]any, error) {
 
 // respondInvite accepts or rejects an invitation. Only the invited user may
 // respond. Accepting associates the user with the org and adds them to its
-// "users" group; either response consumes the invite. An invite issued by
-// someone who has since lost the authority to invite can no longer be accepted.
+// "users" group; either response consumes the invite.
+//
+// So does an accept that is refused, as in erchef (oc_chef_wm_named_user
+// from_json): because the user is already in the org (409), or because whoever
+// issued the invite has since lost the authority to (403). Kept, the dead
+// invite would also stand in the way of a new one.
 func (a *API) respondInvite(w http.ResponseWriter, r *http.Request) {
 	user, id := r.PathValue("user"), r.PathValue("id")
 
@@ -255,7 +259,25 @@ func (a *API) respondInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// refuse answers an accept that can never succeed, deleting the invite.
+	refuse := func(status int, msg string) {
+		if _, _, err := org.Delete(assocReqColl, id); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeStringError(w, status, msg)
+	}
+	const alreadyMember = "The association already exists."
 	if body.Response == "accept" {
+		// erchef creates the association first, so this is checked before
+		// the inviter's authority.
+		if _, ok, err := org.Get(assocColl, user); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		} else if ok {
+			refuse(http.StatusConflict, alreadyMember)
+			return
+		}
 		var inv struct {
 			Inviter       string `json:"inviter"`
 			InviterClient bool   `json:"inviter_client"`
@@ -275,17 +297,26 @@ func (a *API) respondInvite(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !authorized {
-			writeStringError(w, http.StatusForbidden, "The user who issued this invitation can no longer do so.")
+			refuse(http.StatusForbidden, "This invitation is no longer valid. Please notify an administrator and request to be re-invited to the organization.")
 			return
 		}
 	}
 
-	if _, _, err := org.Delete(assocReqColl, id); err != nil {
+	// Deleting the invite claims it: of two answers, or an answer and a
+	// rescind, only one finds it.
+	if _, ok, err := org.Delete(assocReqColl, id); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if !ok {
+		writeStringError(w, http.StatusNotFound, "Cannot find association request: "+id)
 		return
 	}
 	if body.Response == "accept" {
-		if err := org.Put(assocColl, user, mustEncode(map[string]any{"username": user})); err != nil {
+		err := org.Create(assocColl, user, mustEncode(map[string]any{"username": user}))
+		if errors.Is(err, store.ErrConflict) {
+			writeStringError(w, http.StatusConflict, alreadyMember)
+			return
+		} else if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -299,12 +330,21 @@ func (a *API) respondInvite(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// inviterAuthorized reports whether the recorded inviter may still issue
-// invitations for the org: a global superuser always may; otherwise they must
-// still exist, still be associated with the org, and still belong to its
-// "admins" group. An empty inviter (created without an authenticated actor) is
-// treated as authorized. A client inviter must still be a client of the org in
-// the admins group's clients; it never stands in for a user of its name.
+// inviterAuthorized reports whether the recorded inviter may still bring a
+// user into the org. erchef creates the new member's own group as the inviter
+// (oc_chef_associations:provision_associated_user), so what counts is create
+// on the groups container, checked as for any request: directly, or through a
+// group, nested ones included. By default that is the admins group's.
+//
+// Sending an invitation takes update on the organization instead. An inviter
+// who has since lost that but keeps create on the groups container still
+// counts, as in erchef; an admin can rescind the invitation.
+//
+// A global superuser always may. Anyone else must still exist and, for a
+// user, still be associated with the org: a name left in an ACL or group
+// grants an ex-member nothing here (see orgMembershipGate). An empty inviter
+// (created without an authenticated actor) is treated as authorized. A client
+// inviter is judged as a client; it never stands in for a user of its name.
 func (a *API) inviterAuthorized(org *store.Org, inviter string, client bool) (bool, error) {
 	if inviter == "" {
 		return true, nil
@@ -313,36 +353,18 @@ func (a *API) inviterAuthorized(org *store.Org, inviter string, client bool) (bo
 		if _, ok, err := org.Get("clients", inviter); err != nil || !ok {
 			return false, err
 		}
-		_, clients, _, err := groupMembership(org, "admins")
-		if err != nil {
+	} else {
+		if _, ok, err := a.store.Global().Get("users", inviter); err != nil || !ok {
 			return false, err
 		}
-		return slices.Contains(clients, inviter), nil
+		if admin, err := isSuperuser(a.store.Global(), inviter); err != nil || admin {
+			return admin, err
+		}
+		if _, ok, err := org.Get(assocColl, inviter); err != nil || !ok {
+			return false, err
+		}
 	}
-	uraw, ok, err := a.store.Global().Get("users", inviter)
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return false, nil
-	}
-	var u map[string]any
-	if err := json.Unmarshal(uraw, &u); err != nil {
-		return false, err
-	}
-	if admin, _ := u["admin"].(bool); admin {
-		return true, nil
-	}
-	if _, ok, err := org.Get(assocColl, inviter); err != nil {
-		return false, err
-	} else if !ok {
-		return false, nil
-	}
-	users, _, _, err := groupMembership(org, "admins")
-	if err != nil {
-		return false, err
-	}
-	return slices.Contains(users, inviter), nil
+	return a.actorAllowed(org, Actor{Name: inviter, IsClient: client}, "containers", "groups", "create")
 }
 
 // addUserToOrgGroup adds user to the named org group's user list (creating the

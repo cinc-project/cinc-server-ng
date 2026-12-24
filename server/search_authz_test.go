@@ -157,7 +157,7 @@ func TestSearchReflectsGroupChangeImmediately(t *testing.T) {
 		t.Fatalf("create node = %d, want 201", code)
 	}
 	// Grant read only to a group node1 is not yet in.
-	if code := statusOf(t, signed(t, srv, "POST", base+"/groups", `{"name":"auditors"}`)); code != 201 {
+	if code := statusOf(t, signed(t, srv, "POST", base+"/groups", `{"groupname":"auditors"}`)); code != 201 {
 		t.Fatalf("create group = %d, want 201", code)
 	}
 	grant := `{"read":{"actors":[],"groups":["auditors"]}}`

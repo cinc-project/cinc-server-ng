@@ -96,6 +96,12 @@ func TestInviterLostAuthority(t *testing.T) {
 	if resp.StatusCode != 403 {
 		t.Fatalf("accept stale invite = %d, want 403: %s", resp.StatusCode, body)
 	}
+	if msg := decodeStringError(t, body); !strings.HasPrefix(msg, "This invitation is no longer valid.") {
+		t.Errorf("stale invite body = %q", msg)
+	}
+	if _, ok, err := org.Get(assocReqColl, id); err != nil || ok {
+		t.Errorf("the refused invite is still pending (err %v)", err)
+	}
 }
 
 // A member of the org's admins group cannot be removed from the org until they

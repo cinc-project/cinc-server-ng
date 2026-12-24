@@ -508,8 +508,8 @@ func (a *API) renameGroup(r *http.Request, scope *store.Org, oldName, newName st
 		for _, step := range []func() error{
 			func() error { _, _, err := org.Delete("groups", oldName); return err },
 			// The new document records the whole membership.
-			func() error { return clearMembers(org, oldName) },
-			func() error { return clearMembers(org, newName) },
+			func() error { return clearMembersTx(org, oldName) },
+			func() error { return clearMembersTx(org, newName) },
 			func() error { return moveACL(org, "groups", oldName, newName) },
 			func() error { return renameInACLs(org, refs.acls, memberGroups, oldName, newName) },
 			func() error { return renameInGroups(org, refs, memberGroups, oldName, newName) },
