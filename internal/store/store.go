@@ -15,6 +15,7 @@ package store
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,7 +29,30 @@ var (
 	// ErrOrgNotFound is returned by a write into an organization that does
 	// not exist (or no longer does).
 	ErrOrgNotFound = errors.New("store: organization not found")
+	// ErrRetry is returned by a transaction that lost a race with another
+	// writer and stored nothing. Running it again may succeed, which Store.Tx
+	// does a few times before passing it on. It is not ErrConflict: nothing
+	// says the name the caller wanted is taken.
+	ErrRetry = errors.New("store: another writer changed the same data; try again")
+	// ErrNotApplied marks a failed write that certainly stored nothing (see
+	// NotApplied).
+	ErrNotApplied = errors.New("store: not applied")
 )
+
+// NotApplied returns err marked as ErrNotApplied, for a backend that knows a
+// write it failed was not stored. Its text is err's own.
+func NotApplied(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &notApplied{err}
+}
+
+type notApplied struct{ cause error }
+
+func (e *notApplied) Error() string        { return e.cause.Error() }
+func (e *notApplied) Unwrap() error        { return e.cause }
+func (e *notApplied) Is(target error) bool { return target == ErrNotApplied }
 
 // refused reports whether err, from a write, says the backend stored nothing
 // by the write's own rules. After any other error the outcome is unknown: a
@@ -36,7 +60,12 @@ var (
 // leave the derived indexes wrong for good, and for group membership that
 // means a removed member keeps what the group grants.
 func refused(err error) bool {
-	return errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrOrgNotFound)
+	for _, r := range []error{ErrConflict, ErrNotFound, ErrOrgNotFound, ErrRetry, ErrNotApplied} {
+		if errors.Is(err, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // Store holds every organization's data plus a global space for server-level
@@ -218,6 +247,10 @@ func (s *Store) ListOrgs() ([]string, error) {
 // multi-write operations that must not leave partial state behind on failure
 // (e.g. creating an organization). The *Store passed to fn must not be used after
 // fn returns.
+//
+// fn may run more than once: a transaction that loses a race with another
+// writer is discarded and run again. So fn must derive what it writes from what
+// it reads through tx, and set, not accumulate, anything it leaves outside.
 func (s *Store) Tx(fn func(tx *Store) error) error {
 	if s.gate != nil {
 		s.gate.RLock()
@@ -238,7 +271,22 @@ func (s *Store) TxExclusive(fn func(tx *Store) error) error {
 	return s.tx(fn)
 }
 
+// txAttempts bounds how often a transaction that keeps losing races is run.
+const txAttempts = 8
+
 func (s *Store) tx(fn func(tx *Store) error) error {
+	for attempt := 1; ; attempt++ {
+		err := s.txOnce(fn)
+		if attempt == txAttempts || !errors.Is(err, ErrRetry) {
+			return err
+		}
+		// Apart, so that two transactions losing to each other do not go on
+		// doing so.
+		time.Sleep(rand.N(time.Millisecond << attempt))
+	}
+}
+
+func (s *Store) txOnce(fn func(tx *Store) error) error {
 	// The transaction view shares the generation counter, so a group written
 	// inside a transaction still invalidates the cached index. Its events are
 	// buffered and only released if the transaction commits, so an index never

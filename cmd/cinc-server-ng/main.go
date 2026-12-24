@@ -160,6 +160,8 @@ func run(args []string, out io.Writer) error {
 			return nil
 		case "healthcheck":
 			return healthcheck(args[1:], out)
+		case "storage":
+			return storageCommand(args[1:], out)
 		}
 	}
 
@@ -274,10 +276,27 @@ func run(args []string, out io.Writer) error {
 // fails so a load balancer stops routing here while requests are still served
 // (a second stop signal cuts the wait short). Then in-flight requests get up to
 // timeout to finish before their connections are cut.
+//
+// If the listener fails there is nothing left to drain: it stops at once and
+// returns the failure, so that the process exits and a supervisor notices.
 func serveUntilSignal(srv *server.Server, sigs <-chan os.Signal, delay, timeout time.Duration, out io.Writer) error {
-	for sig := range sigs {
+	stop := func() error {
+		fmt.Fprintln(out, "shutting down...")
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		return srv.Stop(ctx)
+	}
+serving:
+	for {
+		var sig os.Signal
+		select {
+		case err := <-srv.Failed():
+			_ = stop() // the listener's failure is the one to report
+			return err
+		case sig = <-sigs:
+		}
 		if sig != syscall.SIGHUP {
-			break
+			break serving
 		}
 		if err := srv.ReloadTLS(); err != nil {
 			fmt.Fprintf(out, "SIGHUP: TLS not reloaded: %v\n", err)
@@ -304,10 +323,7 @@ func serveUntilSignal(srv *server.Server, sigs <-chan os.Signal, delay, timeout 
 		}
 	}
 
-	fmt.Fprintln(out, "shutting down...")
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	return srv.Stop(ctx)
+	return stop()
 }
 
 // envOr returns the value of environment variable key, or def when it is unset

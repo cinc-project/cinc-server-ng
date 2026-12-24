@@ -79,6 +79,20 @@ func CreateOrganizationWithKey(st *store.Store, name, fullName string, key *rsa.
 // keep working with existing clients.
 const ServerKeysCollection = "server_keys"
 
+// PutSuperuser stores the superuser name with pub as its only key: any other
+// key it held, by whatever name, stops working.
+func PutSuperuser(tx *store.Store, name string, pub *rsa.PublicKey) error {
+	pubPEM, err := auth.EncodePublicKeyPEM(pub)
+	if err != nil {
+		return err
+	}
+	global := tx.Global()
+	if err := deleteActorKeys(global, "users", name); err != nil {
+		return err
+	}
+	return global.Put("users", name, []byte(fmt.Sprintf(`{"username":%q,"admin":true,"public_key":%q}`, name, string(pubPEM))))
+}
+
 // ValidatorKeyName names the ServerKeysCollection entry for org's validator
 // key. It is stored with the org (BootstrapOrganization) and deleted with it.
 func ValidatorKeyName(org string) string { return "validator:" + org }

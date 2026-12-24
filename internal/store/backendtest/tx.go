@@ -129,18 +129,18 @@ func testTxCreateRace(t *testing.T, b store.Backend) {
 		if string(got) != `{"by":"tx"}` {
 			t.Errorf("transaction won, stored %q", got)
 		}
-	case otherErr == nil && errors.Is(txErr, store.ErrConflict):
+	case otherErr == nil && errors.Is(txErr, store.ErrRetry):
 		if string(got) != `{"by":"other"}` {
 			t.Errorf("other writer won, stored %q", got)
 		}
 	default:
-		t.Errorf("want exactly one create to win, the other ErrConflict: tx=%v other=%v stored=%q", txErr, otherErr, got)
+		t.Errorf("want exactly one create to win, the other refused: tx=%v other=%v stored=%q", txErr, otherErr, got)
 	}
 }
 
 // testTxNoLostUpdate asserts a transaction that reads a key, then writes it
 // back, cannot commit over another writer's change to that key made in
-// between: either the transaction fails with ErrConflict or the other write
+// between: either the transaction fails with ErrRetry or the other write
 // is ordered after it. Both ways the other writer's value is what remains.
 // read is how the transaction reads the key: a point read, or a Range as the
 // rename scans do.
@@ -165,8 +165,8 @@ func testTxNoLostUpdate(t *testing.T, b store.Backend, read func(tx store.Backen
 	if otherErr != nil {
 		t.Fatalf("other writer: %v", otherErr)
 	}
-	if txErr != nil && !errors.Is(txErr, store.ErrConflict) {
-		t.Fatalf("Tx = %v, want nil or ErrConflict", txErr)
+	if txErr != nil && !errors.Is(txErr, store.ErrRetry) {
+		t.Fatalf("Tx = %v, want nil or ErrRetry", txErr)
 	}
 	if got, _, _ := b.Get("acme", "acls", "nodes/web"); string(got) != `{"read":["alice"]}` {
 		t.Errorf("stored %q: the transaction overwrote a concurrent write (tx err %v)", got, txErr)

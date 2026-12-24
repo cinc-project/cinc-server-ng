@@ -344,11 +344,22 @@ For SQLite, any of these gives a consistent copy:
 - **A file copy with the server stopped.** Copying the `.db` file of a running
   server is not safe: recent writes may only be in its `-wal` file.
 
-(A future Postgres/RDS backend would use `pg_dump` or managed snapshots.)
+A backup has to be complete. If it leaves out the server's private keys (the
+`server_keys` collection), the server refuses to start on the restored database,
+because continuing would mean silently creating a new superuser. Restore the
+missing rows, or give the superuser a new key:
+
+```sh
+cinc-server-ng storage reset-credentials --storage sqlite --db cinc.db \
+  --key-out admin.pem
+```
+
+Restoring an old backup also restores the keys and memberships revoked since.
 
 **Upgrades** are forward-only: the SQLite schema carries a `schema_migrations`
 version and any pending migrations are applied automatically at startup, so
-upgrading the binary against an existing database just works. Because object
+upgrading the binary against an existing database needs no extra step. Back up
+the database first: an older binary refuses a newer schema. Because object
 bodies are stored as opaque JSON, the schema is tiny and rarely changes.
 Downgrading the binary against a newer database is not supported.
 

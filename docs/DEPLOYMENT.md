@@ -24,9 +24,15 @@ search index and group-membership index are built in memory and updated as
 that process writes. A second instance, even one opened on the same SQLite
 file, would not see the first one's writes in its search results or
 authorization decisions. Use the load balancer for TLS, a stable address,
-health checking and draining. For high availability, run active/passive: a
-standby that the load balancer only sends traffic to once the primary fails its
-health check, with the SQLite file on storage the standby can take over.
+health checking and draining.
+
+For high availability, run active/passive: a standby host with access to the
+storage holding the SQLite file, that the load balancer sends traffic to once the
+primary fails its health check. **Do not start cinc-server-ng on the standby until
+the primary has stopped.** It builds its group membership and search indexes when
+it starts, so one started early can still grant access that was revoked on the
+primary in the meantime. For the same reason an upgrade must stop the old process
+before starting the new one: do not use a rolling update that overlaps them.
 
 ## Serving TLS directly
 
