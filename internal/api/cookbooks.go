@@ -922,8 +922,11 @@ func (a *API) withBlobRefs(org *store.Org, fn func() bool) bool {
 // gcOrphanedBlobs deletes each candidate checksum from the file store unless it
 // is still referenced by some remaining cookbook or artifact manifest. Call it
 // after removing a manifest so its now-orphaned content becomes unavailable,
-// while content shared with another version/artifact survives. It holds the
-// org's blob-reference lock exclusively, so the caller must not hold it.
+// while content shared with another version/artifact survives. So does content
+// an unexpired sandbox names: its client was told not to upload the file, or
+// has uploaded it already, and the manifest that uses it is still to come.
+// SweepSandboxes reclaims that when the sandbox expires. It holds the org's
+// blob-reference lock exclusively, so the caller must not hold it.
 func (a *API) gcOrphanedBlobs(org *store.Org, candidates []string) error {
 	if len(candidates) == 0 {
 		return nil
@@ -931,11 +934,22 @@ func (a *API) gcOrphanedBlobs(org *store.Org, candidates []string) error {
 	l := a.blobRefs.org(org.Name())
 	l.Lock()
 	defer l.Unlock()
-	return collectOrphanedBlobs(org, candidates)
+	promised, err := openSandboxChecksums(org, a.now())
+	if err != nil {
+		return err
+	}
+	var orphans []string
+	for _, sum := range candidates {
+		if !promised[sum] {
+			orphans = append(orphans, sum)
+		}
+	}
+	return collectOrphanedBlobs(org, orphans)
 }
 
 // collectOrphanedBlobs is gcOrphanedBlobs for a caller already holding the
-// org's blob-reference lock exclusively.
+// org's blob-reference lock exclusively, and having left out of candidates what
+// an unexpired sandbox names.
 func collectOrphanedBlobs(org *store.Org, candidates []string) error {
 	if len(candidates) == 0 {
 		return nil

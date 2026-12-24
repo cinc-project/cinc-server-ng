@@ -74,33 +74,20 @@ func (a *API) sweepSandboxes(org *store.Org, now time.Time) error {
 	l := a.blobRefs.org(org.Name())
 	l.Lock()
 	defer l.Unlock()
-	ids, err := org.Keys("sandboxes")
-	if err != nil {
-		return err
-	}
 	var expired []string
 	candidates := map[string]bool{}
 	open := map[string]bool{}
-	for _, id := range ids {
-		raw, ok, err := org.Get("sandboxes", id)
-		if err != nil {
-			return err
+	if err := eachSandbox(org, func(id string, sb storedSandbox) {
+		into := open
+		if sb.expired(now) {
+			expired = append(expired, id)
+			into = candidates
 		}
-		if !ok {
-			continue
-		}
-		var sb storedSandbox
-		_ = json.Unmarshal(raw, &sb) // unreadable: no timestamp, so expired
-		if !sb.expired(now) {
-			for _, sum := range sb.Checksums {
-				open[sum] = true
-			}
-			continue
-		}
-		expired = append(expired, id)
 		for _, sum := range sb.Checksums {
-			candidates[sum] = true
+			into[sum] = true
 		}
+	}); err != nil {
+		return err
 	}
 	if len(expired) == 0 {
 		return nil
@@ -122,6 +109,31 @@ func (a *API) sweepSandboxes(org *store.Org, now time.Time) error {
 		}
 	}
 	return nil
+}
+
+// openSandboxChecksums returns every checksum an unexpired sandbox of org names.
+func openSandboxChecksums(org *store.Org, now time.Time) (map[string]bool, error) {
+	open := map[string]bool{}
+	err := eachSandbox(org, func(_ string, sb storedSandbox) {
+		if sb.expired(now) {
+			return
+		}
+		for _, sum := range sb.Checksums {
+			open[sum] = true
+		}
+	})
+	return open, err
+}
+
+// eachSandbox calls fn for every sandbox stored in org. One that cannot be read
+// is passed with no timestamp, so it counts as expired.
+func eachSandbox(org *store.Org, fn func(id string, sb storedSandbox)) error {
+	return org.Range("sandboxes", func(id string, raw []byte) bool {
+		var sb storedSandbox
+		_ = json.Unmarshal(raw, &sb)
+		fn(id, sb)
+		return true
+	})
 }
 
 // testHookBlobGC, when set, runs inside a blob GC after it has found which
