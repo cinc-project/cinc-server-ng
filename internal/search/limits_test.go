@@ -112,3 +112,17 @@ func TestGlobCollapsesStars(t *testing.T) {
 		t.Fatalf("a*****b compiled to %+v, want two segments", g.lines)
 	}
 }
+
+// A wildcard pattern longer than any query a real Chef Infra Server could be
+// sent is refused; the same text with no wildcard is an ordinary term.
+func TestParseRejectsOverlongWildcard(t *testing.T) {
+	long := strings.Repeat("a", maxWildcardLength)
+	if _, err := Parse("name:" + long + "*"); err == nil {
+		t.Fatalf("Parse accepted a wildcard of %d bytes", len(long)+1)
+	}
+	for _, q := range []string{"name:" + long, "name:" + long[1:] + "*"} {
+		if _, err := Parse(q); err != nil {
+			t.Fatalf("%d-byte query: %v", len(q), err)
+		}
+	}
+}

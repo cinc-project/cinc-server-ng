@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // referenceGlobRegexp is the regexp translation the glob matcher replaced,
@@ -78,5 +79,58 @@ func TestGlobMatchesReferenceRegexp(t *testing.T) {
 	}
 	for range 20000 {
 		check(gen(patAlpha, 8), gen(valAlpha, 10))
+	}
+}
+
+// A '?' keeps a piece of pattern from being found by a substring search, and
+// placing it by trying every offset costs the value's length times the
+// piece's. Values that match all but the end of the piece at every offset are
+// what a caller would send to make that expensive.
+func TestGlobSegmentCostIsBounded(t *testing.T) {
+	v := strings.Repeat("a", 1<<20)
+	g := compileGlob("*" + strings.Repeat("a", 5000) + "?b*")
+	start := time.Now()
+	if g.match(v) {
+		t.Fatal("matched a value with no b")
+	}
+	// Trying every offset takes about 5 seconds, and far more under -race.
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("one match took %v", d)
+	}
+	if !g.match(v + "bb") {
+		t.Fatal("did not match a value holding the piece")
+	}
+}
+
+// Pieces longer than one machine word, which the short random patterns above
+// never build, agree with the reference too.
+func TestGlobLongSegmentsMatchReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	for range 3000 {
+		var p, v strings.Builder
+		p.WriteString("*")
+		v.WriteString(strings.Repeat("a", rng.Intn(4)))
+		for range 60 + rng.Intn(80) {
+			r := []string{"a", "a", "a", "é", "b"}[rng.Intn(5)]
+			v.WriteString(r)
+			switch rng.Intn(20) {
+			case 0:
+				p.WriteString("?")
+			case 1:
+				if rng.Intn(8) == 0 {
+					p.WriteString("b") // usually no longer a match
+					continue
+				}
+				p.WriteString(r)
+			default:
+				p.WriteString(r)
+			}
+		}
+		p.WriteString("*")
+		v.WriteString(strings.Repeat("b", rng.Intn(3)))
+		want := referenceGlobRegexp(p.String()).MatchString(v.String())
+		if got := compileGlob(p.String()).match(v.String()); got != want {
+			t.Fatalf("glob %q against %q = %v, regexp says %v", p.String(), v.String(), got, want)
+		}
 	}
 }

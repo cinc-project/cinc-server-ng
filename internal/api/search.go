@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/search"
@@ -160,7 +162,7 @@ func (a *API) collectAll(org *store.Org, idx searchIndex) ([]match, error) {
 // workers. Documents are read copy-free and the flatten cache it populates makes
 // later scans cheap. Splitting the work this way keeps warm scans free of any
 // goroutine overhead while still parallelizing the cold flatten.
-func (a *API) collectMatches(org *store.Org, idx searchIndex, query search.Query) ([]match, error) {
+func (a *API) collectMatches(ctx context.Context, org *store.Org, idx searchIndex, query search.Query) ([]match, error) {
 	type doc struct {
 		id  string
 		raw []byte
@@ -168,6 +170,9 @@ func (a *API) collectMatches(org *store.Org, idx searchIndex, query search.Query
 	var matches []match
 	var misses []doc
 	if err := org.Range(idx.collection, func(id string, raw []byte) bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		if fields, ok := a.searchDocCached(idx.collection, id, raw); ok {
 			if query.Matches(fields) {
 				matches = append(matches, match{id: id, raw: raw})
@@ -189,6 +194,9 @@ func (a *API) collectMatches(org *store.Org, idx searchIndex, query search.Query
 		// nosemgrep: go-uncontrolled-allocation
 		hit := make([]bool, len(misses))
 		parallelFor(len(misses), func(i int) {
+			if ctx.Err() != nil {
+				return
+			}
 			_, fields, ok := a.searchDoc(idx.collection, misses[i].id, misses[i].raw, idx.mergeAttrs)
 			if ok && query.Matches(fields) {
 				hit[i] = true
@@ -199,6 +207,9 @@ func (a *API) collectMatches(org *store.Org, idx searchIndex, query search.Query
 				matches = append(matches, match{id: d.id, raw: d.raw})
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err // the scan was abandoned part way
 	}
 
 	sort.Slice(matches, func(i, j int) bool { return matches[i].id < matches[j].id })
@@ -246,6 +257,12 @@ func parallelFor(n int, fn func(i int)) {
 // override < automatic) plus top-level fields, matching chef-client.
 
 const defaultSearchRows = 1000
+
+// maxSearchTime is how long one query may be evaluated before it is refused.
+// The limits on a query's size (search.Parse) leave room for one that walks
+// every value in a large index thousands of times. An ordinary query takes
+// milliseconds, so this is reached only by one no fleet could want answered.
+const maxSearchTime = 30 * time.Second
 
 func (a *API) registerSearchRoutes(mux *recordingMux) {
 	mux.HandleFunc("GET /organizations/{org}/search", a.listSearchIndexes)
@@ -464,7 +481,13 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	if search.IsMatchAll(query) {
 		matches, err = a.collectAll(org, idx)
 	} else {
-		matches, err = a.findMatches(org, idx, query)
+		ctx, cancel := context.WithTimeout(r.Context(), a.searchTimeout)
+		matches, err = a.findMatches(ctx, org, idx, query)
+		cancel()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, http.StatusServiceUnavailable, "search took too long to evaluate; try a narrower query")
+		return
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -606,13 +629,17 @@ func clamp(v, lo, hi int) int {
 // findMatches resolves a query through the collection's inverted index, so cost
 // tracks the number of candidates rather than the size of the collection. A
 // query the planner does not recognize falls back to scanning, which is always
-// correct — the index is an optimization of the scan, never a redefinition.
-func (a *API) findMatches(org *store.Org, idx searchIndex, query search.Query) ([]match, error) {
+// correct — the index is an optimization of the scan, never a redefinition. Once
+// ctx is done it stops and returns ctx's error.
+func (a *API) findMatches(ctx context.Context, org *store.Org, idx searchIndex, query search.Query) ([]match, error) {
 	ci, err := a.searchIdx.get(org, idx.collection, idx.mergeAttrs)
 	if err != nil {
 		return nil, err
 	}
-	ids, planned := search.Plan(query, postingsView{ci})
+	ids, planned := search.Plan(query, postingsView{ctx, ci})
+	if err := ctx.Err(); err != nil {
+		return nil, err // the plan was abandoned part way
+	}
 	ci.mu.RLock()
 	indexed := ci.size()
 	ci.mu.RUnlock()
@@ -620,7 +647,7 @@ func (a *API) findMatches(org *store.Org, idx searchIndex, query search.Query) (
 		// Falling back to a scan costs what the index exists to avoid, so it is
 		// counted rather than left to be inferred from latency.
 		a.stats.searches.With(searchScanned).Inc()
-		return a.collectMatches(org, idx, query)
+		return a.collectMatches(ctx, org, idx, query)
 	}
 	a.stats.searches.With(searchPlanned).Inc()
 	return fetchMatches(org, idx.collection, ids, indexed)

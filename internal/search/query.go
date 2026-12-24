@@ -63,6 +63,12 @@ const (
 	// counts more generously than Solr: 4096 is as many one-letter terms as
 	// fit in the 8 KiB request line a real Chef Infra Server accepts.
 	maxQueryClauses = 4096
+
+	// maxWildcardLength caps a value holding a * or ?, which is matched
+	// against every value of its field, each of which may be large. It is the
+	// 8 KiB request line again, so no client of a real Chef Infra Server can
+	// have sent a longer one.
+	maxWildcardLength = 8 << 10
 )
 
 // --- AST ------------------------------------------------------------------
@@ -190,21 +196,24 @@ func parseFloat(s string) (float64, bool) {
 // term; glob is the same term with only its literal wildcard characters (and
 // backslashes) still escaped, so a backslash-escaped * or ? matches itself.
 // A phrase is always literal and passes glob == value.
-func buildTerm(field, value, glob string, phrase bool) Query {
+func buildTerm(field, value, glob string, phrase bool) (Query, error) {
 	field = strings.ToLower(field)
 	value = strings.ToLower(value)
 	glob = strings.ToLower(glob)
 	if glob == "*" {
 		if field == "" || field == "*" {
-			return matchAll{}
+			return matchAll{}, nil
 		}
-		return existsQ{field: field}
+		return existsQ{field: field}, nil
 	}
 	t := termQ{field: field, value: value, phrase: phrase}
 	if !phrase && hasWildcard(glob) {
+		if len(glob) > maxWildcardLength {
+			return nil, fmt.Errorf("search: wildcard is longer than %d bytes", maxWildcardLength)
+		}
 		t.glob = compileGlob(glob)
 	}
-	return t
+	return t, nil
 }
 
 // hasWildcard reports whether glob has an unescaped * or ?.
@@ -469,7 +478,7 @@ func (p *parser) parsePrimary() (Query, error) {
 		if err := p.clause(); err != nil {
 			return nil, err
 		}
-		return buildTerm("", t.text, t.text, true), nil
+		return buildTerm("", t.text, t.text, true)
 	case tWord:
 		return p.parseClause()
 	default:
@@ -488,14 +497,15 @@ func (p *parser) parseClause() (Query, error) {
 	}
 
 	var q Query
+	var err error
 	if p.peek().kind == tColon {
 		p.next()
 		v := p.next()
 		switch v.kind {
 		case tWord:
-			q = buildTerm(field, v.text, v.glob, false)
+			q, err = buildTerm(field, v.text, v.glob, false)
 		case tPhrase:
-			q = buildTerm(field, v.text, v.text, true)
+			q, err = buildTerm(field, v.text, v.text, true)
 		case tRange:
 			q = rangeQ{field: strings.ToLower(field), lo: v.lo, hi: v.hi, incLo: v.incLo, incHi: v.incHi}
 		default:
@@ -503,7 +513,11 @@ func (p *parser) parseClause() (Query, error) {
 		}
 	} else {
 		// Bare term: match against any field.
-		q = buildTerm("", field, glob, false)
+		q, err = buildTerm("", field, glob, false)
+	}
+
+	if err != nil {
+		return nil, err
 	}
 
 	if negate {

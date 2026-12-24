@@ -24,13 +24,15 @@ type DocIDs map[string]struct{}
 type Postings interface {
 	// Exact returns the documents whose field holds exactly value.
 	Exact(field, value string) DocIDs
+	// ExactAny is Exact across every field, for bare terms with no wildcard.
+	ExactAny(value string) DocIDs
 	// Exists returns the documents that have any value for field.
 	Exists(field string) DocIDs
 	// Match returns the documents with any value of field satisfying pred. It
 	// walks that field's distinct values, which is what keeps a wildcard or
 	// range query off the document list.
 	Match(field string, pred func(value string) bool) DocIDs
-	// MatchAny is Match across every field, for bare terms.
+	// MatchAny is Match across every field, for bare terms with a wildcard.
 	MatchAny(pred func(value string) bool) DocIDs
 	// All returns every document in the collection.
 	All() DocIDs
@@ -48,6 +50,9 @@ func Plan(q Query, p Postings) (DocIDs, bool) {
 		// A term with no wildcard is a direct postings hit; one with a wildcard
 		// has to consult the field's value dictionary, which is still far
 		// smaller than the document list.
+		if t.field == "" && t.glob == nil {
+			return p.ExactAny(t.value), true
+		}
 		if t.field == "" {
 			return p.MatchAny(t.matchVal), true
 		}

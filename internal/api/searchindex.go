@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"sync"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
@@ -147,17 +148,18 @@ func (f *fieldIndex) lookup(value string) *idSet {
 	return nil
 }
 
-// each calls fn for every value the field holds.
-func (f *fieldIndex) each(fn func(value string, ids *idSet)) {
+// each calls fn for every value the field holds until fn returns false, and
+// reports whether it got through them all.
+func (f *fieldIndex) each(fn func(value string, ids *idSet) bool) bool {
 	if f.values == nil {
-		if !f.ids.empty() {
-			fn(f.value, &f.ids)
-		}
-		return
+		return f.ids.empty() || fn(f.value, &f.ids)
 	}
 	for v, ids := range f.values {
-		fn(v, ids)
+		if !fn(v, ids) {
+			return false
+		}
 	}
+	return true
 }
 
 // collIndex is the inverted index for one collection of one organization. The
@@ -249,9 +251,22 @@ func (c *collIndex) size() int { return len(c.all) }
 // A plan's lookups can therefore see the index at different moments, with
 // writes landing between them. Each lookup is consistent on its own, and a
 // search is no more a snapshot than Solr's eventually-committed index is.
-type postingsView struct{ c *collIndex }
+//
+// Once ctx is done every method gives up and answers with whatever it has,
+// which ends the plan quickly rather than correctly: the caller must check ctx
+// before using the result.
+type postingsView struct {
+	ctx context.Context
+	c   *collIndex
+}
+
+// done reports whether the plan is to be abandoned.
+func (p postingsView) done() bool { return p.ctx.Err() != nil }
 
 func (p postingsView) All() search.DocIDs {
+	if p.done() {
+		return search.DocIDs{}
+	}
 	p.c.mu.RLock()
 	defer p.c.mu.RUnlock()
 	out := make(search.DocIDs, len(p.c.all))
@@ -262,6 +277,9 @@ func (p postingsView) All() search.DocIDs {
 }
 
 func (p postingsView) Exact(field, value string) search.DocIDs {
+	if p.done() {
+		return search.DocIDs{}
+	}
 	p.c.mu.RLock()
 	defer p.c.mu.RUnlock()
 	f, ok := p.c.fields[field]
@@ -277,6 +295,23 @@ func (p postingsView) Exact(field, value string) search.DocIDs {
 	return out
 }
 
+// ExactAny looks value up in each field, which costs the number of fields
+// rather than the number of values they hold.
+func (p postingsView) ExactAny(value string) search.DocIDs {
+	out := search.DocIDs{}
+	if p.done() {
+		return out
+	}
+	p.c.mu.RLock()
+	defer p.c.mu.RUnlock()
+	for _, f := range p.c.fields {
+		if ids := f.lookup(value); ids != nil {
+			ids.addTo(out)
+		}
+	}
+	return out
+}
+
 // Exists is the union of the field's values' documents: keeping a separate
 // per-field document set would cost a set for every field of every document.
 func (p postingsView) Exists(field string) search.DocIDs {
@@ -284,31 +319,46 @@ func (p postingsView) Exists(field string) search.DocIDs {
 }
 
 func (p postingsView) Match(field string, pred func(string) bool) search.DocIDs {
+	out := search.DocIDs{}
+	collect := p.collector(pred, out)
 	p.c.mu.RLock()
 	defer p.c.mu.RUnlock()
-	out := search.DocIDs{}
 	if f, ok := p.c.fields[field]; ok {
-		f.each(func(value string, ids *idSet) {
-			if pred(value) {
-				ids.addTo(out)
-			}
-		})
+		f.each(collect)
 	}
 	return out
 }
 
 func (p postingsView) MatchAny(pred func(string) bool) search.DocIDs {
+	out := search.DocIDs{}
+	collect := p.collector(pred, out)
 	p.c.mu.RLock()
 	defer p.c.mu.RUnlock()
-	out := search.DocIDs{}
 	for _, f := range p.c.fields {
-		f.each(func(value string, ids *idSet) {
-			if pred(value) {
-				ids.addTo(out)
-			}
-		})
+		if !f.each(collect) {
+			break
+		}
 	}
 	return out
+}
+
+// collector returns a function for fieldIndex.each that adds the documents of
+// the values satisfying pred to out, stopping once the plan is abandoned. It
+// checks that before the first value and every so many after, since a check
+// takes a lock and comparing one value usually costs less.
+func (p postingsView) collector(pred func(string) bool, out search.DocIDs) func(string, *idSet) bool {
+	const checkEvery = 256
+	n := 0
+	return func(value string, ids *idSet) bool {
+		if n%checkEvery == 0 && p.done() {
+			return false
+		}
+		n++
+		if pred(value) {
+			ids.addTo(out)
+		}
+		return true
+	}
 }
 
 // searchIndexes holds one index per (organization, collection), built on first
