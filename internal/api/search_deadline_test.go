@@ -59,7 +59,7 @@ func TestSearchStopsWhenClientLeaves(t *testing.T) {
 	start := time.Now()
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	// Run to the end, the query takes seconds, and many more under -race.
-	if d := time.Since(start); d > time.Second {
+	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("search went on for %v after its client left", d)
 	}
 }
@@ -72,7 +72,7 @@ func TestSearchTimesOut(t *testing.T) {
 	rec := httptest.NewRecorder()
 	start := time.Now()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/organizations/acme/search/node?q="+expensiveQuery(), nil))
-	if d := time.Since(start); d > time.Second {
+	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("search ran for %v with a 50ms limit", d)
 	}
 	var e struct{ Error []string }

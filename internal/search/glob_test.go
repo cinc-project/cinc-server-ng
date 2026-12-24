@@ -86,18 +86,29 @@ func TestGlobMatchesReferenceRegexp(t *testing.T) {
 // placing it by trying every offset costs the value's length times the
 // piece's. Values that match all but the end of the piece at every offset are
 // what a caller would send to make that expensive.
+//
+// The two are timed against each other rather than against a limit, which would
+// depend on the machine and on how -race and -cover slow the build.
 func TestGlobSegmentCostIsBounded(t *testing.T) {
-	v := strings.Repeat("a", 1<<20)
-	g := compileGlob("*" + strings.Repeat("a", 5000) + "?b*")
-	start := time.Now()
-	if g.match(v) {
-		t.Fatal("matched a value with no b")
+	v := strings.Repeat("a", 8<<10)
+	seg := newGlobSeg(append([]rune(strings.Repeat("a", 1250)), anyRune, 'b'))
+	if seg.bits == nil {
+		t.Fatal("a long piece with a '?' is tried at every offset")
 	}
-	// Trying every offset takes about 5 seconds, and far more under -race.
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("one match took %v", d)
+	tried := seg
+	tried.bits = nil
+	timeFind := func(s globSeg) time.Duration {
+		start := time.Now()
+		if _, ok := s.find(v, 0); ok {
+			t.Fatal("matched a value with no b")
+		}
+		return time.Since(start)
 	}
-	if !g.match(v + "bb") {
+	// About 40 times fewer steps, so a factor of 4 leaves room for noise.
+	if got, slow := timeFind(seg), timeFind(tried); got > slow/4 {
+		t.Errorf("one search took %v, trying every offset %v", got, slow)
+	}
+	if !compileGlob("*" + strings.Repeat("a", 1250) + "?b*").match(v + "bb") {
 		t.Fatal("did not match a value holding the piece")
 	}
 }
