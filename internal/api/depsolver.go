@@ -224,7 +224,7 @@ func solveRunList(ctx context.Context, org *store.Org, available map[string][]st
 		return nil, nil, err
 	}
 	if ok {
-		out := make(map[string][]byte, len(chosen))
+		out := map[string][]byte{}
 		for name, version := range chosen {
 			out[name] = l.raw[cookbookKey(name, version)]
 		}
