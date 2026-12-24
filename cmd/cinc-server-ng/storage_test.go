@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,7 +24,7 @@ func TestStorageResetCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := b.Delete("", "server_keys", "admin"); err != nil {
+	if _, _, err := b.Delete(context.Background(), "", "server_keys", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	_ = b.Close()

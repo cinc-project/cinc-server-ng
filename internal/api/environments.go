@@ -51,7 +51,7 @@ func (a *API) registerEnvironmentRoutes(mux *recordingMux) {
 // returns {object, AuthzId}, and oc_chef_wm_base:http_method_to_authz_perm maps
 // PUT to update) and does not look at the name in the body.
 func (a *API) renameEnvironment(w http.ResponseWriter, r *http.Request, org *store.Org, oldName, newName string, raw []byte) {
-	err := renameTx(a.store, func(tx *store.Store) error {
+	err := renameTx(a.store, org.Name(), func(tx *store.Store) error {
 		org, err := txScope(tx, org)
 		if err != nil {
 			return err

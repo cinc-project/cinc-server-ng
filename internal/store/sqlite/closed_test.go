@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -20,7 +21,7 @@ func TestWriteAfterCloseIsAnError(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			for range 200 {
-				if b.Put("", "users", "a", []byte("x"), store.Stamp{}) != nil {
+				if b.Put(context.Background(), "", "users", "a", []byte("x"), store.Stamp{}) != nil {
 					return
 				}
 			}
@@ -28,7 +29,7 @@ func TestWriteAfterCloseIsAnError(t *testing.T) {
 	}
 	_ = b.Close()
 	wg.Wait()
-	if err := b.Put("", "users", "a", []byte("x"), store.Stamp{}); err == nil {
+	if err := b.Put(context.Background(), "", "users", "a", []byte("x"), store.Stamp{}); err == nil {
 		t.Fatal("Put after Close succeeded")
 	}
 }

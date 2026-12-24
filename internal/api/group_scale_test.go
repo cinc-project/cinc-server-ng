@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,16 +18,16 @@ type txCounter struct {
 	deletes, txs int
 }
 
-func (b *txCounter) Delete(org, coll, key string) ([]byte, bool, error) {
+func (b *txCounter) Delete(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	if coll == groupMembersColl {
 		b.deletes++
 	}
-	return b.Backend.Delete(org, coll, key)
+	return b.Backend.Delete(ctx, org, coll, key)
 }
 
-func (b *txCounter) Tx(fn func(store.Backend) error) error {
+func (b *txCounter) Tx(ctx context.Context, fn func(store.Tx) error) error {
 	b.txs++
-	return b.Backend.Tx(fn)
+	return b.Backend.Tx(ctx, fn)
 }
 
 // Dropping a group's or an actor's membership rows is one commit, however

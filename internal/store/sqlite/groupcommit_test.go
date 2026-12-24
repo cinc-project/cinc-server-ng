@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -38,7 +39,7 @@ func TestGroupCommitDurableAndVisible(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.Close() })
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -50,12 +51,12 @@ func TestGroupCommitDurableAndVisible(t *testing.T) {
 			defer wg.Done()
 			key := fmt.Sprintf("node%d", i)
 			body := []byte(fmt.Sprintf(`{"i":%d}`, i))
-			if err := b.Put("acme", "nodes", key, body, store.Stamp{}); err != nil {
+			if err := b.Put(context.Background(), "acme", "nodes", key, body, store.Stamp{}); err != nil {
 				t.Errorf("put %s: %v", key, err)
 				return
 			}
 			// The write must be visible immediately after Put returns.
-			got, ok, err := b.Get("acme", "nodes", key)
+			got, ok, err := b.Get(context.Background(), "acme", "nodes", key)
 			if err != nil || !ok || string(got) != string(body) {
 				t.Errorf("read-after-write %s: got=%q ok=%v err=%v", key, got, ok, err)
 			}
@@ -63,7 +64,7 @@ func TestGroupCommitDurableAndVisible(t *testing.T) {
 	}
 	wg.Wait()
 
-	keys, err := b.Keys("acme", "nodes")
+	keys, err := b.Keys(context.Background(), "acme", "nodes")
 	if err != nil {
 		t.Fatal(err)
 	}

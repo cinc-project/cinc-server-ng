@@ -9,13 +9,14 @@ import (
 	"testing"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store"
+	"github.com/cinc-project/cinc-server-ng/internal/store/connector/checked"
 )
 
 // newTestAPI returns an API backed by a store containing a single org "acme",
 // wrapped in an httptest server. Auth is not part of the API layer.
 func newTestAPI(t *testing.T) (*httptest.Server, *store.Store) {
 	t.Helper()
-	st := store.New()
+	st := store.NewWithBackend(checked.New(t, store.NewMemoryBackend()))
 	if _, err := st.CreateOrg("acme"); err != nil {
 		t.Fatal(err)
 	}

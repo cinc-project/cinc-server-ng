@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,14 +21,14 @@ type stallingBackend struct {
 	released chan struct{}
 }
 
-func (b *stallingBackend) Range(org, coll string, fn func(string, []byte) bool) error {
+func (b *stallingBackend) Range(ctx context.Context, org, coll string, fn func(string, []byte) bool) error {
 	if b.armed.Load() && org == b.org && coll == "groups" {
 		b.once.Do(func() {
 			close(b.entered)
 			<-b.released
 		})
 	}
-	return b.Backend.Range(org, coll, fn)
+	return b.Backend.Range(ctx, org, coll, fn)
 }
 
 // One org's index rebuild, however long, must not hold up another org's

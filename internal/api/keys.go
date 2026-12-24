@@ -159,7 +159,7 @@ func (a *API) registerOrgUserKeyRoutes(mux *recordingMux) {
 		if a.org(w, r) == nil {
 			return nil
 		}
-		return a.store.Global()
+		return a.global(r)
 	}
 	const base = "/organizations/{org}/users/{name}/keys"
 	mux.HandleFunc("GET "+base, a.listKeys("users", scope))

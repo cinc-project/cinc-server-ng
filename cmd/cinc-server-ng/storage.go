@@ -41,8 +41,8 @@ func resetCredentials(args []string, out io.Writer) error {
 	} else if err != nil {
 		return err
 	}
-	if f.storage == "memory" {
-		return errors.New("storage reset-credentials: the memory store does not outlive its server; name the store with --storage and --db")
+	if !f.conn.Durable {
+		return errors.New("storage reset-credentials: the " + f.storage + " store does not outlive its server; name the store with --storage and --db")
 	}
 	if f.keyFile == "" {
 		return errors.New("storage reset-credentials: --key-out is required: it is the only copy of the new key you will be given")

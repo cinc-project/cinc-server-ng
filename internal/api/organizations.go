@@ -171,7 +171,7 @@ func randomGUID() (string, error) {
 
 func (a *API) listOrganizations(w http.ResponseWriter, r *http.Request) {
 	out := map[string]string{}
-	names, err := a.store.Global().Keys(orgsColl)
+	names, err := a.global(r).Keys(orgsColl)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -225,7 +225,7 @@ func (a *API) createOrganization(w http.ResponseWriter, r *http.Request) {
 		// the user cannot slip in between (see groupmembers.go).
 		unlock := a.membership.RLock(name)
 		defer unlock()
-		if _, ok, err := a.store.Global().Get("users", member); err != nil {
+		if _, ok, err := a.global(r).Get("users", member); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		} else if !ok {
@@ -254,7 +254,7 @@ func (a *API) getOrganization(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find org "+r.PathValue("org"))
 		return
 	}
-	raw, ok, err := a.store.Global().Get(orgsColl, r.PathValue("org"))
+	raw, ok, err := a.global(r).Get(orgsColl, r.PathValue("org"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -272,7 +272,7 @@ func (a *API) putOrganization(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find org "+name)
 		return
 	}
-	raw, ok, err := a.store.Global().Get(orgsColl, name)
+	raw, ok, err := a.global(r).Get(orgsColl, name)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -308,7 +308,7 @@ func (a *API) putOrganization(w http.ResponseWriter, r *http.Request) {
 		meta["full_name"] = s
 	}
 	encoded := mustEncode(meta)
-	if err := a.store.Global().As(actorID(r)).Put(orgsColl, name, encoded); err != nil {
+	if err := a.global(r).As(actorID(r)).Put(orgsColl, name, encoded); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

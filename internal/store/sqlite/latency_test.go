@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -43,7 +44,7 @@ func benchWriteLatency(b *testing.B, opts ...sqlite.Option) {
 		b.Fatal(err)
 	}
 	defer be.Close()
-	if err := be.CreateOrg("acme"); err != nil {
+	if err := be.CreateOrg(context.Background(), "acme"); err != nil {
 		b.Fatal(err)
 	}
 
@@ -62,7 +63,7 @@ func benchWriteLatency(b *testing.B, opts ...sqlite.Option) {
 			for range perWriter {
 				key := fmt.Sprintf("node%d", int(seq.Add(1))%distinctKeys)
 				t0 := time.Now()
-				if err := be.Put("acme", "nodes", key, body, store.Stamp{}); err != nil {
+				if err := be.Put(context.Background(), "acme", "nodes", key, body, store.Stamp{}); err != nil {
 					b.Error(err)
 					return
 				}

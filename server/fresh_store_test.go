@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/cinc-project/cinc-server-ng/internal/api"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
+	"github.com/cinc-project/cinc-server-ng/internal/store/backendtest"
 )
 
 // A store that holds data but not the superuser's key (a backup made without
@@ -67,15 +69,15 @@ type keyWriteFails struct {
 	on *bool
 }
 
-func (f keyWriteFails) Put(org, coll, key string, val []byte, st store.Stamp) error {
+func (f keyWriteFails) Put(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
 	if *f.on && coll == api.ServerKeysCollection {
 		return errLost
 	}
-	return f.Backend.Put(org, coll, key, val, st)
+	return f.Backend.Put(ctx, org, coll, key, val, st)
 }
 
-func (f keyWriteFails) Tx(fn func(tx store.Backend) error) error {
-	return f.Backend.Tx(func(tx store.Backend) error { return fn(keyWriteFails{tx, f.on}) })
+func (f keyWriteFails) Tx(ctx context.Context, fn func(tx store.Tx) error) error {
+	return f.Backend.Tx(ctx, func(tx store.Tx) error { return fn(keyWriteFails{backendtest.AsBackend(tx), f.on}) })
 }
 
 // A first install interrupted before the key is stored must start again, not

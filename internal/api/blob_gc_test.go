@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -124,8 +125,8 @@ type bodyCounter struct {
 	bodies atomic.Int64
 }
 
-func (b *bodyCounter) Range(org, coll string, fn func(string, []byte) bool) error {
-	return b.Backend.Range(org, coll, func(k string, raw []byte) bool {
+func (b *bodyCounter) Range(ctx context.Context, org, coll string, fn func(string, []byte) bool) error {
+	return b.Backend.Range(ctx, org, coll, func(k string, raw []byte) bool {
 		b.bodies.Add(1)
 		return fn(k, raw)
 	})

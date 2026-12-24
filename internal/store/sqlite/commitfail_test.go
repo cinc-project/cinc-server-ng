@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 )
@@ -42,7 +43,7 @@ CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERR
 	if bad != 1 || neighbor != 1 {
 		t.Errorf("jobs ran %d and %d times, want once each", bad, neighbor)
 	}
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Errorf("write after a failed commit: %v", err)
 	}
 }

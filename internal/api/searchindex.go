@@ -177,6 +177,9 @@ type collIndex struct {
 	// to apply. pending is nil once it has. Take pendMu after mu, or alone.
 	pendMu  sync.Mutex
 	pending map[string]store.Event
+
+	// failed is why the build failed, for those who waited for it; guarded by mu.
+	failed error
 }
 
 func newCollIndex(coll string, merge bool) *collIndex {
@@ -395,13 +398,13 @@ func (s *searchIndexes) get(org *store.Org, coll string, merge bool) (*collIndex
 	idx, ok := s.m[key]
 	s.mu.RUnlock()
 	if ok {
-		return idx, nil
+		return idx.ready()
 	}
 
 	s.mu.Lock()
 	if idx, ok = s.m[key]; ok {
 		s.mu.Unlock()
-		return idx, nil
+		return idx.ready()
 	}
 	idx = newCollIndex(coll, merge)
 	idx.pending = map[string]store.Event{}
@@ -410,16 +413,28 @@ func (s *searchIndexes) get(org *store.Org, coll string, merge bool) (*collIndex
 	s.mu.Unlock()
 	defer idx.mu.Unlock()
 
-	err := idx.build(org)
+	err := idx.build(org.Detached()) // searches of other requests share it
 	idx.applyPending()
 	if err != nil {
 		// Leave nothing half-built behind for the next caller to trust.
 		s.mu.Lock()
 		delete(s.m, key)
 		s.mu.Unlock()
+		idx.failed = err
 		return nil, err
 	}
 	return idx, nil
+}
+
+// ready waits for the index's build, if it is still running, and returns the
+// index, or why it could not be built.
+func (c *collIndex) ready() (*collIndex, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.failed != nil {
+		return nil, c.failed
+	}
+	return c, nil
 }
 
 // build indexes every document in the collection. The caller holds c.mu.

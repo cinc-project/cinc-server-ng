@@ -1,6 +1,12 @@
 package store
 
-import "sync"
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/cinc-project/cinc-server-ng/internal/store/connector"
+)
 
 // Order of the write stream.
 //
@@ -106,7 +112,7 @@ func (o *writeOrder) done(t ticket) {
 // current value from b instead of trusting ev's if another write may have
 // overtaken this one, or if unsure is set because this one may not have been
 // stored.
-func (o *writeOrder) report(t ticket, ev Event, unsure bool, b Backend, w *watchers) {
+func (o *writeOrder) report(ctx context.Context, t ticket, ev Event, unsure bool, b connector.Tx, w *watchers) {
 	t.e.report.Lock()
 	defer t.e.report.Unlock()
 	t.org.report.RLock()
@@ -118,7 +124,11 @@ func (o *writeOrder) report(t ticket, ev Event, unsure bool, b Backend, w *watch
 		w.emit(ev)
 		return
 	}
-	val, ok, err := current(b, t.k)
+	// The answer is the indexes', not the client's to abandon. Reports of the
+	// key wait for it, so it must not take forever either.
+	ctx, cancel := writeContext(ctx, reportReadLimit)
+	defer cancel()
+	val, ok, err := view(ctx, b, t.k.org, t.k.coll, t.k.key)
 	if err != nil {
 		// What is stored is unknown, so have the org's indexes rebuilt
 		// rather than leave one wrong unnoticed.
@@ -128,6 +138,10 @@ func (o *writeOrder) report(t ticket, ev Event, unsure bool, b Backend, w *watch
 	ev.Value, ev.Deleted = val, !ok
 	w.emit(ev)
 }
+
+// reportReadLimit bounds the re-read of a key whose value is in doubt. If it
+// fails, the org's indexes are rebuilt instead.
+const reportReadLimit = 10 * time.Second
 
 // reportOrg delivers the event for an org dropped or created.
 func (o *writeOrder) reportOrg(ev Event, w *watchers) {
@@ -140,14 +154,6 @@ func (o *writeOrder) reportOrg(ev Event, w *watchers) {
 	oo.gen++
 	o.mu.Unlock()
 	w.emit(ev)
-}
-
-// current reads a key's stored value, without a copy where b can lend it.
-func current(b Backend, k objKey) ([]byte, bool, error) {
-	if v, ok := b.(viewer); ok {
-		return v.view(k.org, k.coll, k.key)
-	}
-	return b.Get(k.org, k.coll, k.key)
 }
 
 // txWrites holds a transaction's writes until it ends: registered as they are
@@ -188,9 +194,22 @@ func (t *txWrites) add(ev Event, unsure bool) {
 	t.events = append(t.events, txEvent{ev, unsure})
 }
 
+// resets returns the orgs the transaction dropped or created.
+func (t *txWrites) resets() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var names []string
+	for _, ev := range t.events {
+		if ev.Reset {
+			names = append(names, ev.Org)
+		}
+	}
+	return names
+}
+
 // flush reports the transaction's writes, in order, once it has committed, or
 // with unsure set, once its commit has failed and may have landed.
-func (t *txWrites) flush(unsure bool, b Backend, w *watchers) {
+func (t *txWrites) flush(ctx context.Context, unsure bool, b connector.Tx, w *watchers) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, ev := range t.events {
@@ -198,7 +217,7 @@ func (t *txWrites) flush(unsure bool, b Backend, w *watchers) {
 			t.order.reportOrg(ev.Event, w)
 			continue
 		}
-		t.order.report(t.tickets[objKey{ev.Org, ev.Collection, ev.Key}], ev.Event, unsure || ev.unsure, b, w)
+		t.order.report(ctx, t.tickets[objKey{ev.Org, ev.Collection, ev.Key}], ev.Event, unsure || ev.unsure, b, w)
 	}
 }
 

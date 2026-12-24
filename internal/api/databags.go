@@ -95,7 +95,7 @@ func (a *API) createDataBag(w http.ResponseWriter, r *http.Request) {
 // transaction that creates the bag, with other writes held off: a bag created
 // in between would have its own items taken for leftovers.
 func (a *API) storeDataBag(r *http.Request, org *store.Org, name string) error {
-	return a.store.TxExclusive(func(tx *store.Store) error {
+	return a.store.TxExclusiveIn(org.Name(), func(tx *store.Store) error {
 		org, err := txScope(tx, org)
 		if err != nil {
 			return err

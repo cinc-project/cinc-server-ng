@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,11 +19,11 @@ type getHook struct {
 	fn        func()
 }
 
-func (h *getHook) Get(org, coll, key string) ([]byte, bool, error) {
+func (h *getHook) Get(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	if coll == h.coll && key == h.key {
 		h.once.Do(h.fn)
 	}
-	return h.Backend.Get(org, coll, key)
+	return h.Backend.Get(ctx, org, coll, key)
 }
 
 // A rename writes the actor under its new name from what it read of the old

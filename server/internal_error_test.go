@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -21,11 +22,11 @@ type brokenBackend struct {
 
 const secretCause = "open /var/lib/secret/chef.db: disk I/O error"
 
-func (b *brokenBackend) Get(org, coll, key string) ([]byte, bool, error) {
+func (b *brokenBackend) Get(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	if c := b.broken.Load(); c != nil && *c == coll {
 		return nil, false, errors.New(secretCause)
 	}
-	return b.Backend.Get(org, coll, key)
+	return b.Backend.Get(ctx, org, coll, key)
 }
 
 // A failure of the server's own answers with erchef's generic text; the cause,

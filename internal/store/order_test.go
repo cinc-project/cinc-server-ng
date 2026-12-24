@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -41,29 +42,29 @@ func (s *stallingBackend) stall(op string) {
 	}
 }
 
-func (s *stallingBackend) Put(org, coll, key string, val []byte, st store.Stamp) error {
+func (s *stallingBackend) Put(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
 	defer s.stall("put")
-	return s.Backend.Put(org, coll, key, val, st)
+	return s.Backend.Put(ctx, org, coll, key, val, st)
 }
 
-func (s *stallingBackend) Update(org, coll, key string, val []byte, st store.Stamp) error {
+func (s *stallingBackend) Update(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
 	defer s.stall("update")
-	return s.Backend.Update(org, coll, key, val, st)
+	return s.Backend.Update(ctx, org, coll, key, val, st)
 }
 
-func (s *stallingBackend) Delete(org, coll, key string) ([]byte, bool, error) {
+func (s *stallingBackend) Delete(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	defer s.stall("delete")
-	return s.Backend.Delete(org, coll, key)
+	return s.Backend.Delete(ctx, org, coll, key)
 }
 
-func (s *stallingBackend) DeleteOrg(name string) (bool, error) {
+func (s *stallingBackend) DeleteOrg(ctx context.Context, name string) (bool, error) {
 	defer s.stall("deleteorg")
-	return s.Backend.DeleteOrg(name)
+	return s.Backend.DeleteOrg(ctx, name)
 }
 
-func (s *stallingBackend) Tx(fn func(tx store.Backend) error) error {
+func (s *stallingBackend) Tx(ctx context.Context, fn func(tx store.Tx) error) error {
 	defer s.stall("tx")
-	return s.Backend.Tx(fn)
+	return s.Backend.Tx(ctx, fn)
 }
 
 func stallingBackends(t *testing.T, fn func(t *testing.T, b *stallingBackend, st *store.Store)) {

@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
@@ -21,11 +22,11 @@ func TestReadsNotBlockedByOpenWriteTx(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.Close() })
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := b.Put("acme", "nodes", "seed", []byte(`{"v":1}`), store.Stamp{}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "seed", []byte(`{"v":1}`), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -33,9 +34,9 @@ func TestReadsNotBlockedByOpenWriteTx(t *testing.T) {
 	releaseWriter := make(chan struct{})
 	txDone := make(chan error, 1)
 	go func() {
-		txDone <- b.Tx(func(tx store.Backend) error {
+		txDone <- b.Tx(context.Background(), func(tx store.Tx) error {
 			// Acquire the write side and then hold the connection open.
-			if err := tx.Put("acme", "nodes", "writer", []byte(`{"v":2}`), store.Stamp{}); err != nil {
+			if err := tx.Put(context.Background(), "acme", "nodes", "writer", []byte(`{"v":2}`), store.Stamp{}); err != nil {
 				return err
 			}
 			close(writerHoldsConn)
@@ -48,7 +49,7 @@ func TestReadsNotBlockedByOpenWriteTx(t *testing.T) {
 
 	readDone := make(chan error, 1)
 	go func() {
-		_, _, err := b.Get("acme", "nodes", "seed")
+		_, _, err := b.Get(context.Background(), "acme", "nodes", "seed")
 		readDone <- err
 	}()
 

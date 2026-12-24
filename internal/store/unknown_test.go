@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -29,26 +30,26 @@ func (l *lossyBackend) write(fn func() error) error {
 	return errLost
 }
 
-func (l *lossyBackend) Put(org, coll, key string, val []byte, st store.Stamp) error {
-	return l.write(func() error { return l.Backend.Put(org, coll, key, val, st) })
+func (l *lossyBackend) Put(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
+	return l.write(func() error { return l.Backend.Put(ctx, org, coll, key, val, st) })
 }
 
-func (l *lossyBackend) Create(org, coll, key string, val []byte, st store.Stamp) error {
-	return l.write(func() error { return l.Backend.Create(org, coll, key, val, st) })
+func (l *lossyBackend) Create(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
+	return l.write(func() error { return l.Backend.Create(ctx, org, coll, key, val, st) })
 }
 
-func (l *lossyBackend) CreateAll(org string, writes []store.Write, st store.Stamp) error {
-	return l.write(func() error { return l.Backend.CreateAll(org, writes, st) })
+func (l *lossyBackend) CreateAll(ctx context.Context, org string, writes []store.Write, st store.Stamp) error {
+	return l.write(func() error { return l.Backend.CreateAll(ctx, org, writes, st) })
 }
 
-func (l *lossyBackend) Update(org, coll, key string, val []byte, st store.Stamp) error {
-	return l.write(func() error { return l.Backend.Update(org, coll, key, val, st) })
+func (l *lossyBackend) Update(ctx context.Context, org, coll, key string, val []byte, st store.Stamp) error {
+	return l.write(func() error { return l.Backend.Update(ctx, org, coll, key, val, st) })
 }
 
-func (l *lossyBackend) Delete(org, coll, key string) (old []byte, existed bool, err error) {
+func (l *lossyBackend) Delete(ctx context.Context, org, coll, key string) (old []byte, existed bool, err error) {
 	err = l.write(func() error {
 		var err error
-		old, existed, err = l.Backend.Delete(org, coll, key)
+		old, existed, err = l.Backend.Delete(ctx, org, coll, key)
 		return err
 	})
 	if err != nil {
@@ -57,25 +58,25 @@ func (l *lossyBackend) Delete(org, coll, key string) (old []byte, existed bool, 
 	return old, existed, nil
 }
 
-func (l *lossyBackend) CreateOrg(name string) error {
-	return l.write(func() error { return l.Backend.CreateOrg(name) })
+func (l *lossyBackend) CreateOrg(ctx context.Context, name string) error {
+	return l.write(func() error { return l.Backend.CreateOrg(ctx, name) })
 }
 
-func (l *lossyBackend) DeleteOrg(name string) (existed bool, err error) {
+func (l *lossyBackend) DeleteOrg(ctx context.Context, name string) (existed bool, err error) {
 	err = l.write(func() error {
 		var err error
-		existed, err = l.Backend.DeleteOrg(name)
+		existed, err = l.Backend.DeleteOrg(ctx, name)
 		return err
 	})
 	return existed && err == nil, err
 }
 
 // Tx loses the commit. A dropped one is rolled back by the backend.
-func (l *lossyBackend) Tx(fn func(tx store.Backend) error) error {
+func (l *lossyBackend) Tx(ctx context.Context, fn func(tx store.Tx) error) error {
 	if !l.lost {
-		return l.Backend.Tx(fn)
+		return l.Backend.Tx(ctx, fn)
 	}
-	err := l.Backend.Tx(func(tx store.Backend) error {
+	err := l.Backend.Tx(ctx, func(tx store.Tx) error {
 		if err := fn(tx); err != nil {
 			return err
 		}
@@ -90,11 +91,11 @@ func (l *lossyBackend) Tx(fn func(tx store.Backend) error) error {
 	return errLost
 }
 
-func (l *lossyBackend) Get(org, coll, key string) ([]byte, bool, error) {
+func (l *lossyBackend) Get(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	if l.unreadable {
 		return nil, false, errLost
 	}
-	return l.Backend.Get(org, coll, key)
+	return l.Backend.Get(ctx, org, coll, key)
 }
 
 func lossyBackends(t *testing.T, fn func(t *testing.T, b *lossyBackend, st *store.Store)) {

@@ -273,7 +273,14 @@ SQLite database:
 
 `--storage` accepts `memory` (default) or `sqlite`; `--storage sqlite` requires
 `--db <path>`. Both flags also read from the environment
-(`CINC_SERVER_NG_STORAGE`, `CINC_SERVER_NG_DB`), which is handy in containers. SQLite uses
+(`CINC_SERVER_NG_STORAGE`, `CINC_SERVER_NG_DB`), which is handy in containers.
+Giving `--db` without `--storage sqlite` is an error, since nothing would be
+written to the file.
+
+A storage's options, which `--help` lists, are given as `--storage-opt
+name=value` or in the environment as `CINC_SERVER_NG_STORAGE_OPT_<NAME>`; a flag
+wins over the environment. `--db cinc.db` is short for `--storage-opt
+path=cinc.db`. SQLite uses
 the pure-Go [`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite) driver,
 so the static binary and `scratch`/`distroless` images keep working with
 `CGO_ENABLED=0`.
@@ -292,7 +299,7 @@ concurrent fleet load this is worth roughly 2.5x write throughput and about an
 order of magnitude in tail latency (p99 5.06ms → 488µs on a 16-writer
 workload). It costs a few microseconds on a write that finds no batch to join,
 so a lone serialized writer (a CI fixture doing one thing at a time) can turn
-it off with `--sqlite-group-commit=false`.
+it off with `--storage-opt group_commit=false` (or `--sqlite-group-commit=false`).
 
 **Unused cookbook files expire.** A sandbox (the handshake a client uploads
 cookbook files through) expires two hours after it was created or, once
@@ -306,9 +313,12 @@ file uploaded and never used does not hold memory or disk for good, and
 committing an expired sandbox answers `404`. `knife` and `chef` upload, commit
 and write the manifest in one run, so they are unaffected.
 
-The storage layer is pluggable behind a small `store.Backend` interface
-(`(org, collection, key) → bytes` plus a blob store), so PostgreSQL/RDS can be
-added later as a driver swap rather than a rewrite.
+**Other storage systems** can be added as connectors, without changes to the
+rest of the server. [Writing a storage connector](docs/STORAGE-CONNECTORS.md)
+explains how. Memory and SQLite are the only ones so far.
+
+**Long names.** An object whose organization, type and name total more than 2,048
+bytes is refused with a `400`, whatever the storage.
 
 **Object times.** As Chef Infra Server does, every object records when it was
 created and last changed, and which user or client changed it last. These are

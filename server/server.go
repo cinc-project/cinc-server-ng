@@ -27,7 +27,6 @@ import (
 	"github.com/cinc-project/cinc-server-ng/internal/repo"
 	"github.com/cinc-project/cinc-server-ng/internal/state"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
-	"github.com/cinc-project/cinc-server-ng/internal/store/sqlite"
 )
 
 // Options configures a Server. The zero value is usable: it creates a single
@@ -103,15 +102,24 @@ type Options struct {
 	// (api.SweepSandboxes). Defaults to defaultSandboxSweepEvery; tests
 	// shorten it.
 	sandboxSweepEvery time.Duration
-	// Storage selects the persistence backend: "memory" (default, ephemeral) or
-	// "sqlite" (durable). Ignored when Backend is set.
+	// Storage selects where the server keeps its data: "memory" (default, lost
+	// on exit) or "sqlite" (durable). Ignored when Backend is set.
 	Storage string
-	// DB is the SQLite database file path; required when Storage is "sqlite".
+	// StorageOpts are the options of the selected storage, such as sqlite's
+	// "path". A secret may be given as "<name>_file", naming a file to read it
+	// from.
+	StorageOpts map[string]string
+	// DB is the SQLite database file path.
+	//
+	// Deprecated: set StorageOpts["path"].
 	DB string
 	// SQLiteGroupCommit enables the SQLite coalescing writer (group commit): under
 	// concurrent fleet write load it batches pending writes into shared
 	// transactions for higher throughput, at a small single-client latency cost.
 	// Ignored unless Storage is "sqlite".
+	//
+	// Deprecated: set StorageOpts["group_commit"], which is on by default. While
+	// StorageOpts is nil this field decides.
 	SQLiteGroupCommit bool
 	// StatsUser is the HTTP Basic user name that GET /_stats accepts. As on
 	// Chef Infra Server, /_stats is not protected by Mixlib signing but by Basic
@@ -238,34 +246,6 @@ func (o *Options) bootstrapUser() (*api.BootstrapUser, error) {
 		return nil, err
 	}
 	return u, nil
-}
-
-// buildStore constructs the data store for the given options: an injected Backend
-// if provided, otherwise the selected Storage backend — in-memory by default (the
-// ephemeral "zero" experience) or SQLite (durable) when Storage is "sqlite".
-func buildStore(opts Options) (*store.Store, error) {
-	if opts.Backend != nil {
-		return store.NewWithBackend(opts.Backend), nil
-	}
-	switch opts.Storage {
-	case "memory":
-		return store.New(), nil
-	case "sqlite":
-		if opts.DB == "" {
-			return nil, errors.New(`storage "sqlite" requires a database path (Options.DB / --db)`)
-		}
-		var sqlOpts []sqlite.Option
-		if opts.SQLiteGroupCommit {
-			sqlOpts = append(sqlOpts, sqlite.WithGroupCommit())
-		}
-		b, err := sqlite.Open(opts.DB, sqlOpts...)
-		if err != nil {
-			return nil, fmt.Errorf("open sqlite %q: %w", opts.DB, err)
-		}
-		return store.NewWithBackend(b), nil
-	default:
-		return nil, fmt.Errorf("unknown storage %q (want %q or %q)", opts.Storage, "memory", "sqlite")
-	}
 }
 
 // serverKeyAdmin is the server_keys key under which the admin private key lives.
@@ -565,6 +545,10 @@ func New(opts Options) (_ *Server, err error) {
 			_ = st.Close() // already failing; a close error adds nothing
 		}
 	}()
+	st.OnUnknownOutcome(func(org, coll, key string, err error) {
+		opts.Logger.Error("a write failed without saying whether it was stored; reading back what is",
+			"org", org, "collection", coll, "key", key, "error", err)
+	})
 	if opts.Now != nil {
 		// Writes are stamped on the server's clock (store.Meta), the one tests pin.
 		st.SetClock(opts.Now)

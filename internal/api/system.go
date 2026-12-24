@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -76,23 +77,64 @@ func (a *API) registerSystemRoutes(mux *recordingMux) {
 	})
 }
 
-// pingStore checks the store backend within healthPingTimeout. The ping runs on
-// its own goroutine so a backend that ignores its context still cannot hold
-// the health check past the timeout.
+// pingEvery is how long a health check's result stands for later ones.
+const pingEvery = time.Second
+
+// storePing checks the store for /_status, which anyone may ask for: at most
+// one check runs at a time and at most one starts per pingEvery, so a flood of
+// requests costs the store no more than a single monitor does.
+type storePing struct {
+	mu      sync.Mutex
+	at      time.Time     // when the last check began
+	running chan struct{} // closed when it is done
+	err     error         // its result, once it is
+}
+
+// pingStore reports whether the store backend answers within
+// healthPingTimeout. The ping runs on its own goroutine so a backend that
+// ignores its context still cannot hold the health check past the timeout.
 func (a *API) pingStore(ctx context.Context) string {
-	ctx, cancel := context.WithTimeout(ctx, healthPingTimeout)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- a.store.Ping(ctx) }()
+	p := &a.ping
+	p.mu.Lock()
+	idle := p.running == nil
+	if !idle {
+		select {
+		case <-p.running:
+			idle = true
+		default:
+		}
+	}
+	if idle && (p.at.IsZero() || time.Since(p.at) >= pingEvery) {
+		done := make(chan struct{})
+		p.at, p.running = time.Now(), done
+		go func() {
+			// Not the request's context: others wait for the result too.
+			ctx, cancel := context.WithTimeout(context.Background(), healthPingTimeout)
+			defer cancel()
+			err := a.store.Ping(ctx)
+			p.mu.Lock()
+			p.err = err
+			p.mu.Unlock()
+			close(done)
+		}()
+	}
+	running := p.running
+	p.mu.Unlock()
+
+	timeout := time.NewTimer(healthPingTimeout)
+	defer timeout.Stop()
 	select {
-	case err := <-done:
-		if err != nil {
+	case <-running:
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.err != nil {
 			return "fail"
 		}
 		return "pong"
+	case <-timeout.C:
 	case <-ctx.Done():
-		return "fail"
 	}
+	return "fail"
 }
 
 // SystemPaths are request paths served without authentication.

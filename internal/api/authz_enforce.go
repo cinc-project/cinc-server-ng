@@ -100,7 +100,7 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 	}
 	// Global checks (the user collection and user ACLs) evaluate against the
 	// global space; org-scoped checks resolve the org from the path.
-	org := a.store.Global()
+	org := a.global(r)
 	if !check.global {
 		// classifyRequest only succeeds for org-scoped paths, so parts[1] is the org.
 		// The membership gate's lookup when it made one, so the gate, this
@@ -119,7 +119,7 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 	if check.existColl != "" {
 		scope := org
 		if check.existGlobal {
-			scope = a.store.Global()
+			scope = a.global(r)
 		}
 		raw, ok, err := scope.View(check.existColl, check.existKey)
 		if err != nil {

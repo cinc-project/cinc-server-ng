@@ -112,7 +112,8 @@ func (x *emailIndex) candidates(global *store.Org, email string) ([]string, erro
 	defer x.mu.Unlock()
 	if x.names == nil {
 		x.names, x.added = map[string]map[string]struct{}{}, 0
-		if err := global.Range("users", func(name string, raw []byte) bool {
+		// Detached: other requests share the index.
+		if err := global.Detached().Range("users", func(name string, raw []byte) bool {
 			if e := storedEmail(raw); e != "" {
 				x.add(e, name)
 			}

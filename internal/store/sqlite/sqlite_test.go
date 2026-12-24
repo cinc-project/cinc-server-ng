@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"testing"
@@ -29,10 +30,10 @@ func TestPersistsAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.CreateOrg("acme"); err != nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Put("acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.Close(); err != nil {
@@ -43,7 +44,7 @@ func TestPersistsAcrossReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b2.Close()
-	got, ok, err := b2.Get("acme", "nodes", "web")
+	got, ok, err := b2.Get(context.Background(), "acme", "nodes", "web")
 	if err != nil || !ok || string(got) != `{"n":1}` {
 		t.Fatalf("after reopen: got=%q ok=%v err=%v", got, ok, err)
 	}
@@ -60,22 +61,22 @@ func TestErrorPropagatesAfterClose(t *testing.T) {
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := b.Get("acme", "nodes", "web"); err == nil {
+	if _, _, err := b.Get(context.Background(), "acme", "nodes", "web"); err == nil {
 		t.Error("Get after Close: want error, got nil")
 	}
-	if err := b.Put("acme", "nodes", "web", []byte(`{}`), store.Stamp{}); err == nil {
+	if err := b.Put(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{}); err == nil {
 		t.Error("Put after Close: want error, got nil")
 	}
-	if err := b.Create("acme", "nodes", "web", []byte(`{}`), store.Stamp{}); err == nil {
+	if err := b.Create(context.Background(), "acme", "nodes", "web", []byte(`{}`), store.Stamp{}); err == nil {
 		t.Error("Create after Close: want error, got nil")
 	}
-	if _, err := b.Keys("acme", "nodes"); err == nil {
+	if _, err := b.Keys(context.Background(), "acme", "nodes"); err == nil {
 		t.Error("Keys after Close: want error, got nil")
 	}
-	if err := b.Range("acme", "nodes", func(string, []byte) bool { return true }); err == nil {
+	if err := b.Range(context.Background(), "acme", "nodes", func(string, []byte) bool { return true }); err == nil {
 		t.Error("Range after Close: want error, got nil")
 	}
-	if err := b.CreateOrg("acme"); err == nil {
+	if err := b.CreateOrg(context.Background(), "acme"); err == nil {
 		t.Error("CreateOrg after Close: want error, got nil")
 	}
 }

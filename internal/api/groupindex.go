@@ -228,7 +228,7 @@ func (c *groupIndexCache) get(org *store.Org) (*groupIndex, error) {
 	if idx := e.cur.Load(); idx != nil && idx.gen == org.GroupsGeneration() {
 		return idx, nil // rebuilt by another goroutine while we waited
 	}
-	built, err := buildGroupIndex(org)
+	built, err := buildGroupIndex(org.Detached()) // checks of other requests share it
 	if err != nil {
 		return nil, err
 	}
