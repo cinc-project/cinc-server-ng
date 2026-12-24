@@ -254,6 +254,9 @@ func (c authCandidate) keyName(i int) string {
 // client with no user of its name, reads one record as it always has: the
 // user is skipped only when s.users says no user has the name.
 func (s *Server) resolveAuth(path, name string) ([]authCandidate, error) {
+	if len(name) > store.MaxKeyBytes {
+		return nil, nil // no actor can have it, so do not trouble the store
+	}
 	var client *authCandidate
 	if org := orgFromPath(path); org != "" {
 		o, found, err := s.store.Org(org)

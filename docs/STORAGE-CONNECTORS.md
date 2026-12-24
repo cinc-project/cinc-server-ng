@@ -1,0 +1,75 @@
+# Writing a storage connector
+
+The server keeps its data in a storage system reached through a connector.
+`memory` and `sqlite` are the two there are. This is how to add another. The
+reasons behind the rules are in the
+[design](specs/2026-09-10-storage-connectors-design.md); the rules themselves are
+the documentation of package `internal/store/connector`, which is the only
+package of the server's that a connector imports.
+
+## The steps
+
+1. Create `internal/store/<name>/` with a type that implements
+   `connector.Backend`.
+2. Describe it in a `connector.Connector` value: its name, its options, whether
+   it is `Durable` and `Local`, and how to `Open` it.
+3. Add it to the list in `internal/store/all/all.go`. `--storage <name>`, `--help`,
+   option checking and the startup banner follow from that.
+4. Call `backendtest.Run` from its tests, and run them with `-race`.
+
+```go
+func TestConformance(t *testing.T) {
+	backendtest.Run(t, func(t *testing.T) store.Backend { return openEmpty(t) })
+}
+```
+
+## Is the storage system suitable?
+
+It must offer strongly consistent reads, an atomic conditional write, atomic
+writes across keys, and a way to refuse writes from a process that no longer
+owns the store. The server keeps indexes in memory, including the one that
+decides group membership, so a stale read or a lost write grants access that was
+revoked. An object store or a read replica does not qualify.
+
+## What the server does for you
+
+Do not implement these in a connector:
+
+- sorting: return `Keys`, `Collections` and `ListOrgs` in any order
+- limiting key length: organization, collection and key total at most 2,048 bytes
+- sharing one read of a file between concurrent downloads
+- running a transaction again after `ErrRetry`
+- write deadlines: the context has one, unless the store is `Local`
+- keeping the search and group indexes in step after a failed write
+
+## What to get right
+
+**Keys are bytes.** Compare them exactly. A collation that ignores case or
+trailing spaces turns two users into one.
+
+**Classify write errors.** `ErrConflict`, `ErrNotFound`, `ErrOrgNotFound` and
+`ErrRetry` say that nothing was stored. Wrap any other error in
+`connector.NotApplied` only if you are certain of the same. Leave the rest alone:
+the server then reads back what is stored. Never run a write again whose outcome
+you do not know.
+
+**Lost races are `ErrRetry`, not `ErrConflict`.** `ErrConflict` reaches the client
+as "already exists".
+
+**Secrets.** An option is a secret unless it is marked `Public`. Read it with
+`Options.Secret` for each new connection, so that a rotated password is picked
+up, and keep it out of error messages.
+
+**Ownership.** `Open` returns a store this process alone owns, or an
+`*connector.OwnedError`. `Held` reports, without I/O, whether that is still
+certain.
+
+**Optional interfaces** (`ObjectViewer`, `BlobViewer`) may only save copying. The
+conformance suite runs with them hidden as well.
+
+## Testing code that uses the store
+
+`connector/checked` wraps a backend and does everything the contract permits:
+listings in random order, and every transaction rolled back once with `ErrRetry`.
+It also reports calls that would deadlock a store with a single connection. The
+API tests run on it (`newTestAPI`).

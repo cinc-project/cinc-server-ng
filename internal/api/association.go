@@ -96,7 +96,7 @@ func (a *API) associateUser(w http.ResponseWriter, r *http.Request) {
 	unlock := a.membership.RLock(org.Name())
 	defer unlock()
 	// The user must exist globally before it can be associated.
-	if _, ok, err := a.store.Global().Get("users", username); err != nil {
+	if _, ok, err := a.global(r).Get("users", username); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	} else if !ok {
@@ -145,7 +145,7 @@ func (a *API) getOrgUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Return the global user record (without its out-of-band password).
-	if raw, ok, err := a.store.Global().Get("users", user); err != nil {
+	if raw, ok, err := a.global(r).Get("users", user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	} else if ok {

@@ -45,15 +45,19 @@ func renamedLocation(w http.ResponseWriter, url string) int {
 	return http.StatusCreated
 }
 
-// renameTx runs a rename's transaction with every other write held off
-// (store.TxExclusive). The rename finds what to rewrite through the reference
+// renameTx runs a rename's transaction with every other write that could touch
+// scope held off (store.TxExclusiveIn, or TxExclusive for the global space: a
+// user is named in every org). The rename finds what to rewrite through the reference
 // index, which learns of a write only after it commits: in an ordinary
 // transaction it could read the index while a committed ACL naming the old
 // name was not yet in it, and leave that name behind. Held off, every earlier
 // write is indexed and none lands mid-rename, so the documents it reads and
 // rewrites cannot change under it either; store.ErrConflict means the new
 // name is taken.
-func renameTx(st *store.Store, fn func(tx *store.Store) error) error {
+func renameTx(st *store.Store, scope string, fn func(tx *store.Store) error) error {
+	if scope != "" {
+		return st.TxExclusiveIn(scope, fn)
+	}
 	return st.TxExclusive(fn)
 }
 
@@ -348,7 +352,7 @@ func moveActorKeys(org *store.Org, segment, oldName, newName string, dropDefault
 // renameClient moves client oldName of org to newName, storing doc as its
 // record. It returns store.ErrConflict when newName is taken.
 func (a *API) renameClient(r *http.Request, scope *store.Org, oldName, newName string, doc []byte) error {
-	return renameTx(a.store, func(tx *store.Store) error {
+	return renameTx(a.store, scope.Name(), func(tx *store.Store) error {
 		org, err := txScope(tx, scope)
 		if err != nil {
 			return err
@@ -388,7 +392,7 @@ func (a *API) renameClient(r *http.Request, scope *store.Org, oldName, newName s
 // organization. It returns store.ErrConflict when newName is taken, and
 // store.ErrNotFound when oldName is gone.
 func (a *API) renameUser(r *http.Request, oldName, newName string, doc, password []byte) error {
-	return renameTx(a.store, func(tx *store.Store) error {
+	return renameTx(a.store, "", func(tx *store.Store) error {
 		global := tx.Global()
 		if err := global.As(actorID(r)).Create("users", newName, doc); err != nil {
 			return err
@@ -488,7 +492,7 @@ func renameUserInOrg(org *store.Org, refs refCandidates, oldName, newName string
 // whole membership) as its record. It returns store.ErrConflict when newName
 // is taken.
 func (a *API) renameGroup(r *http.Request, scope *store.Org, oldName, newName string, doc []byte) error {
-	return renameTx(a.store, func(tx *store.Store) error {
+	return renameTx(a.store, scope.Name(), func(tx *store.Store) error {
 		org, err := txScope(tx, scope)
 		if err != nil {
 			return err

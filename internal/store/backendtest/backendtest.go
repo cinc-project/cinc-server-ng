@@ -23,17 +23,7 @@ import (
 // only make things faster. Run it with -race.
 func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	t.Helper()
-	// seeded is a fresh backend holding the organizations most tests write
-	// into: a backend refuses writes to an organization it does not have.
-	seeded := func(t *testing.T) store.Backend {
-		b := newBackend(t)
-		for _, org := range []string{"acme", "beta", "other"} {
-			if err := b.CreateOrg(context.Background(), org); err != nil {
-				t.Fatalf("CreateOrg(%q): %v", org, err)
-			}
-		}
-		return b
-	}
+	seeded := seed(newBackend)
 	t.Run("ObjectRoundTrip", func(t *testing.T) { testObjectRoundTrip(t, seeded(t)) })
 	t.Run("CopyIndependence", func(t *testing.T) { testCopyIndependence(t, seeded(t)) })
 	t.Run("CreateConflict", func(t *testing.T) { testCreateConflict(t, seeded(t)) })
@@ -76,6 +66,15 @@ func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	t.Run("ObjectView", func(t *testing.T) { testObjectView(t, seeded(t)) })
 	t.Run("Lifecycle", func(t *testing.T) { testLifecycle(t, seeded(t)) })
 
+	RunFacade(t, newBackend)
+}
+
+// RunFacade tests the server's store on top of a backend, both as it is and with
+// its optional interfaces hidden. Run includes it; it is for wrappers that are
+// not themselves a store.
+func RunFacade(t *testing.T, newBackend func(t *testing.T) store.Backend) {
+	t.Helper()
+	seeded := seed(newBackend)
 	for name, wrap := range map[string]func(store.Backend) store.Backend{
 		"Store":                    func(b store.Backend) store.Backend { return b },
 		"StoreWithoutOptionalAPIs": func(b store.Backend) store.Backend { return struct{ store.Backend }{b} },
@@ -83,6 +82,20 @@ func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 		t.Run(name, func(t *testing.T) {
 			runStore(t, func(t *testing.T) *store.Store { return store.NewWithBackend(wrap(seeded(t))) })
 		})
+	}
+}
+
+// seed returns a func making backends that hold the organizations most tests
+// write into: a backend refuses writes to an organization it does not have.
+func seed(newBackend func(t *testing.T) store.Backend) func(t *testing.T) store.Backend {
+	return func(t *testing.T) store.Backend {
+		b := newBackend(t)
+		for _, org := range []string{"acme", "beta", "other"} {
+			if err := b.CreateOrg(context.Background(), org); err != nil {
+				t.Fatalf("CreateOrg(%q): %v", org, err)
+			}
+		}
+		return b
 	}
 }
 
@@ -286,7 +299,7 @@ func testOrgLifecycle(t *testing.T, b store.Backend) {
 		t.Fatal("HasOrg nope should be false")
 	}
 	orgs, err := b.ListOrgs(context.Background())
-	if err != nil || len(orgs) != 2 || orgs[0] != "acme" || orgs[1] != "beta" {
+	if err != nil || inOrder(orgs) != "[acme beta]" {
 		t.Fatalf("ListOrgs: %v err=%v", orgs, err)
 	}
 	if existed, _ := b.DeleteOrg(context.Background(), "acme"); !existed {

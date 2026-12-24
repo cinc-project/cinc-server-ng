@@ -82,7 +82,7 @@ func (a *API) serverAdminAllowed(actor Actor, check *authzCheck) (bool, error) {
 // listServerAdmins is list-server-admins: the stored members and every
 // superuser, sorted.
 func (a *API) listServerAdmins(w http.ResponseWriter, r *http.Request) {
-	global := a.store.Global()
+	global := a.global(r)
 	users, err := global.Keys(serverAdminsColl)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -112,7 +112,7 @@ func (a *API) listServerAdmins(w http.ResponseWriter, r *http.Request) {
 // 200 when it already was a member (a superuser always is).
 func (a *API) addServerAdmin(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("user")
-	global := a.store.Global()
+	global := a.global(r)
 	// Held against a concurrent delete of the user, so a membership is never
 	// written for a user that is already gone (see scopedDelete).
 	unlock := a.membership.Lock("")
@@ -145,7 +145,7 @@ func (a *API) addServerAdmin(w http.ResponseWriter, r *http.Request) {
 // superuser and a user that is not a member.
 func (a *API) removeServerAdmin(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("user")
-	global := a.store.Global()
+	global := a.global(r)
 	super, err := isSuperuser(global, name)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

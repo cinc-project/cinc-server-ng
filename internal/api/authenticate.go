@@ -94,7 +94,7 @@ func (a *API) authenticateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	global := a.store.Global()
+	global := a.global(r)
 	userRaw, ok, err := global.Get("users", name)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

@@ -423,15 +423,15 @@ func (a *API) putOrgACLPerm(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) getUserACL(w http.ResponseWriter, r *http.Request) {
-	writeACLDoc(w, r, a.store.Global(), "users", r.PathValue("name"))
+	writeACLDoc(w, r, a.global(r), "users", r.PathValue("name"))
 }
 
 func (a *API) getUserACLPerm(w http.ResponseWriter, r *http.Request) {
-	writeACLPermDoc(w, a.store.Global(), "users", r.PathValue("name"), r.PathValue("perm"))
+	writeACLPermDoc(w, a.global(r), "users", r.PathValue("name"), r.PathValue("perm"))
 }
 
 func (a *API) putUserACLPerm(w http.ResponseWriter, r *http.Request) {
-	a.updateACLPermDoc(w, r, a.store.Global(), nil, "users", r.PathValue("name"), r.PathValue("perm"), http.StatusOK)
+	a.updateACLPermDoc(w, r, a.global(r), nil, "users", r.PathValue("name"), r.PathValue("perm"), http.StatusOK)
 }
 
 // writeACLDoc writes the full five-permission ACL for an object, in erchef's

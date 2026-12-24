@@ -53,6 +53,26 @@ type Event struct {
 type watchers struct {
 	mu  sync.Mutex
 	fns atomic.Pointer[[]func(Event)]
+	// unknown is told of writes whose outcome is not known (OnUnknownOutcome).
+	unknown atomic.Pointer[func(org, coll, key string, err error)]
+}
+
+func (w *watchers) logUnknown(org, coll, key string, err error) {
+	if w == nil {
+		return
+	}
+	if fn := w.unknown.Load(); fn != nil {
+		(*fn)(org, coll, key, err)
+	}
+}
+
+// OnUnknownOutcome registers fn to be told of each write that failed without
+// saying that nothing was stored. The indexes are brought back in step by
+// themselves, but an operator wants to know, and a request that failed this way
+// often has no client left whose error would be logged. A transaction names no
+// key.
+func (s *Store) OnUnknownOutcome(fn func(org, coll, key string, err error)) {
+	s.watch.unknown.Store(&fn)
 }
 
 func (w *watchers) add(fn func(Event)) {

@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cinc-project/cinc-server-ng/internal/store/connector"
 	"github.com/cinc-project/cinc-server-ng/server"
 )
 
@@ -45,8 +46,9 @@ type cliFlags struct {
 	state          string
 	webuiKey       string
 	storage        string
-	db             string
-	groupCommit    bool
+	conn           connector.Connector // the one --storage names
+	storageOpts    map[string]string
+	storageShown   string // the options that may be printed
 	initOnly       bool
 	statsUser      string
 	statsPassword  string
@@ -88,9 +90,11 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.StringVar(&f.repo, "repo", "", "path to a chef-repo to load into the first org at startup")
 	fs.StringVar(&f.state, "state", "", "path to a full server-state directory to load at startup")
 	fs.StringVar(&f.webuiKey, "webui-key", "", "path to a webui public/private key for X-Ops-Request-Source: web impersonation (defaults to the admin user's current keys)")
-	fs.StringVar(&f.storage, "storage", envOr("CINC_SERVER_NG_STORAGE", "memory"), "storage backend: memory (ephemeral) or sqlite (durable)")
-	fs.StringVar(&f.db, "db", os.Getenv("CINC_SERVER_NG_DB"), "sqlite database file path (required when --storage sqlite)")
-	fs.BoolVar(&f.groupCommit, "sqlite-group-commit", true, "batch concurrent sqlite writes into shared transactions: much higher write throughput and far better tail latency under fleet load, at a few microseconds more on a serialized single-client write; pass --sqlite-group-commit=false to opt out")
+	fs.StringVar(&f.storage, "storage", envOr("CINC_SERVER_NG_STORAGE", "memory"), storageUsageText())
+	storageOpts := optFlag{}
+	fs.Var(storageOpts, "storage-opt", "an option of the --storage in use, as name=value; repeatable. Also CINC_SERVER_NG_STORAGE_OPT_<NAME>, which is the only way to give a secret, other than naming a file that holds it with <name>_file")
+	db := fs.String("db", os.Getenv("CINC_SERVER_NG_DB"), "sqlite database file path: short for --storage-opt path=<file>")
+	groupCommit := fs.Bool("sqlite-group-commit", true, "short for --storage-opt group_commit=<true|false>")
 	fs.StringVar(&f.statsUser, "stats-user", envOr("CINC_SERVER_NG_STATS_USER", server.DefaultStatsUser), "HTTP Basic user for GET /_stats")
 	// The password's flag default stays empty so a value taken from the
 	// environment never appears in --help; the environment is applied after
@@ -136,14 +140,15 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	default:
 		return nil, fmt.Errorf("--tls-min-version must be 1.2 or 1.3, not %q", *tlsMin)
 	}
+	set := map[string]bool{}
+	fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
+	if err := f.resolveStorage(storageOpts, *db, set["db"], *groupCommit, set["sqlite-group-commit"]); err != nil {
+		return nil, err
+	}
 	// Record whether --enforce-acls was set explicitly (vs. left at its default),
 	// so --no-auth can override the implicit default but conflict loudly with an
 	// explicit request for enforcement.
-	fs.Visit(func(fl *flag.Flag) {
-		if fl.Name == "enforce-acls" {
-			f.enforceACLsSet = true
-		}
-	})
+	f.enforceACLsSet = set["enforce-acls"]
 	if f.statsPassword == "" {
 		f.statsPassword = os.Getenv("CINC_SERVER_NG_STATS_PASSWORD")
 	}
@@ -221,8 +226,8 @@ func run(args []string, out io.Writer) error {
 	// --init seeds the store (bootstrap plus any --state/--repo load happened in
 	// server.New) and exits without serving, leaving a populated database behind.
 	if f.initOnly {
-		if f.storage == "sqlite" {
-			fmt.Fprintf(out, "initialized sqlite database %s; exiting without serving\n", f.db)
+		if f.conn.Durable {
+			fmt.Fprintf(out, "initialized %s storage (%s); exiting without serving\n", f.storage, f.storageShown)
 		} else {
 			fmt.Fprintln(out, "initialized in-memory store; nothing persisted (use --storage sqlite --db to pre-bake a database)")
 		}
@@ -235,8 +240,8 @@ func run(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "cinc-server-ng listening on %s\n", srv.URL())
 	fmt.Fprintf(out, "  orgs: %s\n  admin user: %s (auth %s, acl-enforcement %s)\n",
 		f.orgsCSV, srv.AdminName(), authState(f.noAuth), enforceState(f.enforceACLs))
-	if f.storage == "sqlite" {
-		fmt.Fprintf(out, "  storage: sqlite (%s)\n", f.db)
+	if f.conn.Durable {
+		fmt.Fprintf(out, "  storage: %s (%s)\n", f.storage, f.storageShown)
 	} else {
 		fmt.Fprintf(out, "  storage: memory (ephemeral)\n")
 	}
@@ -402,7 +407,7 @@ func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
 		StatePath:   f.state,
 		WebUIKey:    webuiKey,
 		Storage:     f.storage,
-		DB:          f.db,
+		StorageOpts: f.storageOpts,
 
 		StatsUser:     f.statsUser,
 		StatsPassword: f.statsPassword,
@@ -410,8 +415,6 @@ func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
 		BootstrapUser:     f.bootstrapUser,
 		BootstrapPassword: f.bootstrapPassword,
 		BootstrapEmail:    f.bootstrapEmail,
-
-		SQLiteGroupCommit: f.groupCommit,
 
 		ExternalURL: f.externalURL,
 		TLSCertFile: f.tlsCert,

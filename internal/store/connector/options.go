@@ -25,8 +25,8 @@ type Connector struct {
 	Local   bool
 	Options []OptionSpec
 	// WriteTimeout and TxTimeout bound one write and one transaction, so that a
-	// stalled connection cannot hold up other writers for good. Zero, for a
-	// store that cannot stall, means no limit.
+	// stalled connection cannot hold up other writers for good. Zero means no
+	// limit if the store is Local, and otherwise the server's default.
 	WriteTimeout, TxTimeout time.Duration
 	// Open opens the store, taking ownership of it before it changes or reads
 	// anything. If another process owns it, it returns an *OwnedError at once:

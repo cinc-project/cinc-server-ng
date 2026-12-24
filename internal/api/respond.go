@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/cinc-project/cinc-server-ng/internal/store"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -72,10 +74,17 @@ func writeEscapingLineSeparators(w io.Writer, row []byte) {
 	}
 }
 
+const nameTooLongMessage = "the name is too long"
+
 // writeError writes a Chef-style error body: {"error":["message", ...]}. For a
 // 500 the messages are the cause, which is logged, and the body says only that
 // the server failed (see internal_error.go).
 func writeError(w http.ResponseWriter, status int, messages ...string) {
+	if status == http.StatusInternalServerError && slices.Contains(messages, store.ErrKeyTooLong.Error()) {
+		// The one error from the store that is the client's doing, whichever of
+		// the many writes that make up a create it came from.
+		status, messages = http.StatusBadRequest, []string{nameTooLongMessage}
+	}
 	if status == http.StatusInternalServerError {
 		logCause(w, messages)
 		messages = []string{internalErrorMessage}

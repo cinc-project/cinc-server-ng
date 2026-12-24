@@ -461,8 +461,8 @@ var Connector = connector.Connector{
 	Durable: true,
 	Local:   true,
 	Options: []connector.OptionSpec{
-		{Name: "path", Required: true, Public: true, Doc: "database file, created if missing"},
-		{Name: "group_commit", Type: connector.Bool, Public: true, Doc: "batch concurrent writes into one commit"},
+		{Name: "path", Required: true, Public: true, Doc: "database file, created if missing; --db is short for it"},
+		{Name: "group_commit", Type: connector.Bool, Default: "true", Public: true, Doc: "batch concurrent writes into shared commits: much higher write throughput and far better tail latency under fleet load, at a few microseconds more for a lone write"},
 	},
 	Open: func(_ context.Context, o connector.Options) (connector.Backend, error) {
 		var opts []Option

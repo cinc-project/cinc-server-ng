@@ -83,7 +83,7 @@ func (a *API) createInvite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Field 'user' missing")
 		return
 	}
-	if _, ok, err := a.store.Global().Get("users", user); err != nil {
+	if _, ok, err := a.global(r).Get("users", user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	} else if !ok {

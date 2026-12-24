@@ -196,7 +196,7 @@ func (c *refIndexCache) candidates(org *store.Org, kind, name string) (refCandid
 	defer c.mu.Unlock()
 	idx, ok := c.m[org.Name()]
 	if !ok {
-		built, err := buildRefIndex(org)
+		built, err := buildRefIndex(org.Detached()) // renames of other requests share it
 		if err != nil {
 			return refCandidates{}, err
 		}

@@ -168,6 +168,9 @@ func (s *Store) SetLimits(l Limits) { s.limits = l }
 // WithContext returns a view of the store whose operations run under ctx (see
 // Org.WithContext).
 func (s *Store) WithContext(ctx context.Context) *Store {
+	if s.backend == nil {
+		return s
+	}
 	cp := *s
 	cp.ctx = ctx
 	return &cp
@@ -219,7 +222,7 @@ func (s *Store) CreateOrg(name string) (*Org, error) {
 		return nil, ErrKeyTooLong
 	}
 	defer s.gateOrg(name)()
-	ctx, cancel := writeContext(s.ctx, s.limits.Tx)
+	ctx, cancel := s.writeContext()
 	defer cancel()
 	err := s.objs.CreateOrg(ctx, name)
 	s.blobs.forget(blobKey{org: name})
@@ -227,6 +230,9 @@ func (s *Store) CreateOrg(name string) (*Org, error) {
 		s.reportOrg(name)
 	}
 	if err != nil {
+		if !connector.Refused(err) {
+			s.watch.logUnknown(name, "", "", err)
+		}
 		return nil, err
 	}
 	return s.org(name), nil
@@ -249,6 +255,15 @@ func writeContext(ctx context.Context, limit time.Duration) (context.Context, co
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, limit)
+}
+
+// writeContext is the context of creating or deleting an org: the transaction's
+// own inside one.
+func (s *Store) writeContext() (context.Context, context.CancelFunc) {
+	if s.backend == nil {
+		return s.ctx, func() {}
+	}
+	return writeContext(s.ctx, s.limits.Tx)
 }
 
 // sorted sorts names by byte, which a connector need not: a database may
@@ -285,7 +300,7 @@ func (s *Store) Org(name string) (*Org, bool, error) {
 // DeleteOrg removes an organization, reporting whether it existed.
 func (s *Store) DeleteOrg(name string) (bool, error) {
 	defer s.gateOrg(name)()
-	ctx, cancel := writeContext(s.ctx, s.limits.Tx)
+	ctx, cancel := s.writeContext()
 	defer cancel()
 	existed, err := s.objs.DeleteOrg(ctx, name)
 	s.blobs.forget(blobKey{org: name})
@@ -398,6 +413,9 @@ func (s *Store) txOnce(fn func(tx *Store) error) error {
 		s.groupsGens.get(name).Add(1)
 	}
 	if err == nil || (ran && !connector.Refused(err)) {
+		if err != nil {
+			s.watch.logUnknown("", "", "", err)
+		}
 		// A download that began before the commit may have shared a blob of an
 		// org the transaction dropped.
 		for _, name := range pending.resets() {
@@ -481,15 +499,20 @@ type Org struct {
 
 // WithContext returns a handle on the same org whose operations run under ctx.
 // Reads end early if it does. Writes take only its values: they are bounded by
-// the store's own limits (see SetLimits).
+// the store's own limits (see SetLimits). In a transaction it changes nothing:
+// the transaction's context governs all of it.
 func (o *Org) WithContext(ctx context.Context) *Org {
+	if o.backend == nil {
+		return o
+	}
 	cp := *o
 	cp.ctx = ctx
 	return &cp
 }
 
-// Context returns the handle's context.
-func (o *Org) Context() context.Context { return o.ctx }
+// Detached returns a handle whose operations do not end with the request that
+// o's context belongs to, for building something other requests share.
+func (o *Org) Detached() *Org { return o.WithContext(context.WithoutCancel(o.ctx)) }
 
 // As returns a handle on the same org whose writes record actor (such as
 // "users/alice" or "clients/web01") as the one who made them.
@@ -523,7 +546,7 @@ func (o *Org) SetMeta(coll, key string, m Meta) error {
 	if o.counts != nil {
 		o.counts.Writes.Add(1)
 	}
-	ctx, cancel := writeContext(o.ctx, o.limits.Write)
+	ctx, cancel := o.writeContext(o.limits.Write)
 	defer cancel()
 	return o.objs.SetMeta(ctx, o.name, coll, key, m)
 }
@@ -534,7 +557,7 @@ func (o *Org) SetMeta(coll, key string, m Meta) error {
 // changed anything. A write that fails without being refused is reported as
 // one that may have been stored.
 func (o *Org) write(coll, key string, val []byte, deleted bool, fn func(ctx context.Context) (changed bool, err error)) error {
-	ctx, cancel := writeContext(o.ctx, o.limits.Write)
+	ctx, cancel := o.writeContext(o.limits.Write)
 	defer cancel()
 	var t ticket
 	if o.pending != nil {
@@ -547,6 +570,9 @@ func (o *Org) write(coll, key string, val []byte, deleted bool, fn func(ctx cont
 	unsure := err != nil && !connector.Refused(err)
 	if !unsure && (err != nil || !changed) {
 		return err
+	}
+	if unsure {
+		o.watch.logUnknown(o.name, coll, key, err)
 	}
 	o.noteWrite(coll)
 	ev := Event{Org: o.name, Collection: coll, Key: key, Value: val, Deleted: deleted}
@@ -630,11 +656,14 @@ func (o *Org) CreateWith(first Write, rest ...Write) error {
 	for _, w := range writes {
 		pending.begin(o.name, w.Collection, w.Key)
 	}
-	ctx, cancel := writeContext(o.ctx, o.limits.Write)
+	ctx, cancel := o.writeContext(o.limits.Write)
 	defer cancel()
 	err := o.objs.CreateAll(ctx, o.name, writes, o.stamp())
-	if err != nil && connector.Refused(err) {
-		return err
+	if err != nil {
+		if connector.Refused(err) {
+			return err
+		}
+		o.watch.logUnknown(o.name, writes[0].Collection, writes[0].Key, err)
 	}
 	for _, w := range writes {
 		o.noteWrite(w.Collection)
@@ -748,10 +777,19 @@ func (o *Org) PutBlob(checksum string, data []byte) error {
 	if o.backend == nil {
 		return errBlobInTx
 	}
-	ctx, cancel := writeContext(o.ctx, o.blobLimit(len(data)))
+	ctx, cancel := o.writeContext(o.blobLimit(len(data)))
 	defer cancel()
 	defer o.blobs.forget(blobKey{o.name, checksum})
 	return o.backend.PutBlob(ctx, o.name, checksum, data)
+}
+
+// writeContext is the context of one of the org's writes: the transaction's own
+// inside one (see the function writeContext otherwise).
+func (o *Org) writeContext(limit time.Duration) (context.Context, context.CancelFunc) {
+	if o.backend == nil {
+		return o.ctx, func() {}
+	}
+	return writeContext(o.ctx, limit)
 }
 
 // blobBytesPerSecond is the slowest a store is allowed to take a file.
@@ -806,7 +844,7 @@ func (o *Org) DeleteBlob(checksum string) error {
 	if o.backend == nil {
 		return errBlobInTx
 	}
-	ctx, cancel := writeContext(o.ctx, o.limits.Write)
+	ctx, cancel := o.writeContext(o.limits.Write)
 	defer cancel()
 	defer o.blobs.forget(blobKey{o.name, checksum})
 	return o.backend.DeleteBlob(ctx, o.name, checksum)

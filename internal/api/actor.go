@@ -1031,9 +1031,9 @@ func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {
 			// one of its own would accept it.
 			cleanup = append(cleanup,
 				func() error { return a.removeUserFromOrgs(name) },
-				func() error { return dropServerAdmin(a.store.Global(), name) },
+				func() error { return dropServerAdmin(a.global(r), name) },
 				func() error {
-					_, _, err := a.store.Global().Delete(PasswordsCollection, name)
+					_, _, err := a.global(r).Delete(PasswordsCollection, name)
 					return err
 				})
 		case "clients":

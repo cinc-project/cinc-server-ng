@@ -55,11 +55,11 @@ func TestInitSeedsAndExits(t *testing.T) {
 	if err := run([]string{"--storage", "sqlite", "--db", db, "--init", "--no-auth"}, &buf); err != nil {
 		t.Fatalf("run(--init): %v", err)
 	}
-	if !strings.Contains(buf.String(), "initialized sqlite database") {
+	if !strings.Contains(buf.String(), "initialized sqlite storage") {
 		t.Errorf("missing init confirmation, got: %q", buf.String())
 	}
 	// The baked database must reopen without recreating its org (idempotent).
-	srv, err := server.New(server.Options{Storage: "sqlite", DB: db, DisableAuth: true})
+	srv, err := server.New(server.Options{Storage: "sqlite", StorageOpts: map[string]string{"path": db}, DisableAuth: true})
 	if err != nil {
 		t.Fatalf("reopen baked db: %v", err)
 	}
@@ -138,21 +138,21 @@ func TestVersionSubcommand(t *testing.T) {
 // a few microseconds on a serialized single-client write. Fleet correctness of
 // the default matters more than that latency, so it must be opt-out.
 func TestGroupCommitDefaultsOn(t *testing.T) {
-	f, err := parseFlags(nil, io.Discard)
+	f, err := parseFlags([]string{"--storage", "sqlite", "--db", "x.db"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
-	if !f.groupCommit {
+	if !strings.Contains(f.storageShown, "group_commit=true") {
 		t.Error("sqlite group commit should default on")
 	}
 }
 
 func TestGroupCommitCanBeDisabled(t *testing.T) {
-	f, err := parseFlags([]string{"--sqlite-group-commit=false"}, io.Discard)
+	f, err := parseFlags([]string{"--storage", "sqlite", "--db", "x.db", "--sqlite-group-commit=false"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
-	if f.groupCommit {
+	if !strings.Contains(f.storageShown, "group_commit=false") {
 		t.Error("--sqlite-group-commit=false should turn group commit off")
 	}
 }
@@ -371,7 +371,7 @@ func TestInitBootstrapsUser(t *testing.T) {
 		"--bootstrap-user", "alice", "--bootstrap-password-file", pwFile}, io.Discard); err != nil {
 		t.Fatalf("run(--init): %v", err)
 	}
-	srv, err := server.New(server.Options{Storage: "sqlite", DB: db})
+	srv, err := server.New(server.Options{Storage: "sqlite", StorageOpts: map[string]string{"path": db}})
 	if err != nil {
 		t.Fatalf("reopen baked db: %v", err)
 	}
@@ -420,7 +420,7 @@ func TestKeyOutSkipsARetiredAdminKey(t *testing.T) {
 	}
 
 	// The admin retires the bootstrap key.
-	srv, err := server.New(server.Options{Storage: "sqlite", DB: db, DisableAuth: true})
+	srv, err := server.New(server.Options{Storage: "sqlite", StorageOpts: map[string]string{"path": db}, DisableAuth: true})
 	if err != nil {
 		t.Fatal(err)
 	}

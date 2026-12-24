@@ -248,7 +248,7 @@ func (a *API) deleteObject(segment string) http.HandlerFunc {
 // object's ACL, and a delete of the ACL first would leave the object readable
 // under its container's ACL for a moment.
 func (a *API) deleteWithACL(org *store.Org, segment, name string) (raw []byte, ok bool, err error) {
-	err = a.store.TxExclusive(func(tx *store.Store) error {
+	err = a.store.TxExclusiveIn(org.Name(), func(tx *store.Store) error {
 		org, err := txScope(tx, org)
 		if err != nil {
 			return err

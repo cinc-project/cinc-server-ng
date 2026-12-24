@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -145,18 +146,21 @@ func testCanceledContext(t *testing.T, s *store.Store) {
 // testExclusiveIn asserts TxExclusiveIn holds off its org's writes and other
 // transactions until it ends, and runs with all writes observed.
 func testExclusiveIn(t *testing.T, s *store.Store) {
-	order := make(chan string, 3)
+	order := make(chan string, 8)
 	started := make(chan struct{})
-	finished := make(chan struct{}, 2)
+	finished := make(chan struct{})
+	var once sync.Once // the transaction may run again
 	err := s.TxExclusiveIn("acme", func(tx *store.Store) error {
-		go func() {
-			close(started)
-			if err := org(s, "acme").Put("nodes", "a", []byte("other")); err != nil {
-				t.Error(err)
-			}
-			order <- "write"
-			finished <- struct{}{}
-		}()
+		once.Do(func() {
+			go func() {
+				defer close(finished)
+				close(started)
+				if err := org(s, "acme").Put("nodes", "a", []byte("other")); err != nil {
+					t.Error(err)
+				}
+				order <- "write"
+			}()
+		})
 		<-started
 		time.Sleep(50 * time.Millisecond)
 		order <- "exclusive"

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store/connector"
 )
@@ -123,8 +124,11 @@ func (o *writeOrder) report(ctx context.Context, t ticket, ev Event, unsure bool
 		w.emit(ev)
 		return
 	}
-	// The answer is the indexes', not the client's to abandon.
-	val, ok, err := view(context.WithoutCancel(ctx), b, t.k.org, t.k.coll, t.k.key)
+	// The answer is the indexes', not the client's to abandon. Reports of the
+	// key wait for it, so it must not take forever either.
+	ctx, cancel := writeContext(ctx, reportReadLimit)
+	defer cancel()
+	val, ok, err := view(ctx, b, t.k.org, t.k.coll, t.k.key)
 	if err != nil {
 		// What is stored is unknown, so have the org's indexes rebuilt
 		// rather than leave one wrong unnoticed.
@@ -134,6 +138,10 @@ func (o *writeOrder) report(ctx context.Context, t ticket, ev Event, unsure bool
 	ev.Value, ev.Deleted = val, !ok
 	w.emit(ev)
 }
+
+// reportReadLimit bounds the re-read of a key whose value is in doubt. If it
+// fails, the org's indexes are rebuilt instead.
+const reportReadLimit = 10 * time.Second
 
 // reportOrg delivers the event for an org dropped or created.
 func (o *writeOrder) reportOrg(ev Event, w *watchers) {

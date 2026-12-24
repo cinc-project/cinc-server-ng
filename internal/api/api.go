@@ -5,6 +5,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rsa"
 	"log/slog"
 	"net/http"
@@ -93,6 +94,8 @@ type API struct {
 	// blobRefs orders blob GC against the handlers that come to depend on a
 	// stored blob; see blobrefs.go.
 	blobRefs blobRefLocks
+
+	ping storePing
 }
 
 // Option configures an API at construction time.
@@ -175,7 +178,7 @@ func (a *API) Handler() http.Handler {
 	a.registerEnvironmentSubRoutes(mux)
 
 	orgScope := func(w http.ResponseWriter, r *http.Request) *store.Org { return a.org(w, r) }
-	globalScope := func(_ http.ResponseWriter, r *http.Request) *store.Org { return a.store.Global().As(actorID(r)) }
+	globalScope := func(_ http.ResponseWriter, r *http.Request) *store.Org { return a.global(r).As(actorID(r)) }
 	a.registerActorRoutes(mux, "/organizations/{org}/", "clients", orgScope)
 	a.registerActorRoutes(mux, "/", "users", globalScope)
 	a.registerKeyRoutes(mux, "/organizations/{org}/", "clients", orgScope)
@@ -260,7 +263,23 @@ func (a *API) org(w http.ResponseWriter, r *http.Request) *store.Org {
 		writeError(w, http.StatusNotFound, "Cannot find org "+name)
 		return nil
 	}
-	return org.As(actorID(r))
+	return org.As(actorID(r)).WithContext(storeContext(r))
+}
+
+// storeContext is the context a request's store calls run under. Reads for a
+// client that has gone are abandoned, but only by a request that changes
+// nothing: one that removes a user from an org, say, reads and writes by turns,
+// and hanging up must not be a way to stop it halfway.
+func storeContext(r *http.Request) context.Context {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return r.Context()
+	}
+	return context.WithoutCancel(r.Context())
+}
+
+// global returns the server-wide space, for use by request r.
+func (a *API) global(r *http.Request) *store.Org {
+	return a.store.Global().WithContext(storeContext(r))
 }
 
 // actorID names the request's authenticated actor as store.Meta records it:
