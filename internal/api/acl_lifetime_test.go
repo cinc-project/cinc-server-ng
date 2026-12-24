@@ -68,7 +68,7 @@ func TestDeletingAnObjectDeletesItsACL(t *testing.T) {
 		},
 		{
 			what:    "cookbook artifact",
-			setup:   [][3]string{{"PUT", "/organizations/acme/cookbook_artifacts/apache/abc123", `{"name":"apache"}`}},
+			setup:   [][3]string{{"PUT", "/organizations/acme/cookbook_artifacts/apache/abc123", `{"name":"apache","identifier":"abc123"}`}},
 			aclType: "cookbook_artifacts", aclName: "apache",
 			aclPath: "/organizations/acme/cookbook_artifacts/apache/_acl/read",
 			delete:  [3]string{"DELETE", "/organizations/acme/cookbook_artifacts/apache/abc123", ""},

@@ -3,11 +3,13 @@ package api
 import (
 	"bytes"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -216,7 +218,7 @@ func (a *API) createSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := sandboxID(sums)
+	id := newSandboxID()
 	out := map[string]any{}
 	// A file reported as needing no upload must survive until the sandbox is
 	// stored to protect it.
@@ -305,6 +307,18 @@ func (a *API) commitSandbox(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	// chef_wm_named_sandbox:validate_request. (Chef Infra Server means to send
+	// this message, "complete" included, but has no clause to render it and
+	// answers 500.)
+	raw, err := decodeObjectBody(r)
+	if err != nil && !errors.Is(err, errNotObject) {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if m, _ := chefjson.DecodeObject(raw); m["is_completed"] != true {
+		writeError(w, http.StatusBadRequest, `JSON body must contain key '"complete"' with value 'true'.`)
+		return
+	}
 	// From reading the sandbox through storing it committed, a sweep must
 	// neither delete it nor the files it checks.
 	a.withBlobRefs(org, func() bool { a.commitSandboxLocked(w, r, org); return true })
@@ -317,16 +331,21 @@ func (a *API) commitSandboxLocked(w http.ResponseWriter, r *http.Request, org *s
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find sandbox "+id)
-		return
-	}
 	var doc storedSandbox
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if ok {
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	// erchef deletes a sandbox when it is committed. Here its record stays, to
+	// protect its files until it expires, but it is gone to clients.
+	if !ok || doc.IsCompleted {
+		writeError(w, http.StatusNotFound, "No such sandbox '"+id+"'.")
 		return
 	}
 
+	var missing []string
 	for _, sum := range doc.Checksums {
 		has, err := org.HasBlob(sum)
 		if err != nil {
@@ -334,44 +353,49 @@ func (a *API) commitSandboxLocked(w http.ResponseWriter, r *http.Request, org *s
 			return
 		}
 		if !has {
-			writeError(w, http.StatusBadRequest, "Checksum "+sum+" was not uploaded before the sandbox was committed")
-			return
+			missing = append(missing, sum)
 		}
 	}
-
-	committed := map[string]any{
-		"guid":         id,
-		"name":         id,
-		"checksums":    doc.Checksums,
-		"is_completed": true,
+	if len(missing) > 0 {
+		writeError(w, http.StatusServiceUnavailable, "Cannot update sandbox "+id+
+			": the following checksums have not been uploaded: "+strings.Join(missing, ", "))
+		return
 	}
+
+	now := a.now().UTC()
 	// The stored form keeps when the sandbox was made and committed, which
-	// decides when SweepSandboxes may reclaim its files; the response is as
-	// before.
+	// decides when SweepSandboxes may reclaim its files.
 	stored := map[string]any{
 		"guid":         id,
 		"name":         id,
 		"checksums":    doc.Checksums,
 		"is_completed": true,
 		"create_time":  doc.CreateTime,
-		"commit_time":  a.now().UTC().Format(time.RFC3339),
+		"commit_time":  now.Format(time.RFC3339),
 	}
 	if err := org.Put("sandboxes", id, mustEncode(stored)); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, committed)
+	// chef_wm_named_sandbox:sandbox_to_ejson, whose create_time is the time of
+	// the commit.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"guid":         id,
+		"name":         id,
+		"checksums":    doc.Checksums,
+		"create_time":  now.Format("2006-01-02T15:04:05") + "+00:00",
+		"is_completed": true,
+	})
 }
 
-// sandboxID derives a deterministic id from the (sorted) checksum set, matching
-// chef-zero's content-addressed sandbox identifiers.
-func sandboxID(sortedSums []string) string {
-	// MD5 here reproduces chef-zero's content-addressed sandbox identifier so
-	// clients see the id they expect; it derives an identifier, not a security
-	// digest.
-	// nosemgrep: go-weak-hash
-	sum := md5.Sum([]byte(strings.Join(sortedSums, "")))
-	return hex.EncodeToString(sum[:])
+// newSandboxID returns a random id of the form erchef gives a sandbox: 32 hex
+// digits. It must not derive from the checksums, or two clients uploading the
+// same files at once would share a sandbox, and the first commit would end it
+// for both.
+func newSandboxID() string {
+	id := make([]byte, 16)
+	_, _ = rand.Read(id) // never fails
+	return hex.EncodeToString(id)
 }
 
 // --- cookbooks ------------------------------------------------------------
@@ -429,15 +453,15 @@ func (a *API) listCookbooks(w http.ResponseWriter, r *http.Request) {
 // without building — and sorting — the version map for every other cookbook the
 // way cookbookVersions does. Returns nil if the cookbook has no versions.
 func cookbookVersionsFor(org *store.Org, name string) ([]string, error) {
-	var vers []string
-	err := org.Range("cookbooks", func(key string, _ []byte) bool {
-		if cb, version, ok := strings.Cut(key, "/"); ok && cb == name {
-			vers = append(vers, version)
-		}
-		return true
-	})
+	keys, err := org.Keys("cookbooks") // not Range, which reads every manifest
 	if err != nil {
 		return nil, err
+	}
+	var vers []string
+	for _, key := range keys {
+		if version, ok := strings.CutPrefix(key, name+"/"); ok {
+			vers = append(vers, version)
+		}
 	}
 	sort.Slice(vers, func(i, j int) bool { return compareVersions(vers[i], vers[j]) > 0 })
 	return vers, nil
@@ -665,14 +689,16 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// An overwrite drops the previous manifest's references just as a delete
-	// does, so it has to collect what those were the last reference to. Run
+	// An overwrite drops references of the previous manifest just as a delete
+	// does, so it has to collect what those were the last reference to. Only
+	// what the new manifest leaves out can be: the rest is not worth reading
+	// every manifest in the org for, and usually there is nothing else. Run
 	// after the Put, so gcOrphanedBlobs sees the new manifest and keeps anything
 	// it still points at.
 	if existed {
 		var old map[string]any
 		if json.Unmarshal(prev, &old) == nil {
-			if err := a.gcOrphanedBlobs(org, manifestChecksums(old)); err != nil {
+			if err := a.gcOrphanedBlobs(org, droppedChecksums(old, m)); err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -756,15 +782,13 @@ func deleteVersionedACL(org *store.Org, coll, name string) error {
 // hasVersion reports whether a versioned collection (cookbooks or cookbook
 // artifacts, keyed "name/version") holds any version of name.
 func hasVersion(org *store.Org, coll, name string) (bool, error) {
-	var found bool
-	err := org.Range(coll, func(key string, _ []byte) bool {
-		if cb, _, ok := strings.Cut(key, "/"); ok && cb == name {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found, err
+	keys, err := org.Keys(coll) // not Range, which reads every manifest
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(keys, func(key string) bool {
+		return strings.HasPrefix(key, name+"/")
+	}), nil
 }
 
 func (a *API) cookbooksLatest(w http.ResponseWriter, r *http.Request) {
@@ -863,6 +887,16 @@ func manifestChecksums(m map[string]any) []string {
 	return sums
 }
 
+// droppedChecksums returns the checksums manifest prev references and next does
+// not.
+func droppedChecksums(prev, next map[string]any) []string {
+	kept := map[string]bool{}
+	for _, sum := range manifestChecksums(next) {
+		kept[sum] = true
+	}
+	return slices.DeleteFunc(manifestChecksums(prev), func(sum string) bool { return kept[sum] })
+}
+
 // referencedChecksums returns the set of file-store checksums still referenced
 // by any stored cookbook or cookbook_artifact manifest.
 func referencedChecksums(org *store.Org) (map[string]bool, error) {
@@ -922,8 +956,11 @@ func (a *API) withBlobRefs(org *store.Org, fn func() bool) bool {
 // gcOrphanedBlobs deletes each candidate checksum from the file store unless it
 // is still referenced by some remaining cookbook or artifact manifest. Call it
 // after removing a manifest so its now-orphaned content becomes unavailable,
-// while content shared with another version/artifact survives. It holds the
-// org's blob-reference lock exclusively, so the caller must not hold it.
+// while content shared with another version/artifact survives. So does content
+// an unexpired sandbox names: its client was told not to upload the file, or
+// has uploaded it already, and the manifest that uses it is still to come.
+// SweepSandboxes reclaims that when the sandbox expires. It holds the org's
+// blob-reference lock exclusively, so the caller must not hold it.
 func (a *API) gcOrphanedBlobs(org *store.Org, candidates []string) error {
 	if len(candidates) == 0 {
 		return nil
@@ -931,11 +968,22 @@ func (a *API) gcOrphanedBlobs(org *store.Org, candidates []string) error {
 	l := a.blobRefs.org(org.Name())
 	l.Lock()
 	defer l.Unlock()
-	return collectOrphanedBlobs(org, candidates)
+	promised, err := openSandboxChecksums(org, a.now())
+	if err != nil {
+		return err
+	}
+	var orphans []string
+	for _, sum := range candidates {
+		if !promised[sum] {
+			orphans = append(orphans, sum)
+		}
+	}
+	return collectOrphanedBlobs(org, orphans)
 }
 
 // collectOrphanedBlobs is gcOrphanedBlobs for a caller already holding the
-// org's blob-reference lock exclusively.
+// org's blob-reference lock exclusively, and having left out of candidates what
+// an unexpired sandbox names.
 func collectOrphanedBlobs(org *store.Org, candidates []string) error {
 	if len(candidates) == 0 {
 		return nil

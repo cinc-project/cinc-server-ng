@@ -114,7 +114,7 @@ func TestCookbookArtifactListingIgnoresNumVersions(t *testing.T) {
 	srv, _ := newTestAPI(t)
 	base := srv.URL + "/organizations/acme"
 	for _, id := range []string{"aaa111", "bbb222"} {
-		if resp, body := doAt(t, "2", "PUT", base+"/cookbook_artifacts/apache/"+id, `{"name":"apache"}`); resp.StatusCode >= 300 {
+		if resp, body := doAt(t, "2", "PUT", base+"/cookbook_artifacts/apache/"+id, `{"name":"apache","identifier":"`+id+`"}`); resp.StatusCode >= 300 {
 			t.Fatalf("put artifact %s = %d: %s", id, resp.StatusCode, body)
 		}
 	}

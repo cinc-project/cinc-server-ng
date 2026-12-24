@@ -272,7 +272,9 @@ it off with `--sqlite-group-commit=false`.
 cookbook files through) expires two hours after it was created or, once
 committed, two hours after the commit. Every ten minutes the server deletes
 expired sandboxes and the files they announced that no cookbook or cookbook
-artifact references and no open sandbox still names. Unlike Chef Infra Server,
+artifact references and no open sandbox still names. Deleting or overwriting a
+cookbook deletes the files only it used at once, except those an open sandbox
+names, which wait for that sandbox to expire. Unlike Chef Infra Server,
 which keeps such files (and uncommitted sandboxes) indefinitely, this means a
 file uploaded and never used does not hold memory or disk for good, and
 committing an expired sandbox answers `404`. `knife` and `chef` upload, commit
