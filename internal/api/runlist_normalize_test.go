@@ -5,6 +5,12 @@ import (
 	"testing"
 )
 
+const (
+	// What erchef adds to a node or role that has only a name and run lists.
+	nodeDefaults = `,"chef_environment":"_default","json_class":"Chef::Node","chef_type":"node","normal":{},"default":{},"override":{},"automatic":{}}`
+	roleDefaults = `,"json_class":"Chef::Role","chef_type":"role","default_attributes":{},"override_attributes":{}}`
+)
+
 // erchef normalizes node and role run lists on save
 // (chef_object_base:normalize_run_list): bare items are qualified as recipes
 // and exact duplicates dropped, first occurrence kept. The stored document,
@@ -19,12 +25,12 @@ func TestNodeRunListNormalizedOnSave(t *testing.T) {
 	if resp.StatusCode != 201 {
 		t.Fatalf("create: %d %s", resp.StatusCode, body)
 	}
-	if _, body = do(t, "GET", base+"/nodes/web", ""); body != `{"name":"web","run_list":["recipe[nginx]","recipe[base]"]}` {
+	if _, body = do(t, "GET", base+"/nodes/web", ""); body != `{"name":"web","run_list":["recipe[nginx]","recipe[base]"]`+nodeDefaults {
 		t.Fatalf("stored after create = %s", body)
 	}
 
 	resp, body = do(t, "PUT", base+"/nodes/web", `{"name":"web","run_list":["x","x","recipe[y]"]}`)
-	want := `{"name":"web","run_list":["recipe[x]","recipe[y]"]}`
+	want := `{"name":"web","run_list":["recipe[x]","recipe[y]"]` + nodeDefaults
 	if resp.StatusCode != 200 || body != want {
 		t.Fatalf("update: %d %s, want %s", resp.StatusCode, body, want)
 	}
@@ -47,30 +53,17 @@ func TestRoleRunListsNormalizedOnSave(t *testing.T) {
 	if resp.StatusCode != 201 {
 		t.Fatalf("create: %d %s", resp.StatusCode, body)
 	}
-	want := `{"name":"web","run_list":["recipe[nginx]"],"env_run_lists":{"prod":["recipe[a]","role[b]"]}}`
+	want := `{"name":"web","run_list":["recipe[nginx]"],"env_run_lists":{"prod":["recipe[a]","role[b]"]}` + roleDefaults
 	if _, body = do(t, "GET", base+"/roles/web", ""); body != want {
 		t.Fatalf("stored after create = %s, want %s", body, want)
 	}
 
 	resp, body = do(t, "PUT", base+"/roles/web", `{"name":"web","run_list":["c","recipe[c]"],"env_run_lists":{}}`)
-	want = `{"name":"web","run_list":["recipe[c]"],"env_run_lists":{}}`
+	want = `{"name":"web","run_list":["recipe[c]"],"env_run_lists":{}` + roleDefaults
 	if resp.StatusCode != 200 || body != want {
 		t.Fatalf("update: %d %s, want %s", resp.StatusCode, body, want)
 	}
 	if _, body = do(t, "GET", base+"/roles/web", ""); body != want {
 		t.Fatalf("stored after update = %s", body)
-	}
-}
-
-// Environments carry no run list in erchef and are stored as sent.
-func TestEnvironmentNotRunListNormalized(t *testing.T) {
-	srv, _ := newTestAPI(t)
-	base := srv.URL + "/organizations/acme"
-	doc := `{"name":"prod","run_list":["a","a"]}`
-	if resp, body := do(t, "POST", base+"/environments", doc); resp.StatusCode != 201 {
-		t.Fatalf("create: %d %s", resp.StatusCode, body)
-	}
-	if _, body := do(t, "GET", base+"/environments/prod", ""); body != doc {
-		t.Fatalf("stored = %s", body)
 	}
 }

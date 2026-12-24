@@ -79,10 +79,11 @@ func TestRoleValidation(t *testing.T) {
 			if resp, body := do(t, "POST", base+"/roles", orig); resp.StatusCode != http.StatusCreated {
 				t.Fatalf("create = %d: %s", resp.StatusCode, body)
 			}
+			_, before := do(t, "GET", base+"/roles/r", "")
 			resp, body := do(t, "PUT", base+"/roles/r", c.body)
 			wantError(t, "PUT /roles/r", resp, body, c.want)
-			if _, got := do(t, "GET", base+"/roles/r", ""); !sameJSON(got, orig) {
-				t.Errorf("role after a refused update = %s, want %s", got, orig)
+			if _, got := do(t, "GET", base+"/roles/r", ""); got != before {
+				t.Errorf("role after a refused update = %s, want %s", got, before)
 			}
 		})
 	}
@@ -223,10 +224,11 @@ func TestEnvironmentValidation(t *testing.T) {
 			if resp, body := do(t, "POST", base+"/environments", orig); resp.StatusCode != http.StatusCreated {
 				t.Fatalf("create = %d: %s", resp.StatusCode, body)
 			}
+			_, before := do(t, "GET", base+"/environments/e", "")
 			resp, body = do(t, "PUT", base+"/environments/e", c.body)
 			wantError(t, "PUT /environments/e", resp, body, c.want)
-			if _, got := do(t, "GET", base+"/environments/e", ""); !sameJSON(got, orig) {
-				t.Errorf("environment after a refused update = %s, want %s", got, orig)
+			if _, got := do(t, "GET", base+"/environments/e", ""); got != before {
+				t.Errorf("environment after a refused update = %s, want %s", got, before)
 			}
 		})
 	}

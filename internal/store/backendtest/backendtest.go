@@ -34,6 +34,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) store.Backend) {
 	t.Run("CopyIndependence", func(t *testing.T) { testCopyIndependence(t, seeded(t)) })
 	t.Run("CreateConflict", func(t *testing.T) { testCreateConflict(t, seeded(t)) })
 	t.Run("CreatePreservesOriginal", func(t *testing.T) { testCreatePreservesOriginal(t, seeded(t)) })
+	t.Run("UpdateOnlyExisting", func(t *testing.T) { testUpdateOnlyExisting(t, seeded(t)) })
 	t.Run("DeleteSemantics", func(t *testing.T) { testDeleteSemantics(t, seeded(t)) })
 	t.Run("KeysSorted", func(t *testing.T) { testKeysSorted(t, seeded(t)) })
 	t.Run("CollectionsSorted", func(t *testing.T) { testCollectionsSorted(t, seeded(t)) })
@@ -104,6 +105,48 @@ func testCreateConflict(t *testing.T, b store.Backend) {
 	}
 	if err := b.Create("acme", "roles", "base", []byte(`{}`), store.Stamp{}); err != store.ErrConflict {
 		t.Fatalf("second Create: want ErrConflict, got %v", err)
+	}
+}
+
+// testUpdateOnlyExisting asserts Update replaces an object as Put does, keeping
+// its creation time, but never creates one: inside a transaction too.
+func testUpdateOnlyExisting(t *testing.T, b store.Backend) {
+	inTx := func(fn func(b store.Backend)) {
+		if err := b.Tx(func(tx store.Backend) error { fn(tx); return nil }); err != nil {
+			t.Fatalf("Tx: %v", err)
+		}
+	}
+	missing := func(b store.Backend) {
+		for _, org := range []string{"acme", "nope", ""} {
+			if err := b.Update(org, "nodes", "web", []byte(`{}`), store.Stamp{}); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("Update of a missing object in org %q = %v, want ErrNotFound", org, err)
+			}
+			if _, ok, _ := b.Get(org, "nodes", "web"); ok {
+				t.Errorf("Update created an object in org %q", org)
+			}
+		}
+	}
+	missing(b)
+	inTx(missing)
+
+	if err := b.Create("acme", "nodes", "web", []byte(`{"v":0}`), store.Stamp{At: t1, By: "users/alice"}); err != nil {
+		t.Fatal(err)
+	}
+	present := func(val string) func(b store.Backend) {
+		return func(b store.Backend) {
+			if err := b.Update("acme", "nodes", "web", []byte(val), store.Stamp{At: t2, By: "clients/web"}); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if got, _, _ := b.Get("acme", "nodes", "web"); string(got) != val {
+				t.Errorf("after Update = %s, want %s", got, val)
+			}
+			wantMeta(t, mustMeta(t, b, "acme", "nodes", "web"), t1, t2, "clients/web")
+		}
+	}
+	present(`{"v":1}`)(b)
+	inTx(present(`{"v":2}`))
+	if got, _, _ := b.Get("acme", "nodes", "web"); string(got) != `{"v":2}` {
+		t.Errorf("after the transaction = %s", got)
 	}
 }
 

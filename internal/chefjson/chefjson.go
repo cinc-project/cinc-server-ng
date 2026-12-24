@@ -257,6 +257,21 @@ func (o *Object) Set(name string, v any) {
 	o.Members = append(o.Members, Member{Name: name, Value: v})
 }
 
+// AppendMember returns the object doc, in stored form (see Normalize), with a
+// last member name added holding the encoded JSON value. It is what Object.Set
+// does for a member the object lacks, without decoding the rest. doc is not
+// modified.
+func AppendMember(doc []byte, name string, value []byte) []byte {
+	out := bytes.Clone(doc[:len(doc)-1])
+	if len(doc) > len("{}") {
+		out = append(out, ',')
+	}
+	out = append(out, Marshal(name)...)
+	out = append(out, ':')
+	out = append(out, value...)
+	return append(out, '}')
+}
+
 // Parse decodes doc into a tree for editing: objects are *Object, arrays
 // []any, numbers json.Number, and strings, booleans and null their Go values.
 // Marshal writes the tree back out.

@@ -25,6 +25,9 @@ type Backend interface {
 	Get(org, coll, key string) (val []byte, ok bool, err error)
 	Put(org, coll, key string, val []byte, st Stamp) error
 	Create(org, coll, key string, val []byte, st Stamp) error // ErrConflict if key exists
+	// Update is Put for an object that must exist: ErrNotFound, storing
+	// nothing, if it does not (or its org does not).
+	Update(org, coll, key string, val []byte, st Stamp) error
 	Delete(org, coll, key string) (old []byte, existed bool, err error)
 	Keys(org, coll string) ([]string, error) // sorted
 	Range(org, coll string, fn func(key string, raw []byte) bool) error

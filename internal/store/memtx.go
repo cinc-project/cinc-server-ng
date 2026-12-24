@@ -193,6 +193,14 @@ func (t *memTx) Create(org, coll, key string, val []byte, st Stamp) error {
 	return nil
 }
 
+func (t *memTx) Update(org, coll, key string, val []byte, st Stamp) error {
+	if _, _, ok := t.lookup(org, coll, key); !ok {
+		return ErrNotFound
+	}
+	t.set(org, coll, key, val, st)
+	return nil
+}
+
 func (t *memTx) Delete(org, coll, key string) ([]byte, bool, error) {
 	v, _, ok := t.lookup(org, coll, key)
 	if !ok {

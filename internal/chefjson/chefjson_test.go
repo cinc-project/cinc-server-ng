@@ -407,3 +407,18 @@ func TestReadersDoNotCopyTheDocument(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendMember(t *testing.T) {
+	for _, c := range []struct{ doc, want string }{
+		{`{}`, `{"a/\"b":[1]}`},
+		{`{"z":1}`, `{"z":1,"a/\"b":[1]}`},
+	} {
+		doc := []byte(c.doc)
+		if got := string(AppendMember(doc, `a/"b`, []byte(`[1]`))); got != c.want {
+			t.Errorf("AppendMember(%s) = %s, want %s", c.doc, got, c.want)
+		}
+		if string(doc) != c.doc {
+			t.Errorf("AppendMember modified its input: %s", doc)
+		}
+	}
+}

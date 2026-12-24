@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
+	"github.com/cinc-project/cinc-server-ng/internal/chefobj"
 	"github.com/cinc-project/cinc-server-ng/internal/runlist"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
@@ -106,8 +107,10 @@ func loadObjects(org *store.Org, dir, collection, nameField string) (int, error)
 		if err != nil {
 			return 0, err
 		}
-		// Stored as erchef stores an uploaded node or role: run lists
-		// normalized.
+		// Stored as erchef stores an uploaded object: missing fields filled in
+		// and run lists normalized.
+		key := objectKey(obj, nameField, path)
+		raw = chefobj.Complete(collection, key, raw, obj)
 		switch collection {
 		case "nodes":
 			raw, err = runlist.NormalizeNode(raw)
@@ -117,7 +120,7 @@ func loadObjects(org *store.Org, dir, collection, nameField string) (int, error)
 		if err != nil {
 			return 0, fmt.Errorf("%s: %w", path, err)
 		}
-		if err := org.Put(collection, objectKey(obj, nameField, path), raw); err != nil {
+		if err := org.Put(collection, key, raw); err != nil {
 			return 0, err
 		}
 		count++
