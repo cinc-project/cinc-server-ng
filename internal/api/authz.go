@@ -274,13 +274,7 @@ func (a *API) putGroup(w http.ResponseWriter, r *http.Request) {
 		writeRaw(w, renamedLocation(w, objectURL(r, r.PathValue("org"), "groups", newName)), raw)
 		return
 	}
-	// The document now records the whole membership, so the rows it absorbed,
-	// and those of a replaced kind, go.
-	if err := clearMembers(org, name); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := org.Put("groups", name, groupJSON(name, "", users, clients, groups)); err != nil {
+	if err := a.replaceMembership(org, name, groupJSON(name, "", users, clients, groups), actorID(r)); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

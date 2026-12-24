@@ -52,6 +52,17 @@ func buildGroupIndex(org *store.Org) (*groupIndex, error) {
 		clients: map[string][]string{},
 		nests:   map[string][]string{},
 	}
+	// Membership added incrementally lives in rows rather than the document, so
+	// the index has to fold those in too. They are read first: a group PUT
+	// moves members from the rows into the document (replaceMembership), so
+	// reading the document first could find a member in neither.
+	var rows []string
+	if err := org.Range(groupMembersColl, func(key string, _ []byte) bool {
+		rows = append(rows, key)
+		return true
+	}); err != nil {
+		return nil, err
+	}
 	if err := org.Range("groups", func(name string, raw []byte) bool {
 		users, clients, nested := indexMembers(raw)
 		idx.addAll(name, users, clients, nested)
@@ -59,15 +70,10 @@ func buildGroupIndex(org *store.Org) (*groupIndex, error) {
 	}); err != nil {
 		return nil, err
 	}
-	// Membership added incrementally lives in rows rather than the document, so
-	// the index has to fold those in too.
-	if err := org.Range(groupMembersColl, func(key string, _ []byte) bool {
+	for _, key := range rows {
 		if group, kind, actor, ok := splitMemberKey(key); ok {
 			idx.addOne(group, kind, actor)
 		}
-		return true
-	}); err != nil {
-		return nil, err
 	}
 	return idx, nil
 }
