@@ -700,6 +700,7 @@ func New(opts Options) (*Server, error) {
 		api.WithFileStoreKey(fileStoreKey),
 		api.WithClock(opts.Now),
 		api.WithExternalURL(opts.ExternalURL),
+		api.WithSuperuser(opts.AdminName),
 	)
 	s.api = apiInstance
 	handler := s.enforceBodySize(apiInstance.Handler())

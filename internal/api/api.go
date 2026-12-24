@@ -68,6 +68,8 @@ type API struct {
 	// now is the clock that decides whether an actor's key has expired.
 	// Defaults to time.Now.
 	now func() time.Time
+	// superuser is the platform superuser's name; see WithSuperuser.
+	superuser string
 	// generateKey makes the key pairs the keys API hands out. Defaults to
 	// auth.GenerateKey.
 	generateKey func() (*rsa.PrivateKey, error)
@@ -108,6 +110,12 @@ func WithFileStoreKey(key []byte) Option {
 // caller validates it; an empty value keeps deriving the prefix per request.
 func WithExternalURL(base string) Option {
 	return func(a *API) { a.externalURL = base }
+}
+
+// WithSuperuser names the platform superuser (erchef's "superusers" setting,
+// pivotal), which POST /authenticate_user refuses to log in.
+func WithSuperuser(name string) Option {
+	return func(a *API) { a.superuser = name }
 }
 
 // WithClock sets the clock used to decide whether an actor's key has expired.

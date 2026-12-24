@@ -1,11 +1,5 @@
 [
   {
-    "step": "authenticate wrong password",
-    "field": "error[0]",
-    "reference": "missing create permission",
-    "candidate": "You are not allowed to take this action."
-  },
-  {
     "step": "bad search query",
     "field": "error[0]",
     "reference": "invalid search query: '[unclosed'",

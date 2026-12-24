@@ -82,11 +82,54 @@ func TestAuthenticateUserHashesForEveryName(t *testing.T) {
 		if resp.StatusCode != 401 {
 			t.Fatalf("%s: authenticate = %d, want 401: %s", name, resp.StatusCode, body)
 		}
-		if !strings.Contains(body, "Failed to authenticate. Username and password incorrect.") {
+		if !strings.Contains(body, "Failed to authenticate: Username and password incorrect") {
 			t.Fatalf("%s: body = %s", name, body)
 		}
 		if len(iters) != 1 || iters[0] != passwordIterations() {
 			t.Fatalf("%s: derived keys at %v iterations, want one at %d", name, iters, passwordIterations())
 		}
+	}
+}
+
+// authenticate_user answers with the fields erchef does, and nothing else of
+// the stored record (oc_chef_wm_authenticate_user:user_json,
+// chef_user:assemble_user_ejson).
+func TestAuthenticateUserResponseFields(t *testing.T) {
+	srv, st := newTestAPI(t)
+	do(t, "POST", srv.URL+"/users", userBody(`{"name":"alice","password":"s3cret","first_name":"Alice","city":"Seattle",
+		"external_authentication_uid":"alice-ldap","admin":true,"note":"private"}`))
+	do(t, "POST", srv.URL+"/users", `{"username":"ext","display_name":"Ext","password":"s3cret","external_authentication_uid":"ext"}`)
+	if raw, _, _ := st.Global().Get("users", "alice"); !strings.Contains(string(raw), "public_key") || !strings.Contains(string(raw), "private") {
+		t.Fatalf("stored alice = %s, want a public_key and the extra field", raw)
+	}
+	for name, want := range map[string]string{
+		"alice": `{"status":"linked","user":{"city":"Seattle","display_name":"User alice","email":"alice@example.test","first_name":"Alice","username":"alice"}}`,
+		"ext":   `{"status":"linked","user":{"display_name":"Ext","email":"","username":"ext"}}`,
+	} {
+		for _, version := range []string{"0", "1"} {
+			resp, body := doAt(t, version, "POST", srv.URL+"/authenticate_user", `{"username":"`+name+`","password":"s3cret"}`)
+			if resp.StatusCode != 200 || strings.TrimSpace(body) != want {
+				t.Errorf("authenticate %s at v%s = %d %s, want %s", name, version, resp.StatusCode, body, want)
+			}
+		}
+	}
+}
+
+// A request without both a name and a password is malformed, not a failed
+// login.
+func TestAuthenticateUserMalformed(t *testing.T) {
+	srv, _ := newTestAPI(t)
+	do(t, "POST", srv.URL+"/users", userBody(`{"name":"alice","password":"s3cret"}`))
+	for _, body := range []string{
+		``, `{}`, `null`, `[]`, `{"username":"alice"}`, `{"username":"alice","password":""}`, `{"username":"alice","password":null}`,
+		`{"username":"alice","password":7}`, `{"password":"s3cret"}`, `{"username":"","password":"s3cret"}`,
+	} {
+		resp, got := do(t, "POST", srv.URL+"/authenticate_user", body)
+		if resp.StatusCode != 400 || strings.TrimSpace(got) != `{"error":["invalid user authentication request"]}` {
+			t.Errorf("body %q = %d %s, want 400 invalid user authentication request", body, resp.StatusCode, got)
+		}
+	}
+	if resp, _ := do(t, "POST", srv.URL+"/authenticate_user", `{"username":`); resp.StatusCode != 400 {
+		t.Errorf("truncated JSON = %d, want 400", resp.StatusCode)
 	}
 }
