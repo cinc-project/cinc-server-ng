@@ -42,20 +42,22 @@ const superuser = "pivotal"
 
 // setupEnv is what setup takes from its process, so that tests can replace it.
 type setupEnv struct {
-	stdin    io.Reader
-	sudoUser string               // who called sudo, or ""
-	chown    func(*os.File) error // gives a key file to that user
-	password func(prompt string) (string, error)
-	wait     time.Duration // for a server that is still starting
+	stdin     io.Reader
+	sudoUser  string               // who called sudo, or ""
+	keyOwners []int                // whose key files to trust, by user ID
+	chown     func(*os.File) error // gives a key file to that user
+	password  func(prompt string) (string, error)
+	wait      time.Duration // for a server that is still starting
 }
 
 func setupCommand(args []string, out io.Writer) error {
 	return runSetup(args, out, setupEnv{
-		stdin:    os.Stdin,
-		sudoUser: os.Getenv("SUDO_USER"),
-		chown:    chownToSudoUser,
-		password: promptPassword,
-		wait:     15 * time.Second,
+		stdin:     os.Stdin,
+		sudoUser:  os.Getenv("SUDO_USER"),
+		keyOwners: keyOwners(),
+		chown:     chownToSudoUser,
+		password:  promptPassword,
+		wait:      15 * time.Second,
 	})
 }
 
@@ -187,7 +189,7 @@ func (s *setup) apply(userFile, validatorFile, passwordFile string) error {
 
 	// The user's key is on disk before the user exists, so that it cannot be
 	// lost, and having it is how a later run knows the user is its own.
-	key, err := readPrivateKey(userFile)
+	key, err := s.readOwnKey(userFile)
 	haveKey := err == nil
 	switch {
 	case err != nil && !errors.Is(err, fs.ErrNotExist):
@@ -216,8 +218,10 @@ func (s *setup) apply(userFile, validatorFile, passwordFile string) error {
 			return fmt.Errorf("%w; it would hold the key of the new organization: move it away or choose another --key-dir", err)
 		}
 		defer func() {
+			fi, err := validator.Stat()
+			empty := err == nil && fi.Size() == 0
 			_ = validator.Close()
-			if fi, err := os.Stat(validatorFile); err == nil && fi.Size() == 0 {
+			if empty {
 				_ = os.Remove(validatorFile)
 			}
 		}()
@@ -229,6 +233,10 @@ func (s *setup) apply(userFile, validatorFile, passwordFile string) error {
 		if err := s.saveKey(userFile, auth.EncodePrivateKeyPEM(key)); err != nil {
 			return err
 		}
+	}
+
+	if haveKey && !userExists {
+		s.say("using the existing key %s for %s", userFile, s.user)
 	}
 
 	again := func(err error) error {
@@ -613,6 +621,24 @@ func readPrivateKey(path string) (*rsa.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parsePrivateKey(path, raw)
+}
+
+// readOwnKey reads a private key an earlier run may have written.
+func (s *setup) readOwnKey(path string) (*rsa.PrivateKey, error) {
+	f, err := openKeyFile(path, s.env.keyOwners)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 1<<16))
+	if err != nil {
+		return nil, err
+	}
+	return parsePrivateKey(path, raw)
+}
+
+func parsePrivateKey(path string, raw []byte) (*rsa.PrivateKey, error) {
 	key, err := auth.ParsePrivateKey(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%s is not a private key: %w", path, err)
@@ -631,4 +657,14 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// keyOwners are the users whose key files setup trusts: root, the one it runs
+// as, and the one who called sudo.
+func keyOwners() []int {
+	owners := []int{0, os.Geteuid()}
+	if uid, err := strconv.Atoi(os.Getenv("SUDO_UID")); err == nil && os.Geteuid() == 0 {
+		owners = append(owners, uid)
+	}
+	return owners
 }

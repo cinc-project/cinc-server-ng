@@ -53,10 +53,11 @@ func newSetupFixture(t *testing.T) *setupFixture {
 		t.Fatal(err)
 	}
 	f.env = setupEnv{
-		stdin:    strings.NewReader(""),
-		sudoUser: "ops",
-		chown:    func(*os.File) error { return nil },
-		password: func(string) (string, error) { f.prompts++; return "correct horse", nil },
+		stdin:     strings.NewReader(""),
+		sudoUser:  "ops",
+		keyOwners: []int{os.Getuid()},
+		chown:     func(*os.File) error { return nil },
+		password:  func(string) (string, error) { f.prompts++; return "correct horse", nil },
 	}
 	return f
 }
@@ -394,5 +395,116 @@ func TestSetupWaitsForAServerThatIsStarting(t *testing.T) {
 	f.cert, f.addr, f.env.wait = "", strings.TrimPrefix(proxy.URL, "http://"), 10*time.Second
 	if out, err := f.run(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// Whoever can write to the key directory could leave a key of their own there,
+// to have it become the new admin's.
+func TestSetupRefusesAPlantedKey(t *testing.T) {
+	plant := func(t *testing.T, path string, mode os.FileMode) {
+		t.Helper()
+		key, err := auth.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, auth.EncodePrivateKeyPEM(key), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, f *setupFixture, path string)
+		want    string
+	}{
+		"another owner": {func(t *testing.T, f *setupFixture, path string) {
+			plant(t, path, 0o600)
+			f.env.keyOwners = []int{os.Getuid() + 1}
+		}, "belongs to another user"},
+		"readable by others": {func(t *testing.T, f *setupFixture, path string) { plant(t, path, 0o644) }, "others"},
+		"writable by group":  {func(t *testing.T, f *setupFixture, path string) { plant(t, path, 0o620) }, "others"},
+		"symbolic link": {func(t *testing.T, f *setupFixture, path string) {
+			target := filepath.Join(t.TempDir(), "k.pem")
+			plant(t, target, 0o600)
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a regular file"},
+		"dangling link": {func(t *testing.T, f *setupFixture, path string) {
+			if err := os.Symlink(filepath.Join(t.TempDir(), "none"), path); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a regular file"},
+		"directory": {func(t *testing.T, f *setupFixture, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a regular file"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSetupFixture(t)
+			tc.prepare(t, f, filepath.Join(f.dir, "alice.pem"))
+			_, err := f.run()
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "--key-dir") {
+				t.Errorf("err = %v, want %q and what to do about it", err, tc.want)
+			}
+			pivotal, _ := auth.ParsePrivateKey(f.srv.AdminKey())
+			if code, _ := f.status("pivotal", pivotal, "GET", "/users/alice", ""); code != 404 {
+				t.Errorf("GET /users/alice = %d, want no such user", code)
+			}
+		})
+	}
+}
+
+// The same goes for the key that shows an existing user to be setup's own.
+func TestSetupRefusesAnUnsafeKeyOfAnExistingUser(t *testing.T) {
+	f := newSetupFixture(t)
+	if _, err := f.run(); err != nil {
+		t.Fatal(err)
+	}
+	f.env.keyOwners = []int{os.Getuid() + 1}
+	if _, err := f.run("--org", "other"); err == nil || !strings.Contains(err.Error(), "belongs to another user") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestSetupSaysWhenItReusesAKey(t *testing.T) {
+	f := newSetupFixture(t)
+	key, _ := auth.GenerateKey()
+	path := filepath.Join(f.dir, "alice.pem")
+	os.WriteFile(path, auth.EncodePrivateKeyPEM(key), 0o600)
+	out, err := f.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "existing key "+path) {
+		t.Errorf("output does not mention the reused key:\n%s", out)
+	}
+	if code, _ := f.status("alice", key, "GET", "/organizations/myorg/nodes", ""); code != 200 {
+		t.Errorf("alice with the reused key = %d", code)
+	}
+}
+
+// Neither key is written through a link or over a file.
+func TestSetupDoesNotWriteThroughALink(t *testing.T) {
+	f := newSetupFixture(t)
+	target := filepath.Join(t.TempDir(), "victim")
+	os.WriteFile(target, nil, 0o600)
+	os.Symlink(target, filepath.Join(f.dir, "myorg-validator.pem"))
+	if _, err := f.run(); err == nil || !strings.Contains(err.Error(), "myorg-validator.pem") {
+		t.Errorf("err = %v", err)
+	}
+	s := &setup{env: f.env}
+	link := filepath.Join(f.dir, "bob.pem")
+	os.Symlink(target, link)
+	if err := s.saveKey(link, []byte("key")); err == nil {
+		t.Error("saveKey followed a link")
+	}
+	if raw, err := os.ReadFile(target); err != nil || len(raw) != 0 {
+		t.Errorf("target = %q, %v", raw, err)
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Errorf("saveKey removed a file that is not its own: %v", err)
 	}
 }
