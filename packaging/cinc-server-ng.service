@@ -1,0 +1,56 @@
+[Unit]
+Description=cinc-server-ng, a Chef Infra Server API server
+Documentation=https://github.com/cinc-project/cinc-server-ng
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=cinc-server-ng
+Group=cinc-server-ng
+
+# The environment file overrides these.
+Environment=CINC_SERVER_NG_OPTS=
+Environment=CINC_SERVER_NG_STORAGE=sqlite
+Environment=CINC_SERVER_NG_DB=/var/lib/cinc-server-ng/cinc.db
+Environment=CINC_SERVER_NG_TLS_CERT=/etc/cinc-server-ng/tls/server.crt
+Environment=CINC_SERVER_NG_TLS_KEY=/etc/cinc-server-ng/tls/server.key
+EnvironmentFile=-/etc/cinc-server-ng/cinc-server-ng.env
+# "+" runs it as root, which owns the certificate directory.
+ExecStartPre=+/usr/lib/cinc-server-ng/ensure-tls-cert
+# No organizations at first: they are created with "knife org create". A flag
+# repeated in CINC_SERVER_NG_OPTS wins over the one here.
+ExecStart=/usr/bin/cinc-server-ng --addr :443 --orgs= --key-out /etc/cinc-server-ng/keys/pivotal.pem $CINC_SERVER_NG_OPTS
+# Reloads the TLS certificate and key.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+# The database.
+StateDirectory=cinc-server-ng
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/cinc-server-ng
+UMask=0077
+# The admin key, written by --key-out. The rest of /etc is read-only to it.
+ReadWritePaths=/etc/cinc-server-ng/keys
+
+# Allows port 443 without running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

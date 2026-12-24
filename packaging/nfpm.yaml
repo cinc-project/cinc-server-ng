@@ -1,0 +1,78 @@
+# Builds the .deb and .rpm packages. `make dist` runs it once per format and
+# architecture, setting PKG_VERSION, PKG_ARCH and PKG_BINARY.
+name: cinc-server-ng
+arch: ${PKG_ARCH}
+platform: linux
+version: ${PKG_VERSION}
+section: admin
+priority: optional
+maintainer: Cinc Project <https://github.com/cinc-project/cinc-server-ng>
+vendor: Cinc Project
+homepage: https://github.com/cinc-project/cinc-server-ng
+license: Apache-2.0
+description: |
+  Chef Infra Server API server in a single binary
+  A drop-in replacement for Chef Infra Server and chef-zero. It serves
+  unmodified chef-client, cinc-client and knife, and keeps its state in memory
+  or in a SQLite database. The package includes a systemd service, which is not
+  enabled or started on installation.
+
+contents:
+  - src: ${PKG_BINARY}
+    dst: /usr/bin/cinc-server-ng
+    expand: true
+    file_info:
+      mode: 0755
+  - src: packaging/cinc-server-ng.service
+    dst: /usr/lib/systemd/system/cinc-server-ng.service
+    file_info:
+      mode: 0644
+  - src: packaging/ensure-tls-cert.sh
+    dst: /usr/lib/cinc-server-ng/ensure-tls-cert
+    file_info:
+      mode: 0755
+  - dst: /etc/cinc-server-ng
+    type: dir
+    file_info:
+      mode: 0755
+  # Both hold private keys. postinstall.sh gives the first to the service user,
+  # which writes the admin key there, and the second to its group, to read.
+  - dst: /etc/cinc-server-ng/keys
+    type: dir
+    file_info:
+      mode: 0700
+  - dst: /etc/cinc-server-ng/tls
+    type: dir
+    file_info:
+      mode: 0750
+  # Root only: it may hold passwords. systemd reads it before dropping to the
+  # service user. An edited copy survives an upgrade.
+  - src: packaging/cinc-server-ng.env
+    dst: /etc/cinc-server-ng/cinc-server-ng.env
+    type: config|noreplace
+    file_info:
+      mode: 0600
+  - src: LICENSE
+    dst: /usr/share/doc/cinc-server-ng/copyright
+    file_info:
+      mode: 0644
+  - src: NOTICE
+    dst: /usr/share/doc/cinc-server-ng/NOTICE
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh
+  postremove: packaging/postremove.sh
+
+overrides:
+  deb:
+    depends:
+      - openssl
+      - passwd
+  rpm:
+    # By path: the package is shadow-utils on Red Hat and shadow on SUSE.
+    depends:
+      - /usr/sbin/useradd
+      - openssl
