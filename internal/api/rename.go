@@ -269,21 +269,15 @@ func renameInGroups(org *store.Org, refs refCandidates, kind, oldName, newName s
 }
 
 // renameRefs returns the documents of org that may name kind/oldName, from
-// the reference index. org is a transaction's handle; the index is read
-// through the store's handle on the same space.
+// the reference index. org is the transaction's handle: an index not built yet
+// is built through it, since a backend may have a single connection (SQLite's
+// in-memory one), which the transaction holds.
+//
+// An index outlives the transaction even if that rolls back, so a rename calls
+// this before it removes any ACL, group or membership row of org: the index
+// may list a document that does not name the object, never lack one that does.
 func (a *API) renameRefs(org *store.Org, kind, oldName string) (refCandidates, error) {
-	space := a.store.Global()
-	if org.Name() != "" {
-		o, ok, err := a.store.Org(org.Name())
-		if err != nil {
-			return refCandidates{}, err
-		}
-		if !ok {
-			return refCandidates{}, errors.New("organization " + org.Name() + " disappeared")
-		}
-		space = o
-	}
-	return a.refs.candidates(space, kind, oldName)
+	return a.refs.candidates(org, kind, oldName)
 }
 
 // renameInviter rewrites the inviter recorded on org's pending invitations

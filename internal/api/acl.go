@@ -85,9 +85,19 @@ func defaultACL() map[string]any {
 // validator holds nothing on it. Granted as creator, anyone with the validator
 // key could add a key to every client it registered and act as that node.
 func writeCreatorACL(org *store.Org, typ, name string, creator Actor) error {
-	acl, err := creationACL(org, typ)
+	w, err := creatorACL(org, typ, name, creator)
 	if err != nil {
 		return err
+	}
+	return org.Put(w.Collection, w.Key, w.Value)
+}
+
+// creatorACL is the write writeCreatorACL makes, for a caller that stores it
+// together with the object.
+func creatorACL(org *store.Org, typ, name string, creator Actor) (store.Write, error) {
+	acl, err := creationACL(org, typ)
+	if err != nil {
+		return store.Write{}, err
 	}
 	kind := "users"
 	if creator.IsClient {
@@ -96,7 +106,7 @@ func writeCreatorACL(org *store.Org, typ, name string, creator Actor) error {
 	validator := false
 	if typ == "clients" && creator.IsClient {
 		if validator, err = isValidatorClient(org, creator.Name); err != nil {
-			return err
+			return store.Write{}, err
 		}
 	}
 	if !validator {
@@ -108,7 +118,7 @@ func writeCreatorACL(org *store.Org, typ, name string, creator Actor) error {
 	if typ == "clients" {
 		grantAll(acl, "clients", name)
 	}
-	return org.Put("acls", aclKey(typ, name), mustEncode(acl))
+	return store.Write{Collection: "acls", Key: aclKey(typ, name), Value: mustEncode(acl)}, nil
 }
 
 // isValidatorClient reports whether name is a client of org that acts as a

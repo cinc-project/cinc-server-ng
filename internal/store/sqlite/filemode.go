@@ -23,11 +23,12 @@ var sidecarSuffixes = []string{"-wal", "-shm", "-journal"}
 // default is 0644 (less the umask). An existing database and its sidecars
 // have their group and other permission bits removed. Permissions are only
 // ever removed, never added. In-memory databases and "file:" URIs are left to
-// SQLite.
+// SQLite. Connection parameters after a "?" are not part of the file's name.
 func securePath(path string) error {
 	if isMemory(path) || strings.HasPrefix(path, "file:") {
 		return nil
 	}
+	path, _, _ = strings.Cut(path, "?")
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, dbFileMode)
 	if err != nil {
 		return fmt.Errorf("open database %s: %w", path, err)

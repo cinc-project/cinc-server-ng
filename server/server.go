@@ -267,25 +267,14 @@ func buildStore(opts Options) (*store.Store, error) {
 	}
 }
 
-// serverKeysColl is a private global collection holding the PEM-encoded bootstrap
-// private keys (admin and per-org validators). It is not exposed by any API route,
-// so a durable backend can keep stable credentials across restarts. Real Chef
-// Infra Server never stores private keys; cinc-server-ng is a test server that already
-// keeps secrets (e.g. passwords) in its store, and persisting these keys is what
-// makes a restarted SQLite-backed server keep working with existing clients.
-const serverKeysColl = "server_keys"
-
 // serverKeyAdmin is the server_keys key under which the admin private key lives.
 const serverKeyAdmin = "admin"
-
-// serverKeyValidator names the server_keys entry for an org's validator key.
-func serverKeyValidator(org string) string { return "validator:" + org }
 
 // loadServerKey reads a persisted bootstrap private key from the global
 // server_keys collection. It returns (key, fresh, err): fresh is true when no key
 // was stored yet, signalling the caller to generate and persist one.
 func loadServerKey(st *store.Store, name string) (key *rsa.PrivateKey, fresh bool, err error) {
-	raw, ok, err := st.Global().Get(serverKeysColl, name)
+	raw, ok, err := st.Global().Get(api.ServerKeysCollection, name)
 	if err != nil {
 		return nil, false, err
 	}
@@ -302,7 +291,7 @@ func loadServerKey(st *store.Store, name string) (key *rsa.PrivateKey, fresh boo
 // storeServerKey persists a bootstrap private key in the global server_keys
 // collection.
 func storeServerKey(st *store.Store, name string, key *rsa.PrivateKey) error {
-	return st.Global().Put(serverKeysColl, name, auth.EncodePrivateKeyPEM(key))
+	return st.Global().Put(api.ServerKeysCollection, name, auth.EncodePrivateKeyPEM(key))
 }
 
 // Server is a running (or ready-to-run) cinc-server-ng instance.
@@ -454,6 +443,14 @@ func upgradePasswords(st *store.Store) error {
 	return nil
 }
 
+// orgPlan is what New does with one configured org: create it with priv as its
+// validator key, or adopt it with the key stored for it, if any.
+type orgPlan struct {
+	name   string
+	priv   *rsa.PrivateKey
+	create bool
+}
+
 // New builds a Server: it creates the store, bootstraps the admin user and the
 // configured organizations, and wires the API behind the auth layer. It does
 // not begin listening; call Start for that.
@@ -498,14 +495,14 @@ func New(opts Options) (*Server, error) {
 	// restart on a populated store keeps stable credentials rather than
 	// regenerating them and invalidating existing clients. On the in-memory backend
 	// the store always starts empty, so this is identical to a clean bootstrap.
+	//
+	// Whether an org is created is decided by the org itself, not by its stored
+	// key: an org created over the API has none and is adopted as it is, and one
+	// deleted since (by a version that left its key behind) is created again
+	// with a new key.
 	adminPriv, adminFresh, err := loadServerKey(st, serverKeyAdmin)
 	if err != nil {
 		return nil, err
-	}
-	type orgPlan struct {
-		name   string
-		priv   *rsa.PrivateKey
-		create bool
 	}
 	plans := make([]orgPlan, len(opts.Orgs))
 	nGen := 0
@@ -513,13 +510,17 @@ func New(opts Options) (*Server, error) {
 		nGen++
 	}
 	for i, name := range opts.Orgs {
-		priv, fresh, err := loadServerKey(st, serverKeyValidator(name))
+		_, exists, err := st.Org(name)
 		if err != nil {
 			return nil, err
 		}
-		plans[i] = orgPlan{name: name, priv: priv, create: fresh}
-		if fresh {
+		plans[i] = orgPlan{name: name, create: !exists}
+		if !exists {
 			nGen++
+			continue
+		}
+		if plans[i].priv, _, err = loadServerKey(st, api.ValidatorKeyName(name)); err != nil {
+			return nil, err
 		}
 	}
 
@@ -573,18 +574,17 @@ func New(opts Options) (*Server, error) {
 	validatorKeys := make(map[string][]byte, len(opts.Orgs))
 	for _, p := range plans {
 		if !p.create {
-			// Org was bootstrapped on a prior run; reuse its stored validator key.
-			validatorKeys[p.name] = auth.EncodePrivateKeyPEM(p.priv)
+			// The org exists: reuse its stored validator key, if it has one.
+			if p.priv != nil {
+				validatorKeys[p.name] = auth.EncodePrivateKeyPEM(p.priv)
+			}
 			continue
 		}
-		validator, err := api.CreateOrganizationWithKey(st, p.name, p.name, p.priv)
+		validator, err := api.BootstrapOrganization(st, p.name, p.priv)
 		if err != nil {
 			return nil, fmt.Errorf("create org %q: %w", p.name, err)
 		}
 		validatorKeys[p.name] = validator
-		if err := storeServerKey(st, serverKeyValidator(p.name), p.priv); err != nil {
-			return nil, err
-		}
 	}
 
 	// Orgs a durable store already held may have been created by an older
@@ -694,6 +694,9 @@ func New(opts Options) (*Server, error) {
 		certs:         certs,
 
 		bootstrapWarning: bootstrapWarning,
+	}
+	if err := s.dropRetiredValidatorKeys(plans); err != nil {
+		return nil, err
 	}
 	apiInstance := api.New(st,
 		api.WithACLEnforcement(opts.EnforceACL),
@@ -860,16 +863,48 @@ func (s *Server) AdminKey() []byte { return s.adminKey }
 // unexpired keys, so that it authenticates as the admin (and, with no WebUIKey
 // configured, signs web-UI requests).
 func (s *Server) AdminKeyCurrent() bool {
-	pubs, _, _, ok, err := s.parseActorRecord(s.store.Global(), "users", s.opts.AdminName)
+	held, err := s.holdsKey(s.store.Global(), "users", s.opts.AdminName, s.adminPub)
+	return err == nil && held
+}
+
+// holdsKey reports whether pub is one of the named actor's unexpired keys.
+func (s *Server) holdsKey(org *store.Org, collection, name string, pub *rsa.PublicKey) (bool, error) {
+	pubs, _, _, ok, err := s.parseActorRecord(org, collection, name)
 	if err != nil || !ok {
-		return false
+		return false, err
 	}
-	for _, pub := range pubs {
-		if pub.Equal(s.adminPub) {
-			return true
+	for _, p := range pubs {
+		if p.Equal(pub) {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+// dropRetiredValidatorKeys forgets, for each planned org that existed before
+// this startup, a stored validator key its validator no longer holds: one
+// rotated away, or one of an org since deleted and created again over the API
+// by a version that did not delete the key with the org.
+func (s *Server) dropRetiredValidatorKeys(plans []orgPlan) error {
+	for _, p := range plans {
+		if p.create || p.priv == nil {
+			continue
+		}
+		org, ok, err := s.store.Org(p.name)
+		if err != nil {
+			return err
+		}
+		held := false
+		if ok {
+			if held, err = s.holdsKey(org, "clients", p.name+"-validator", &p.priv.PublicKey); err != nil {
+				return err
+			}
+		}
+		if !held {
+			delete(s.validatorKeys, p.name)
+		}
+	}
+	return nil
 }
 
 // AdminName returns the bootstrap admin user name.
@@ -881,7 +916,8 @@ func (s *Server) AdminName() string { return s.opts.AdminName }
 func (s *Server) BootstrapWarning() string { return s.bootstrapWarning }
 
 // ValidatorKey returns the PEM-encoded private key for an organization's
-// "<org>-validator" client, or nil if the org was not created at bootstrap.
+// "<org>-validator" client. It is nil if the server did not create the org at
+// a bootstrap, or if the validator no longer held the key when it started.
 // This is the key chef-client uses to register new nodes.
 func (s *Server) ValidatorKey(org string) []byte { return s.validatorKeys[org] }
 

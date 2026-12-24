@@ -293,8 +293,10 @@ to this version have no recorded creation time.
 **Restarts.** A SQLite-backed server is safe to stop and restart on the same
 database: it reloads existing organizations and data instead of recreating them,
 and the bootstrap admin/validator keys are persisted so the key written by
-`--key-out` keeps authenticating after a restart. (The in-memory backend always
-starts fresh.)
+`--key-out` keeps authenticating after a restart. `--orgs` names the
+organizations that should exist: one created over the API is adopted as it is,
+and one deleted over the API is created again, empty, if it is still listed.
+(The in-memory backend always starts fresh.)
 
 **Backups** are delegated to the backend; cinc-server-ng ships no backup subsystem.
 For SQLite, any of these gives a consistent copy:

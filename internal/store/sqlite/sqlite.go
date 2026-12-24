@@ -260,9 +260,9 @@ func (c *coalescer) txView(tx *sql.Tx) *Backend {
 	return &Backend{db: c.b.db, rdb: c.b.rdb, q: tx, rq: tx}
 }
 
-// runBatch applies every job in one transaction and commits once. ErrConflict
-// and ErrOrgNotFound are normal write results (the row's statement succeeded as
-// a no-op), so they do not abort the batch. Any other apply error, or a commit
+// runBatch applies every job in one transaction and commits once. ErrConflict,
+// ErrNotFound and ErrOrgNotFound are normal write results (the row's statement
+// succeeded as a no-op; see noOp), so they do not abort the batch. Any other apply error, or a commit
 // failure, drops the whole batch to isolated single-job retries so one bad write cannot fail its
 // innocent neighbors and each job still gets its true result.
 func (c *coalescer) runBatch(batch []*writeJob) {
@@ -286,7 +286,7 @@ func (c *coalescer) runBatch(batch []*writeJob) {
 		return
 	}
 	for i, j := range batch {
-		j.done <- results[i] // nil or ErrConflict, now committed
+		j.done <- results[i] // nil or a no-op's error, now committed
 	}
 }
 
@@ -316,9 +316,11 @@ func (c *coalescer) runIsolated(batch []*writeJob) {
 }
 
 // noOp reports whether err is a write result whose statement changed nothing
-// and succeeded: a Create that found the key, or a write into a missing org.
+// and succeeded: a Create that found the key, an Update that did not, or a write
+// into a missing org.
 func noOp(err error) bool {
-	return errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrOrgNotFound)
+	return errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) ||
+		errors.Is(err, store.ErrOrgNotFound)
 }
 
 // fail reports err to every job in batch (used when a batch transaction cannot
@@ -354,7 +356,9 @@ const (
 	sqlObjUpdate  = `UPDATE objects SET body=?, updated_at=?, updated_by=? WHERE org=? AND collection=? AND key=?`
 	sqlObjMeta    = `SELECT created_at, updated_at, updated_by FROM objects WHERE org=? AND collection=? AND key=?`
 	sqlObjSetMeta = `UPDATE objects SET created_at=?, updated_at=?, updated_by=? WHERE org=? AND collection=? AND key=?`
-	sqlObjDelete  = `DELETE FROM objects WHERE org=? AND collection=? AND key=?`
+	// One statement, so of several deletes racing for a row exactly one gets
+	// its body back.
+	sqlObjDelete = `DELETE FROM objects WHERE org=? AND collection=? AND key=? RETURNING body`
 
 	sqlHasOrg     = `SELECT 1 FROM orgs WHERE name=?`
 	sqlBlobGet    = `SELECT content FROM blobs WHERE org=? AND checksum=?`
@@ -579,6 +583,26 @@ func (b *Backend) Create(org, coll, key string, val []byte, st store.Stamp) erro
 	})
 }
 
+// CreateAll is one job for the coalescer, so with group commit it costs a
+// batch no more commits than a single write does. The create comes first: a
+// conflict (or a missing org) is found before anything is stored, as a batch
+// needs of a job it does not roll back for (see noOp).
+func (b *Backend) CreateAll(org string, writes []store.Write, st store.Stamp) error {
+	return b.coalesce(func(tb *Backend) error {
+		return tb.atomically(func(tb *Backend) error {
+			if err := tb.Create(org, writes[0].Collection, writes[0].Key, writes[0].Value, st); err != nil {
+				return err
+			}
+			for _, w := range writes[1:] {
+				if err := tb.Put(org, w.Collection, w.Key, w.Value, st); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+}
+
 func (b *Backend) Update(org, coll, key string, val []byte, st store.Stamp) error {
 	at, by := nanos(st.At), text(st.By)
 	return b.coalesce(func(tb *Backend) error {
@@ -664,15 +688,22 @@ func (b *Backend) Delete(org, coll, key string) ([]byte, bool, error) {
 	var old []byte
 	var existed bool
 	err := b.coalesce(func(tb *Backend) error {
-		o, ok, err := tb.Get(org, coll, key)
-		if err != nil || !ok {
-			old, existed = nil, false
+		old, existed = nil, false
+		var body []byte
+		var err error
+		if tb.stObjDelete != nil {
+			err = tb.stObjDelete.QueryRow(org, coll, key).Scan(&body)
+		} else {
+			// The write connection, or the transaction's.
+			err = tb.q.QueryRow(sqlObjDelete, org, coll, key).Scan(&body)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		if _, err := tb.exec(tb.stObjDelete, sqlObjDelete, org, coll, key); err != nil {
-			return err
-		}
-		old, existed = o, true
+		old, existed = body, true
 		return nil
 	})
 	return old, existed, err

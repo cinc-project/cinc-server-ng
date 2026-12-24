@@ -66,14 +66,37 @@ func CreateOrganization(st *store.Store, name, fullName string) ([]byte, error) 
 // bootstrap generate all of its keys in parallel (the slow part) and then seed
 // the store serially. This helper is shared by the POST handler and bootstrap.
 func CreateOrganizationWithKey(st *store.Store, name, fullName string, key *rsa.PrivateKey) ([]byte, error) {
-	return createOrganization(st, name, fullName, key, "", "")
+	return createOrganization(st, name, fullName, key, "", "", false)
+}
+
+// ServerKeysCollection is a private global collection holding the PEM-encoded
+// private keys the server bootstrapped (the admin's and, under
+// ValidatorKeyName, each configured org's validator's). It is not exposed by
+// any API route, so a durable backend can keep stable credentials across
+// restarts. Real Chef Infra Server never stores private keys; cinc-server-ng
+// is a test server that already keeps secrets (e.g. passwords) in its store,
+// and persisting these keys is what makes a restarted SQLite-backed server
+// keep working with existing clients.
+const ServerKeysCollection = "server_keys"
+
+// ValidatorKeyName names the ServerKeysCollection entry for org's validator
+// key. It is stored with the org (BootstrapOrganization) and deleted with it.
+func ValidatorKeyName(org string) string { return "validator:" + org }
+
+// BootstrapOrganization is CreateOrganizationWithKey for an org the server is
+// configured with: the validator's private key is also kept in the store (see
+// ServerKeysCollection), in the transaction that creates the org, so that
+// neither is ever there without the other.
+func BootstrapOrganization(st *store.Store, name string, key *rsa.PrivateKey) ([]byte, error) {
+	return createOrganization(st, name, name, key, "", "", true)
 }
 
 // createOrganization is CreateOrganizationWithKey, recording actor (see
 // store.Meta) as the one who created the org and everything provisioned with it.
 // A non-empty member names a global user who joins the org, and its users and
-// admins groups, in the same transaction (see joinOrgAsAdmin).
-func createOrganization(st *store.Store, name, fullName string, key *rsa.PrivateKey, actor, member string) ([]byte, error) {
+// admins groups, in the same transaction (see joinOrgAsAdmin). keepKey stores
+// the validator's private key, as BootstrapOrganization says.
+func createOrganization(st *store.Store, name, fullName string, key *rsa.PrivateKey, actor, member string, keepKey bool) ([]byte, error) {
 	guid, err := randomGUID()
 	if err != nil {
 		return nil, err
@@ -92,6 +115,7 @@ func createOrganization(st *store.Store, name, fullName string, key *rsa.Private
 	// create), each default group and the organization fall back to erchef's
 	// org policy (fallbackACL) and need no stored row.
 	clientsACL := validatorClientsACL(validator)
+	privPEM := auth.EncodePrivateKeyPEM(key)
 
 	// Provision the org atomically: a failure partway through (more likely on a
 	// durable backend) must not leave a half-created organization behind.
@@ -113,6 +137,11 @@ func createOrganization(st *store.Store, name, fullName string, key *rsa.Private
 		if err := org.Put("acls", aclKey("containers", "clients"), mustEncode(clientsACL)); err != nil {
 			return err
 		}
+		if keepKey {
+			if err := tx.Global().Put(ServerKeysCollection, ValidatorKeyName(name), privPEM); err != nil {
+				return err
+			}
+		}
 		if member != "" {
 			return joinOrgAsAdmin(org, member)
 		}
@@ -121,7 +150,7 @@ func createOrganization(st *store.Store, name, fullName string, key *rsa.Private
 		return nil, err
 	}
 
-	return auth.EncodePrivateKeyPEM(key), nil
+	return privPEM, nil
 }
 
 func randomGUID() (string, error) {
@@ -196,7 +225,7 @@ func (a *API) createOrganization(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	priv, err := createOrganization(a.store, name, fullName, key, actorID(r), member)
+	priv, err := createOrganization(a.store, name, fullName, key, actorID(r), member, false)
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "Organization already exists")
 		return
@@ -284,18 +313,32 @@ func (a *API) deleteOrganization(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find org "+name)
 		return
 	}
-	raw, ok, err := a.store.Global().Delete(orgsColl, name)
+	var raw []byte
+	var hadMeta, existed bool
+	// The metadata, the contents and the stored validator key go together: a
+	// delete that fails partway must leave an org that can be deleted again.
+	// Exclusive, so a concurrent PUT of the org cannot make it fail.
+	err := a.store.TxExclusive(func(tx *store.Store) (err error) {
+		if raw, hadMeta, err = tx.Global().Delete(orgsColl, name); err != nil {
+			return err
+		}
+		if _, _, err = tx.Global().Delete(ServerKeysCollection, ValidatorKeyName(name)); err != nil {
+			return err
+		}
+		existed, err = tx.DeleteOrg(name)
+		return err
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !ok {
+	if !hadMeta && !existed {
 		writeError(w, http.StatusNotFound, "Cannot find org "+name)
 		return
 	}
-	if _, err := a.store.DeleteOrg(name); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	if !hadMeta {
+		// What a delete that failed partway left in an earlier version.
+		raw = mustEncode(map[string]any{"name": name, "full_name": name})
 	}
 	writeRaw(w, http.StatusOK, raw)
 }

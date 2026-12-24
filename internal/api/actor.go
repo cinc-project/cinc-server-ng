@@ -199,9 +199,18 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		// The actor's ACL and, for a client, its group row are stored with
+		// it: were one missing, the name would be taken by a client that can
+		// do nothing, whose private key was never returned.
+		with, err := a.actorGrants(r, org, segment, name, obj["validator"] == true)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		actor := store.Write{Collection: segment, Key: name, Value: raw}
 		if password == nil && segment != "users" && len(leftoverKeys) == 0 {
-			// The common case (every client registration): a single write.
-			err = org.Create(segment, name, raw)
+			// The common case (every client registration).
+			err = org.CreateWith(actor, with...)
 		} else {
 			// A user's password is stored, and leftover keys dropped, in the
 			// create's transaction: a create refused because the actor exists
@@ -214,7 +223,7 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				if err := scoped.As(actorID(r)).Create(segment, name, raw); err != nil {
+				if err := scoped.As(actorID(r)).CreateWith(actor, with...); err != nil {
 					return err
 				}
 				if err := deleteActorKeys(scoped, segment, name); err != nil {
@@ -237,23 +246,31 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if err := a.grantCreator(r, org, segment, name); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		// Under enforcement, a regular client joins the org's "clients" group (as
-		// Chef does), so it can register and manage its own node. Validators stay
-		// outside the group — they may only create clients.
-		if a.enforceACL && segment == "clients" {
-			if isValidator, _ := obj["validator"].(bool); !isValidator {
-				if err := addClientToOrgGroup(org, "clients", name); err != nil {
-					writeError(w, http.StatusInternalServerError, err.Error())
-					return
-				}
-			}
-		}
 		writeJSON(w, http.StatusCreated, resp)
 	}
+}
+
+// actorGrants returns what is stored with a new actor under enforcement: its
+// ACL, as grantCreator writes it for other objects, and, for a client, its row
+// in the org's "clients" group, which it joins (as Chef does) so it can
+// register and manage its own node. Validators stay outside the group: they
+// may only create clients.
+func (a *API) actorGrants(r *http.Request, org *store.Org, segment, name string, validator bool) ([]store.Write, error) {
+	if !a.enforceACL {
+		return nil, nil
+	}
+	var out []store.Write
+	if creator, ok := actorFromContext(r.Context()); ok {
+		acl, err := creatorACL(org, segment, name, creator)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, acl)
+	}
+	if segment == "clients" && !validator {
+		out = append(out, memberRow("clients", memberClients, name))
+	}
+	return out, nil
 }
 
 // erchef's messages for chef_key_base:validate_public_key_fields, as

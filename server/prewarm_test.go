@@ -1,6 +1,43 @@
 package server
 
-import "testing"
+import (
+	"net"
+	"net/http"
+	"net/url"
+	"testing"
+	"time"
+)
+
+// The pre-warm talks to the server's own listener. A proxy configured for the
+// process's other traffic must not be asked to carry it, and nothing it talks
+// to may hold up startup for long.
+func TestPrewarmClientIsDirectAndBounded(t *testing.T) {
+	s := startServer(t, Options{Orgs: []string{"acme"}})
+	client := s.prewarmClient()
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want its own *http.Transport", client.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Error("pre-warm transport honours a proxy")
+	}
+
+	// A listener that accepts and never answers.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	u := url.URL{Scheme: "http", Host: ln.Addr().String()}
+	s.url = u.String()
+	start := time.Now()
+	if n := s.prewarm(); n != 0 {
+		t.Errorf("%d warm-up requests completed against a silent listener", n)
+	}
+	if d := time.Since(start); d > 2*prewarmTimeout {
+		t.Errorf("pre-warm took %v against a silent listener, want about %v", d, prewarmTimeout)
+	}
+}
 
 // TestNewDoesNotPersistPrewarmState ensures the startup pre-warm only issues
 // read-only or validation-failing requests: a freshly built server must contain

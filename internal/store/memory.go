@@ -116,6 +116,21 @@ func (m *memoryBackend) Create(org, coll, key string, val []byte, st Stamp) erro
 	return nil
 }
 
+func (m *memoryBackend) CreateAll(org string, writes []Write, st Stamp) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.exists(org) {
+		return ErrOrgNotFound
+	}
+	if _, ok := m.data[org][writes[0].Collection][writes[0].Key]; ok {
+		return ErrConflict
+	}
+	for _, w := range writes {
+		m.set(org, w.Collection, w.Key, w.Value, st)
+	}
+	return nil
+}
+
 func (m *memoryBackend) Update(org, coll, key string, val []byte, st Stamp) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
