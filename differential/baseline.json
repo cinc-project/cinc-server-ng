@@ -1,11 +1,5 @@
 [
   {
-    "step": "bad search query",
-    "field": "error[0]",
-    "reference": "invalid search query: '[unclosed'",
-    "candidate": "invalid search query: search: unterminated range"
-  },
-  {
     "step": "client default key",
     "field": "(body){members}",
     "reference": "name,public_key,expiration_date",

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"runtime"
 	"sort"
 	"strconv"
@@ -440,6 +441,32 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	// The parameters are judged before the index is looked up, in this order,
+	// as erchef's validate_request does.
+	params := r.URL.Query()
+	qStr := "*:*"
+	if params.Has("q") {
+		qStr = params.Get("q")
+	}
+	query, err := search.Parse(qStr)
+	if errors.Is(err, search.ErrLimit) {
+		// Not echoed, since it may be very long, and erchef has no such limits.
+		writeError(w, http.StatusBadRequest, "invalid search query: "+err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid search query: '"+qStr+"'")
+		return
+	}
+	start, ok := searchParam(w, params, "start", 0)
+	if !ok {
+		return
+	}
+	rows, ok := searchParam(w, params, "rows", defaultSearchRows)
+	if !ok {
+		return
+	}
+
 	indexName := r.PathValue("index")
 	idx, ok, err := a.resolveIndex(r, org, indexName)
 	if err != nil {
@@ -448,16 +475,6 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		writeError(w, http.StatusNotFound, "I don't know how to search for "+indexName+" data objects.")
-		return
-	}
-
-	qStr := r.URL.Query().Get("q")
-	if qStr == "" {
-		qStr = "*:*"
-	}
-	query, err := search.Parse(qStr)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid search query: "+err.Error())
 		return
 	}
 
@@ -502,13 +519,11 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	start := queryInt(r, "start", 0)
-	rows := queryInt(r, "rows", defaultSearchRows)
 	total := len(matches)
 	// Clamp the window without ever computing start+rows directly: both are
 	// caller-supplied and can be near math.MaxInt, so the sum can overflow to a
 	// negative value and produce an invalid (low > high) slice. rows is
-	// non-negative (queryInt rejects negatives), so comparing it against the
+	// non-negative (searchParam rejects negatives), so comparing it against the
 	// remaining row count is overflow-safe.
 	lo := clamp(start, 0, total)
 	hi := total
@@ -607,13 +622,20 @@ func traversePath(doc map[string]any, path []string) any {
 	return cur
 }
 
-func queryInt(r *http.Request, key string, def int) int {
-	if v := r.URL.Query().Get(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			return n
-		}
+// searchParam reads start or rows, or answers 400 and returns false when it is
+// not a non-negative integer (chef_index_query:decode). One too large for an int
+// is read as the largest, which is past the end of any result just the same.
+func searchParam(w http.ResponseWriter, params url.Values, key string, def int) (int, bool) {
+	if !params.Has(key) {
+		return def, true
 	}
-	return def
+	v := params.Get(key)
+	n, err := strconv.Atoi(v)
+	if n < 0 || (err != nil && !errors.Is(err, strconv.ErrRange)) {
+		writeError(w, http.StatusBadRequest, "invalid '"+key+"' value: '"+v+"'")
+		return 0, false
+	}
+	return n, true
 }
 
 func clamp(v, lo, hi int) int {

@@ -1,7 +1,9 @@
 package search
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -23,7 +25,7 @@ type Query interface {
 // and per-field grouping (field:(a OR b)) are not supported.
 func Parse(s string) (Query, error) {
 	if len(s) > maxQueryLength {
-		return nil, fmt.Errorf("search: query is longer than %d bytes", maxQueryLength)
+		return nil, fmt.Errorf("%w: query is longer than %d bytes", ErrLimit, maxQueryLength)
 	}
 	toks, err := lex(s)
 	if err != nil {
@@ -71,6 +73,10 @@ const (
 	// have sent a longer one.
 	maxWildcardLength = 8 << 10
 )
+
+// ErrLimit is wrapped by the error for a query refused for its size rather than
+// its syntax.
+var ErrLimit = errors.New("search")
 
 // --- AST ------------------------------------------------------------------
 
@@ -150,9 +156,24 @@ func (q existsQ) Matches(f map[string][]string) bool {
 // rangeQ matches values within [lo, hi]; lo/hi may be "*" for open bounds.
 type rangeQ struct {
 	field        string
-	lo, hi       string
+	lo, hi       bound
 	incLo, incHi bool
 }
+
+// bound is one end of a range, with its value as a number when it is one, read
+// once rather than for every value compared with it.
+type bound struct {
+	text  string
+	num   float64
+	isNum bool
+}
+
+func newBound(text string) bound {
+	n, ok := parseFloat(text)
+	return bound{text, n, ok}
+}
+
+func (b bound) open() bool { return b.text == "*" }
 
 func (q rangeQ) Matches(f map[string][]string) bool {
 	for _, v := range f[q.field] {
@@ -164,32 +185,32 @@ func (q rangeQ) Matches(f map[string][]string) bool {
 }
 
 func (q rangeQ) inRange(v string) bool {
-	vn, vok := parseFloat(v)
-	lon, lok := parseFloat(q.lo)
-	hin, hok := parseFloat(q.hi)
-	numeric := vok && (q.lo == "*" || lok) && (q.hi == "*" || hok)
-	if numeric {
-		if q.lo != "*" && (vn < lon || (!q.incLo && vn == lon)) {
-			return false
+	if (q.lo.open() || q.lo.isNum) && (q.hi.open() || q.hi.isNum) {
+		if n, ok := parseFloat(v); ok {
+			if !q.lo.open() && (n < q.lo.num || (!q.incLo && n == q.lo.num)) {
+				return false
+			}
+			if !q.hi.open() && (n > q.hi.num || (!q.incHi && n == q.hi.num)) {
+				return false
+			}
+			return true
 		}
-		if q.hi != "*" && (vn > hin || (!q.incHi && vn == hin)) {
-			return false
-		}
-		return true
 	}
 	// Lexical comparison.
-	if q.lo != "*" && (v < q.lo || (!q.incLo && v == q.lo)) {
+	if !q.lo.open() && (v < q.lo.text || (!q.incLo && v == q.lo.text)) {
 		return false
 	}
-	if q.hi != "*" && (v > q.hi || (!q.incHi && v == q.hi)) {
+	if !q.hi.open() && (v > q.hi.text || (!q.incHi && v == q.hi.text)) {
 		return false
 	}
 	return true
 }
 
+// parseFloat reads a finite number. ParseFloat also reads "nan", "inf" and
+// "infinity", which in a document or a query are text.
 func parseFloat(s string) (float64, bool) {
 	f, err := strconv.ParseFloat(s, 64)
-	return f, err == nil
+	return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
 // buildTerm constructs the right leaf query for a field:value pair, recognizing
@@ -210,7 +231,7 @@ func buildTerm(field, value, glob string, phrase bool) (Query, error) {
 	t := termQ{field: field, value: value, phrase: phrase}
 	if !phrase && hasWildcard(glob) {
 		if len(glob) > maxWildcardLength {
-			return nil, fmt.Errorf("search: wildcard is longer than %d bytes", maxWildcardLength)
+			return nil, fmt.Errorf("%w: wildcard is longer than %d bytes", ErrLimit, maxWildcardLength)
 		}
 		t.glob = compileGlob(glob)
 	}
@@ -414,7 +435,7 @@ type parser struct {
 func (p *parser) enter() error {
 	p.depth++
 	if p.depth > maxQueryDepth {
-		return fmt.Errorf("search: query nests more than %d levels deep", maxQueryDepth)
+		return fmt.Errorf("%w: query nests more than %d levels deep", ErrLimit, maxQueryDepth)
 	}
 	return nil
 }
@@ -423,7 +444,7 @@ func (p *parser) enter() error {
 func (p *parser) clause() error {
 	p.clauses++
 	if p.clauses > maxQueryClauses {
-		return fmt.Errorf("search: query has more than %d clauses", maxQueryClauses)
+		return fmt.Errorf("%w: query has more than %d clauses", ErrLimit, maxQueryClauses)
 	}
 	return nil
 }
@@ -550,7 +571,7 @@ func (p *parser) parseClause() (Query, error) {
 		case tPhrase:
 			q, err = buildTerm(field, v.text, v.glob, true)
 		case tRange:
-			q = rangeQ{field: strings.ToLower(field), lo: v.lo, hi: v.hi, incLo: v.incLo, incHi: v.incHi}
+			q = rangeQ{field: strings.ToLower(field), lo: newBound(v.lo), hi: newBound(v.hi), incLo: v.incLo, incHi: v.incHi}
 		default:
 			return nil, fmt.Errorf("search: expected value after ':'")
 		}

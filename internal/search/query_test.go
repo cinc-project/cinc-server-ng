@@ -232,3 +232,34 @@ func TestPhraseEscapes(t *testing.T) {
 		}
 	}
 }
+
+// "nan" and "inf" are text, not numbers: compared as numbers, NaN is within
+// every range, and an infinity within every open one.
+func TestRangeTreatsOnlyFiniteNumbersAsNumbers(t *testing.T) {
+	cases := []struct {
+		query, value string
+		want         bool
+	}{
+		{"v:[1 TO 5]", "nan", false},
+		{"v:[5 TO *]", "nan", true}, // as text, "nan" is after "5"
+		{"v:[* TO 5]", "inf", false},
+		{"v:[* TO 5]", "-inf", true}, // as text, "-" is before "5"
+		{"v:[nan TO nan]", "3", false},
+		{"v:[a TO nan]", "3", false},
+		{"v:[a TO inf]", "b", true},
+		{"v:[inf TO *]", "infinity", true},
+		{"v:[2 TO 10]", "3", true}, // numbers still compare as numbers
+		{"v:{2 TO 10}", "10", false},
+		{"v:[2 TO 1e999]", "3", false}, // out of range, so text
+	}
+	for _, c := range cases {
+		q, err := Parse(c.query)
+		if err != nil {
+			t.Errorf("Parse(%q): %v", c.query, err)
+			continue
+		}
+		if got := q.Matches(map[string][]string{"v": {c.value}}); got != c.want {
+			t.Errorf("%s against %q = %v, want %v", c.query, c.value, got, c.want)
+		}
+	}
+}
