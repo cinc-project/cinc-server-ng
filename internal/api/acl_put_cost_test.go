@@ -91,6 +91,7 @@ func TestACLPutResolvesLongListsOfRealNames(t *testing.T) {
 	base := srv.URL + "/organizations/acme"
 	do(t, "POST", base+"/nodes", `{"name":"web01"}`)
 	do(t, "POST", srv.URL+"/users", userBody(`{"name":"alice"}`))
+	do(t, "POST", base+"/users", `{"username":"alice"}`)
 	var clients, groups []string
 	for i := range 80 {
 		c, g := fmt.Sprintf("client%02d", i), fmt.Sprintf("group%02d", i)

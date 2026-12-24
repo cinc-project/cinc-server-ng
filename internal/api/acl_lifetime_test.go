@@ -107,6 +107,7 @@ func TestDeletingAnObjectDeletesItsACL(t *testing.T) {
 			}
 			// Give the object a distinguishable ACL, as `knife acl` would.
 			do(t, "POST", srv.URL+"/users", userBody(`{"name":"mallory"}`))
+			do(t, "POST", srv.URL+"/organizations/acme/users", `{"username":"mallory"}`)
 			if resp, body := do(t, "PUT", srv.URL+c.aclPath,
 				`{"read":{"actors":["mallory"],"groups":[]}}`); resp.StatusCode >= 300 {
 				t.Fatalf("put acl = %d: %s", resp.StatusCode, body)
@@ -161,6 +162,7 @@ func TestCookbookACLSurvivesWhileAVersionRemains(t *testing.T) {
 		}
 	}
 	do(t, "POST", srv.URL+"/users", userBody(`{"name":"alice"}`))
+	do(t, "POST", srv.URL+"/organizations/acme/users", `{"username":"alice"}`)
 	if resp, body := do(t, "PUT", srv.URL+"/organizations/acme/cookbooks/apache/_acl/read",
 		`{"read":{"actors":["alice"],"groups":[]}}`); resp.StatusCode >= 300 {
 		t.Fatalf("put acl = %d: %s", resp.StatusCode, body)

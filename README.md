@@ -116,7 +116,13 @@ every create in the org is checked against; containers created with
 `POST /containers` delete as before. Also unlike Chef Infra Server, the search
 index list (`GET /organizations/<org>/search`) names the org's data bags only
 to an actor that may list them with `GET /data` (read on the `data`
-container). Objects loaded from a chef-repo or state directory, or
+container). Reading keys through an org (`GET .../clients/<name>/keys` and
+`GET .../users/<name>/keys`, with or without a key name) takes membership of
+the org's `public_key_read_access` group, not read on the client or user, as in
+erchef: the group nests `users` and `clients`, so by default anyone in the org
+may. An org from before 0.16.0 is given the group once, at startup. Listing an
+org's members and invitations takes read on the org, which the `users` group
+holds by default. Objects loaded from a chef-repo or state directory, or
 stored by an older version without such an ACL, are given it at startup. A user
 who is not a member of the org (never invited, or removed from it) is refused
 every request under `/organizations/<org>` with `403`, whatever ACLs or groups
@@ -129,7 +135,7 @@ containers, …), the org's own ACL (`/organizations/<org>/organizations/_acl`,
 erchef's path), and the global actor endpoints: the
 `/users` collection is superuser-only (a user may still read or update its own
 record), and `/users/<name>/_acl` is governed by the grant permission on that
-user. Listing every organization (`GET /organizations`) is for the superuser,
+user, which every user holds on itself. Listing every organization (`GET /organizations`) is for the superuser,
 as on Chef (and for server-admins, below); any other user lists its own with
 `GET /users/<name>/organizations`. The bootstrap admin is a superuser and bypasses ACLs, mirroring Chef's
 `pivotal`.
@@ -158,6 +164,9 @@ as on Chef Infra Server (a node's hostname often matches a username). They are
 separate actors: a request authenticates as whichever one's key verifies, a
 grant to one never applies to the other, and a merged-form `PUT` naming a client
 that is also a member user is refused with `422` until the split form says which.
+A merged-form `PUT` may name only the org's clients, the users who belong to the
+org and the superuser; the split form's `users` may name any user on the server,
+which grants nothing until that user joins the org.
 ACLs stored by older versions are converted to this typed form at startup.
 A `PUT` whose body names a client, user or group other than its path renames
 it, answering `201` with a `Location` (`409` if the name is taken), as erchef

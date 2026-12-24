@@ -27,12 +27,12 @@ func (a *API) registerAssociationRoutes(mux *recordingMux) {
 // orgViewAllowed reports whether the request's actor may view this org's
 // membership. With no actor (auth disabled / API-layer) everything is allowed;
 // the bootstrap superuser always may; otherwise the actor must currently be a
-// member of the org. Under ACL enforcement the org membership gate
-// (org_membership_gate.go) has already refused a non-member with erchef's
-// message; this covers authentication without enforcement.
+// member of the org. Under ACL enforcement the request has already passed the
+// org's read ACL (classifyOrgMembership), which may name a client; this covers
+// authentication without enforcement.
 func (a *API) orgViewAllowed(w http.ResponseWriter, r *http.Request, org *store.Org) bool {
 	actor, ok := actorFromContext(r.Context())
-	if !ok || actor.IsGlobalAdmin {
+	if !ok || actor.IsGlobalAdmin || a.enforceACL {
 		return true
 	}
 	// Membership is a user's: a client of the same name as a member is not one.

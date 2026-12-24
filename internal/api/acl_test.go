@@ -55,6 +55,7 @@ func TestACLUpdatePermission(t *testing.T) {
 
 	// Grant a specific actor on the "grant" permission.
 	do(t, "POST", srv.URL+"/users", userBody(`{"name":"alice"}`))
+	do(t, "POST", base+"/users", `{"username":"alice"}`)
 	do(t, "POST", base+"/groups", `{"groupname":"admins"}`)
 	resp, body := do(t, "PUT", base+"/nodes/web01/_acl/grant",
 		`{"grant":{"actors":["alice"],"groups":["admins"]}}`)
@@ -85,6 +86,8 @@ func TestACLUpdateRejectsUnknownMembers(t *testing.T) {
 	base := srv.URL + "/organizations/acme"
 	do(t, "POST", base+"/nodes", `{"name":"web01"}`)
 	do(t, "POST", srv.URL+"/users", userBody(`{"name":"alice"}`))
+	do(t, "POST", base+"/users", `{"username":"alice"}`)
+	do(t, "POST", srv.URL+"/users", userBody(`{"name":"outsider"}`)) // never joins the org
 	do(t, "POST", base+"/clients", `{"name":"web-client"}`)
 	do(t, "POST", base+"/groups", `{"groupname":"ops"}`)
 
@@ -92,6 +95,7 @@ func TestACLUpdateRejectsUnknownMembers(t *testing.T) {
 	for _, c := range []struct{ body, missing string }{
 		{`{"read":{"actors":["alice","ghost-client"],"groups":["ops"]}}`, "ghost-client"},
 		{`{"read":{"actors":["alice"],"groups":["ops","ghost-group"]}}`, "ghost-group"},
+		{`{"read":{"actors":["alice","outsider"],"groups":["ops"]}}`, "outsider"},
 	} {
 		resp, body := do(t, "PUT", base+"/nodes/web01/_acl/read", c.body)
 		if resp.StatusCode != 400 {
@@ -105,7 +109,7 @@ func TestACLUpdateRejectsUnknownMembers(t *testing.T) {
 		t.Errorf("a refused PUT changed the ACL:\nbefore %s\nafter  %s", before, after)
 	}
 
-	// Users (global), org clients and org groups all resolve.
+	// Users of the org, org clients and org groups all resolve.
 	resp, body := do(t, "PUT", base+"/nodes/web01/_acl/read",
 		`{"read":{"actors":["alice","web-client"],"groups":["ops"]}}`)
 	if resp.StatusCode != 200 {
@@ -168,6 +172,7 @@ func TestOrgACLAtErchefPath(t *testing.T) {
 	srv, _ := newTestAPI(t)
 	base := srv.URL + "/organizations/acme"
 	do(t, "POST", srv.URL+"/users", userBody(`{"name":"alice"}`))
+	do(t, "POST", base+"/users", `{"username":"alice"}`)
 
 	resp, body := do(t, "GET", base+"/organizations/_acl", "")
 	if resp.StatusCode != 200 {

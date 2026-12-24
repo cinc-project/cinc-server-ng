@@ -117,7 +117,11 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 		}
 	}
 	if check.existColl != "" {
-		raw, ok, err := org.View(check.existColl, check.existKey)
+		scope := org
+		if check.existGlobal {
+			scope = a.store.Global()
+		}
+		raw, ok, err := scope.View(check.existColl, check.existKey)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return r, false
@@ -127,7 +131,7 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 			return r, false
 		}
 		// Hand the bytes forward so a read handler need not fetch them again.
-		r = withPreread(r, org.Name(), check.existColl, check.existKey, raw)
+		r = withPreread(r, scope.Name(), check.existColl, check.existKey, raw)
 	}
 	for _, e := range check.alsoExist {
 		ok, err := aclObjectExists(org, e.typ, e.name)
@@ -150,6 +154,19 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 			writeError(w, http.StatusNotFound, aclNotFoundMessage(check.aclType, check.aclName))
 			return r, false
 		}
+	}
+	if check.memberOf != "" {
+		groups, err := a.actorGroups(org, actor)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return r, false
+		}
+		if !groups[check.memberOf] {
+			writeError(w, http.StatusForbidden, "Requestor not found to be a member of group "+check.memberOf+
+				" which is necessary for "+check.perm+" access for this request.")
+			return r, false
+		}
+		return r, true
 	}
 	for c := check; c != nil; c = c.also {
 		typ, name, perm, err := effectivePerm(org, c)
@@ -178,6 +195,13 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 type authzCheck struct {
 	aclType, aclName, perm        string
 	existColl, existKey, existMsg string
+	// existGlobal looks existColl up in the global space, for an org route
+	// about a user, rather than in the org.
+	existGlobal bool
+	// memberOf is erchef's member_of: the request needs its actor to be in
+	// this group of the org, directly or through nested groups, and no ACL is
+	// consulted. perm names the operation only for the error message.
+	memberOf string
 	// global evaluates the ACL against the global space (users and their ACLs)
 	// rather than an org resolved from the path.
 	global bool
@@ -276,7 +300,7 @@ func PathSegments(escapedPath string) []string {
 
 // classifyRequest maps a request to the authorization it requires, or reports
 // ok=false for requests that carry no ACL restriction (search, the authenticate
-// endpoints, file-store transfers, association management, and server-global
+// endpoints, file-store transfers, and server-global
 // routes), which are allowed through unchanged. path is the escaped request
 // path, split as the router splits it (PathSegments).
 func classifyRequest(method, path string) (*authzCheck, bool) {
@@ -346,6 +370,8 @@ func classifyRequest(method, path string) (*authzCheck, bool) {
 	}
 
 	switch seg := rest[0]; {
+	case read && (seg == "clients" || seg == "users") && (len(rest) == 3 || len(rest) == 4) && rest[2] == "keys":
+		return classifyOrgKeyRead(seg, rest[1]), true
 	case seg == "data":
 		return classifyDataBag(method, rest, read)
 	case seg == "cookbooks" || seg == "cookbook_artifacts":
@@ -406,31 +432,58 @@ func classifySandbox(method string, rest []string) (*authzCheck, bool) {
 //   - Removing a member, inviting, and rescinding an invitation need update on
 //     the organization, which Chef's org policy gives the admins group only
 //     (see fallbackACL). A user may always remove themself.
+//   - Listing members and invitations, and reading a member, need read on the
+//     organization, which the policy gives admins and users. For one member
+//     erchef also asks for read on that user, which every member holds through
+//     a per-org group it adds to the user's ACL; users' ACLs here govern
+//     nothing but themselves, so that is not checked.
 //
 // Any other write to these paths is held to update on the organization too,
-// rather than left unclassified. The read routes need only membership, which
-// the org membership gate has already checked.
+// rather than left unclassified.
 func classifyOrgMembership(method, org string, rest []string) (*authzCheck, bool) {
+	read := method == http.MethodGet || method == http.MethodHead
 	switch method {
-	case http.MethodPost, http.MethodPut, http.MethodDelete:
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete:
 	default:
 		return nil, false
 	}
 	if len(rest) > 2 {
-		return nil, false
+		return nil, false // only a user's keys are nested here, and only to read
 	}
 	if rest[0] == "users" && len(rest) == 1 && method == http.MethodPost {
 		return &authzCheck{superuserOnly: true, perm: "create"}, true
 	}
 	c := &authzCheck{aclType: "organizations", aclName: org, perm: "update"}
-	if rest[0] == "users" && len(rest) == 2 && method == http.MethodDelete {
+	if read {
+		c.perm = "read"
+	}
+	if rest[0] == "users" && len(rest) == 2 && (read || method == http.MethodDelete) {
 		user := rest[1]
-		c.allowSelf = user
+		if !read {
+			c.allowSelf = user
+		}
 		// A membership that does not exist is a 404 before it is a 403.
 		c.existColl, c.existKey = assocColl, user
 		c.existMsg = "Cannot find user " + user + " in organization " + org
 	}
 	return c, true
+}
+
+// classifyOrgKeyRead gates reading the keys of an actor through an org:
+// /organizations/{org}/clients/{name}/keys[/{key}] and
+// /organizations/{org}/users/{name}/keys[/{key}]. erchef does not consult the
+// actor's own ACL for these: the requestor must be in the org's
+// public_key_read_access group (oc_chef_wm_keys:auth_info/3), which by default
+// nests the users and clients groups, so that anyone in the org may encrypt to
+// anyone else in it. It holds for an actor's own keys too. Changing a client's
+// keys is update on the client (classifySubResource).
+//
+// A user is looked up on the whole server, as in erchef, not among the org's
+// members.
+func classifyOrgKeyRead(segment, name string) *authzCheck {
+	return &authzCheck{memberOf: publicKeyReadersGroup, perm: "read",
+		existColl: segment, existKey: name, existMsg: notFoundMessage(segment, name),
+		existGlobal: segment == "users"}
 }
 
 // classifyUsers handles the global /users routes (rest is the path after
@@ -459,8 +512,12 @@ func classifyUsers(method string, rest []string) (*authzCheck, bool) {
 		return nil, false
 	}
 	// /users/{name}/_acl[/{perm}] — grant on the user object (global space).
+	// A user holds it on itself: bifrost puts a new actor in its own ACL with
+	// every permission. That is the self rule here, as for the rest of its
+	// record, rather than an entry in the stored ACL, so it needs no upgrade
+	// of older stores and an edit to the ACL can't take it away.
 	if rest[1] == "_acl" {
-		return &authzCheck{global: true, aclType: "users", aclName: rest[0], perm: "grant", aclEndpoint: true}, true
+		return &authzCheck{global: true, aclType: "users", aclName: rest[0], perm: "grant", aclEndpoint: true, allowSelf: rest[0]}, true
 	}
 	// /users/{name}/organizations — erchef serves it from the named-user
 	// resource with the same check as GET /users/{name}, so which orgs a user
@@ -571,7 +628,7 @@ func classifySubResource(method, seg string, rest []string) (*authzCheck, bool) 
 	default:
 		return nil, false
 	}
-	if read {
+	if read { // a client's keys never get here (classifyOrgKeyRead)
 		perm = "read"
 	}
 	check := &authzCheck{aclType: seg, aclName: name, perm: perm}

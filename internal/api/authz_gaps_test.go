@@ -25,8 +25,17 @@ func TestClassifyActorKeyRoutes(t *testing.T) {
 		{"GET", "/users/bob/keys/default", authzCheck{superuserOnly: true, perm: "read", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
 		{"PUT", "/users/bob/keys/default", authzCheck{superuserOnly: true, perm: "update", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
 		{"DELETE", "/users/bob/keys/default", authzCheck{superuserOnly: true, perm: "delete", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
-		// A client's keys are governed by the client object's own ACL.
-		{"GET", "/organizations/acme/clients/node1/keys", authzCheck{aclType: "clients", aclName: "node1", perm: "read"}},
+		// Reading keys through an org takes membership of its
+		// public_key_read_access group; changing a client's is governed by the
+		// client object's own ACL.
+		{"GET", "/organizations/acme/clients/node1/keys", authzCheck{memberOf: "public_key_read_access", perm: "read",
+			existColl: "clients", existKey: "node1", existMsg: "Cannot load client node1"}},
+		{"HEAD", "/organizations/acme/clients/node1/keys/default", authzCheck{memberOf: "public_key_read_access", perm: "read",
+			existColl: "clients", existKey: "node1", existMsg: "Cannot load client node1"}},
+		{"GET", "/organizations/acme/users/bob/keys", authzCheck{memberOf: "public_key_read_access", perm: "read",
+			existColl: "users", existKey: "bob", existMsg: "Could not find user bob", existGlobal: true}},
+		{"GET", "/organizations/acme/users/bob/keys/default", authzCheck{memberOf: "public_key_read_access", perm: "read",
+			existColl: "users", existKey: "bob", existMsg: "Could not find user bob", existGlobal: true}},
 		{"POST", "/organizations/acme/clients/node1/keys", authzCheck{aclType: "clients", aclName: "node1", perm: "update"}},
 		{"PUT", "/organizations/acme/clients/node1/keys/default", authzCheck{aclType: "clients", aclName: "node1", perm: "update"}},
 		{"DELETE", "/organizations/acme/clients/node1/keys/default", authzCheck{aclType: "clients", aclName: "node1", perm: "update"}},
@@ -81,6 +90,7 @@ func TestClassifyOrgMembershipRoutes(t *testing.T) {
 	// admins group holds (fallbackACL). A user may always remove themself, and
 	// a missing membership is a 404 before it is a 403.
 	orgUpdate := authzCheck{aclType: "organizations", aclName: "acme", perm: "update"}
+	orgRead := authzCheck{aclType: "organizations", aclName: "acme", perm: "read"}
 	cases := []struct {
 		method, path string
 		want         authzCheck
@@ -93,6 +103,14 @@ func TestClassifyOrgMembershipRoutes(t *testing.T) {
 		{"POST", "/organizations/acme/association_requests", orgUpdate},
 		{"DELETE", "/organizations/acme/association_requests/bob-acme", orgUpdate},
 		{"PUT", "/organizations/acme/users/bob", orgUpdate},
+		// Reading them needs read on the organization.
+		{"GET", "/organizations/acme/users", orgRead},
+		{"HEAD", "/organizations/acme/users", orgRead},
+		{"GET", "/organizations/acme/association_requests", orgRead},
+		{"GET", "/organizations/acme/users/bob", authzCheck{
+			aclType: "organizations", aclName: "acme", perm: "read",
+			existColl: assocColl, existKey: "bob", existMsg: "Cannot find user bob in organization acme",
+		}},
 	}
 	for _, c := range cases {
 		got, ok := classifyRequest(c.method, c.path)

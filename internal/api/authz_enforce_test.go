@@ -206,9 +206,10 @@ func TestClassifyRequest(t *testing.T) {
 		{"GET", "/users/bob", &authzCheck{superuserOnly: true, perm: "read", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
 		{"PUT", "/users/bob", &authzCheck{superuserOnly: true, perm: "update", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
 		{"DELETE", "/users/bob", &authzCheck{superuserOnly: true, perm: "delete", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
-		// Global user ACLs: grant on the user object, evaluated in the global space.
-		{"GET", "/users/bob/_acl", &authzCheck{global: true, aclType: "users", aclName: "bob", perm: "grant", aclEndpoint: true}},
-		{"PUT", "/users/bob/_acl/grant", &authzCheck{global: true, aclType: "users", aclName: "bob", perm: "grant", aclEndpoint: true}},
+		// Global user ACLs: grant on the user object, evaluated in the global
+		// space. The user holds it on itself.
+		{"GET", "/users/bob/_acl", &authzCheck{global: true, aclType: "users", aclName: "bob", perm: "grant", aclEndpoint: true, allowSelf: "bob"}},
+		{"PUT", "/users/bob/_acl/grant", &authzCheck{global: true, aclType: "users", aclName: "bob", perm: "grant", aclEndpoint: true, allowSelf: "bob"}},
 		// Force-associating a user is superuser-only, as on erchef (see
 		// authz_gaps_test.go for the rest of the membership routes).
 		{"POST", "/organizations/acme/users", &authzCheck{superuserOnly: true, perm: "create"}},

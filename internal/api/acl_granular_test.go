@@ -36,6 +36,7 @@ func TestACLDetailGranularSplitsActors(t *testing.T) {
 	base := srv.URL + "/organizations/acme"
 	do(t, "POST", base+"/nodes", `{"name":"web01"}`)
 	do(t, "POST", srv.URL+"/users", userBody(`{"name":"alice"}`))
+	do(t, "POST", base+"/users", `{"username":"alice"}`)
 	do(t, "POST", base+"/clients", `{"name":"web-client"}`)
 	if resp, body := do(t, "PUT", base+"/nodes/web01/_acl/read",
 		`{"read":{"actors":["alice","web-client"],"groups":[]}}`); resp.StatusCode != http.StatusOK {
