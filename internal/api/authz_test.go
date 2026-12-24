@@ -76,6 +76,45 @@ func TestGroupCreateByGroupname(t *testing.T) {
 	}
 }
 
+// erchef names a new group by "id", or else "groupname", and never by "name"
+// (oc_chef_wm_groups:fetch_id_name_from_json); without either, the group name
+// is invalid.
+func TestGroupCreateName(t *testing.T) {
+	for _, tc := range []struct {
+		body, want string // want "" for a 400
+	}{
+		{`{"id":"byid","groupname":"bygn","name":"byname"}`, "byid"},
+		{`{"groupname":"bygn","name":"byname"}`, "bygn"},
+		{`{"id":"byid"}`, "byid"},
+		{`{"name":"byname"}`, ""},
+		{`{}`, ""},
+		{`{"id":"","groupname":"bygn"}`, ""},
+		{`{"id":7,"groupname":"bygn"}`, ""},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			srv, st := newTestAPI(t)
+			resp, body := do(t, "POST", srv.URL+"/organizations/acme/groups", tc.body)
+			org, _, err := st.Org("acme")
+			if err != nil {
+				t.Fatal(err)
+			}
+			names, err := org.Keys("groups")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" {
+				if resp.StatusCode != 400 || strings.TrimSpace(body) != `{"error":["Invalid group name."]}` || len(names) != 0 {
+					t.Errorf("create = %d %s, groups %v; want 400 Invalid group name.", resp.StatusCode, body, names)
+				}
+				return
+			}
+			if resp.StatusCode != 201 || len(names) != 1 || names[0] != tc.want {
+				t.Errorf("create = %d %s, groups %v; want 201 and [%s]", resp.StatusCode, body, names, tc.want)
+			}
+		})
+	}
+}
+
 // TestGroupMembershipRoundTrip stores members supplied in Chef's update shape
 // (nested under "actors") and returns them as the top-level users/clients/groups
 // arrays clients read back.

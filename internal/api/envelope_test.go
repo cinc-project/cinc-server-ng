@@ -139,7 +139,7 @@ func TestClientEnvelope(t *testing.T) {
 // A group names the organization it belongs to.
 func TestGroupEnvelope(t *testing.T) {
 	srv, _ := newTestAPI(t)
-	do(t, "POST", srv.URL+"/organizations/acme/groups", `{"name":"devs"}`)
+	do(t, "POST", srv.URL+"/organizations/acme/groups", `{"groupname":"devs"}`)
 
 	_, body := do(t, "GET", srv.URL+"/organizations/acme/groups/devs", "")
 	doc := decode(t, []byte(body))

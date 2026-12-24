@@ -102,7 +102,7 @@ func (a *API) getGroup(w http.ResponseWriter, r *http.Request) {
 }
 
 // createGroup creates a group from the Chef create body, which names the group
-// in "groupname" (or "name"/"id"). A new group has no members: erchef's
+// in "id" or "groupname". A new group has no members: erchef's
 // oc_chef_group:create_record keeps only the name, and members are added with
 // a PUT. Kept, a name that does not exist yet would make whatever is later
 // created under it a member from the start.
@@ -117,10 +117,6 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := groupName(obj)
-	if name == "" {
-		writeError(w, http.StatusBadRequest, "Field 'name' missing")
-		return
-	}
 	if !groupNameRE.MatchString(name) {
 		writeError(w, http.StatusBadRequest, "Invalid group name.")
 		return
@@ -438,14 +434,16 @@ func (a *API) knownGroupMembers(org *store.Org, users, clients, groups []string)
 // VALID_NAME_REGEX): lowercase letters, digits, '-' and '_' only.
 var groupNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
-// groupName reads a group's name from the Chef identity fields, in order.
+// groupName reads a new group's name from a create body as erchef does
+// (oc_chef_wm_groups:fetch_id_name_from_json): "id" if the body has it, even
+// one that is no valid name, or else "groupname". "name" is not read.
 func groupName(obj map[string]any) string {
-	for _, field := range []string{"name", "groupname", "id"} {
-		if v, ok := obj[field].(string); ok && v != "" {
-			return v
-		}
+	v, ok := obj["id"]
+	if !ok {
+		v = obj["groupname"]
 	}
-	return ""
+	name, _ := v.(string)
+	return name
 }
 
 // addClientToOrgGroup adds client to the named org group's clients list (a
