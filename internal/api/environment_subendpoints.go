@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"sort"
@@ -12,7 +13,7 @@ import (
 )
 
 // Environment- and role-scoped sub-endpoints: cookbook filtering by an
-// environment's version constraints, a simplified dependency solver, recipe and
+// environment's version constraints, the dependency solver, recipe and
 // node listings, and per-environment role run lists.
 
 func (a *API) registerEnvironmentSubRoutes(mux *recordingMux) {
@@ -241,12 +242,10 @@ func (a *API) envNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// envCookbookVersions is a simplified dependency solver: for each cookbook named
-// in the run list it picks the newest version satisfying the environment's
-// constraint (or the version an "@" item pins), then recursively pulls in metadata dependencies (by name, also
-// honoring environment constraints). Dependency-level version constraints
-// beyond the environment's are not solved. Returns 412 if a cookbook cannot be
-// satisfied.
+// envCookbookVersions is the depsolver: it answers with one version of every
+// cookbook the run list needs, the newest that satisfy the environment's
+// constraints, the run list's own "@" pins and the cookbooks' constraints on
+// each other (see depSolver), or a 412 saying why there is no such set.
 func (a *API) envCookbookVersions(w http.ResponseWriter, r *http.Request) {
 	org := a.org(w, r)
 	if org == nil {
@@ -294,8 +293,6 @@ func (a *API) envCookbookVersions(w http.ResponseWriter, r *http.Request) {
 		writeDepsolverError(w, depsolverNotFound(missing))
 		return
 	}
-	pinned := map[string]string{}
-	queue := make([]string, 0, len(items))
 	var unmet []string
 	for _, it := range items {
 		versions := available[it.cookbook]
@@ -306,53 +303,34 @@ func (a *API) envCookbookVersions(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(versions) == 0 {
 			unmet = append(unmet, it.solutionConstraint())
-			continue
 		}
-		if it.version != "" {
-			if _, ok := pinned[it.cookbook]; !ok {
-				pinned[it.cookbook] = versions[0]
-			}
-		}
-		queue = append(queue, it.cookbook)
 	}
 	if len(unmet) > 0 {
 		writeDepsolverError(w, depsolverConstraintsNotMet(unmet))
 		return
 	}
 
-	solved := map[string]any{}
-	for len(queue) > 0 {
-		name := queue[0]
-		queue = queue[1:]
-		if name == "" || solved[name] != nil {
-			continue
-		}
-		versions := available[name]
-		if v, ok := pinned[name]; ok {
-			versions = []string{v}
-		}
-		if len(versions) == 0 {
-			writeError(w, http.StatusPreconditionFailed,
-				"Run list contains invalid items: no versions match the constraints on cookbook "+name+".")
-			return
-		}
-		raw, ok, err := org.Get("cookbooks", cookbookKey(name, versions[0]))
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if !ok {
-			writeError(w, http.StatusPreconditionFailed, "Cannot find cookbook "+name)
-			return
-		}
-		m, err := chefjson.DecodeObject(raw)
-		if err != nil {
-			continue
-		}
-		solved[name] = json.RawMessage(a.withFileURLs(raw, r, org.Name()))
-		for dep := range manifestDependencies(m) {
-			queue = append(queue, dep)
-		}
+	manifests, failure, err := solveRunList(r.Context(), org, available, items)
+	switch {
+	case errors.Is(err, errDepsolverTimeout):
+		// The timeout message has no unsatisfiable item to name.
+		writeDepsolverError(w, map[string]any{
+			"message": err.Error(), "non_existent_cookbooks": []string{}, "most_constrained_cookbooks": []string{},
+		})
+		return
+	case errors.Is(err, errCookbookGone):
+		writeError(w, http.StatusPreconditionFailed, err.Error())
+		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	case failure != nil:
+		writeDepsolverError(w, failure)
+		return
+	}
+	solved := make(map[string]any, len(manifests))
+	for name, raw := range manifests {
+		solved[name] = json.RawMessage(a.withFileURLs(minimalManifest(raw), r, org.Name()))
 	}
 	denied, err := a.unreadableCookbooks(r, org, solved)
 	if err != nil {
@@ -531,7 +509,7 @@ type depsolverFailure struct {
 	CookbooksWithNoVersions []string `json:"cookbooks_with_no_versions"`
 }
 
-func writeDepsolverError(w http.ResponseWriter, f depsolverFailure) {
+func writeDepsolverError(w http.ResponseWriter, f any) {
 	writeJSON(w, http.StatusPreconditionFailed, map[string]any{"error": []any{f}})
 }
 
