@@ -171,6 +171,12 @@ type collIndex struct {
 	fields   map[string]*fieldIndex
 	docTerms map[string][]term
 	all      map[string]struct{}
+
+	// While the index is built, which holds mu throughout, observe leaves the
+	// writes that land in pending, the last for each document, for the build
+	// to apply. pending is nil once it has. Take pendMu after mu, or alone.
+	pendMu  sync.Mutex
+	pending map[string]store.Event
 }
 
 func newCollIndex(coll string, merge bool) *collIndex {
@@ -379,9 +385,9 @@ func indexKey(org, coll string) string { return org + "\x00" + coll }
 // get returns the index for a collection, building it on first use.
 //
 // The build inserts the (write-locked) index into the registry before reading
-// the collection, so a write landing mid-build blocks on that lock and is
-// applied straight after rather than being lost. Applying a write the build
-// already saw is harmless: indexing a document is idempotent.
+// the collection, so a write landing mid-build is either read by it or left in
+// pending and applied straight after, rather than being lost. Applying a write
+// the build already saw is harmless: indexing a document is idempotent.
 func (s *searchIndexes) get(org *store.Org, coll string, merge bool) (*collIndex, error) {
 	key := indexKey(org.Name(), coll)
 
@@ -398,15 +404,15 @@ func (s *searchIndexes) get(org *store.Org, coll string, merge bool) (*collIndex
 		return idx, nil
 	}
 	idx = newCollIndex(coll, merge)
+	idx.pending = map[string]store.Event{}
 	idx.mu.Lock()
 	s.m[key] = idx
 	s.mu.Unlock()
 	defer idx.mu.Unlock()
 
-	if err := org.Range(coll, func(id string, raw []byte) bool {
-		idx.putRaw(id, raw)
-		return true
-	}); err != nil {
+	err := idx.build(org)
+	idx.applyPending()
+	if err != nil {
 		// Leave nothing half-built behind for the next caller to trust.
 		s.mu.Lock()
 		delete(s.m, key)
@@ -414,6 +420,68 @@ func (s *searchIndexes) get(org *store.Org, coll string, merge bool) (*collIndex
 		return nil, err
 	}
 	return idx, nil
+}
+
+// build indexes every document in the collection. The caller holds c.mu.
+//
+// It reads them one at a time rather than with Range, which on the memory
+// backend holds the store's lock for as long as its callback runs: flattening a
+// fleet there would stop every write in every org.
+func (c *collIndex) build(org *store.Org) error {
+	ids, err := org.Keys(c.coll)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		raw, ok, err := org.View(c.coll, id)
+		if err != nil {
+			return err
+		}
+		if ok { // or it was deleted since
+			c.putRaw(id, raw)
+		}
+	}
+	return nil
+}
+
+// applyPending applies the writes that landed during the build and ends it.
+// The caller holds c.mu.
+func (c *collIndex) applyPending() {
+	// Writes go on landing while the first batch is applied, so only the few
+	// that did are applied with the writers held back.
+	c.pendMu.Lock()
+	batch := c.pending
+	c.pending = map[string]store.Event{}
+	c.pendMu.Unlock()
+	for _, ev := range batch {
+		c.apply(ev)
+	}
+	c.pendMu.Lock()
+	defer c.pendMu.Unlock()
+	for _, ev := range c.pending {
+		c.apply(ev)
+	}
+	c.pending = nil
+}
+
+// apply applies one write. The caller holds c.mu.
+func (c *collIndex) apply(ev store.Event) {
+	if ev.Deleted {
+		c.remove(ev.Key)
+		return
+	}
+	c.putRaw(ev.Key, ev.Value)
+}
+
+// deferToBuild leaves a write for the build under way, if there is one, to apply.
+func (c *collIndex) deferToBuild(ev store.Event) bool {
+	c.pendMu.Lock()
+	defer c.pendMu.Unlock()
+	if c.pending == nil {
+		return false
+	}
+	c.pending[ev.Key] = ev
+	return true
 }
 
 // observe applies one committed write to whichever index covers it. Writes to
@@ -431,13 +499,12 @@ func (s *searchIndexes) observe(ev store.Event) {
 	if !ok {
 		return
 	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	if ev.Deleted {
-		idx.remove(ev.Key)
+	if idx.deferToBuild(ev) {
 		return
 	}
-	idx.putRaw(ev.Key, ev.Value)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.apply(ev)
 }
 
 // dropOrg discards every index belonging to an organization, so a name that is

@@ -512,9 +512,7 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	if search.IsMatchAll(query) {
 		matches, err = a.collectAll(org, idx)
 	} else {
-		ctx, cancel := context.WithTimeout(r.Context(), a.searchTimeout)
-		matches, err = a.findMatches(ctx, org, idx, query)
-		cancel()
+		matches, err = a.findMatches(r.Context(), org, idx, query)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		writeError(w, http.StatusServiceUnavailable, "search took too long to evaluate; try a narrower query")
@@ -675,20 +673,25 @@ func clamp(v, lo, hi int) int {
 // findMatches resolves a query through the collection's inverted index, so cost
 // tracks the number of candidates rather than the size of the collection. A
 // query the planner does not recognize falls back to scanning, which is always
-// correct — the index is an optimization of the scan, never a redefinition. Once
-// ctx is done it stops and returns ctx's error.
+// correct — the index is an optimization of the scan, never a redefinition. It
+// stops once ctx is done or the query has run for searchTimeout, returning the
+// context's error.
 func (a *API) findMatches(ctx context.Context, org *store.Org, idx searchIndex, query search.Query) ([]match, error) {
 	ci, err := a.searchIdx.get(org, idx.collection, idx.mergeAttrs)
 	if err != nil {
 		return nil, err
 	}
+	// Taking the lock waits for a build under way, which is not charged to the
+	// query.
+	ci.mu.RLock()
+	indexed := ci.size()
+	ci.mu.RUnlock()
+	ctx, cancel := context.WithTimeout(ctx, a.searchTimeout)
+	defer cancel()
 	ids, planned := search.Plan(query, postingsView{ctx, ci})
 	if err := ctx.Err(); err != nil {
 		return nil, err // the plan was abandoned part way
 	}
-	ci.mu.RLock()
-	indexed := ci.size()
-	ci.mu.RUnlock()
 	if !planned {
 		// Falling back to a scan costs what the index exists to avoid, so it is
 		// counted rather than left to be inferred from latency.
