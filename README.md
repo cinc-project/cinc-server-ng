@@ -164,6 +164,9 @@ as on Chef Infra Server (a node's hostname often matches a username). They are
 separate actors: a request authenticates as whichever one's key verifies, a
 grant to one never applies to the other, and a merged-form `PUT` naming a client
 that is also a member user is refused with `422` until the split form says which.
+A merged-form `PUT` may name only the org's clients, the users who belong to the
+org and the superuser; the split form's `users` may name any user on the server,
+which grants nothing until that user joins the org.
 ACLs stored by older versions are converted to this typed form at startup.
 A `PUT` whose body names a client, user or group other than its path renames
 it, answering `201` with a `Location` (`409` if the name is taken), as erchef

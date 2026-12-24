@@ -24,9 +24,10 @@ import (
 //     and "clients" (oc_chef_authz_acl part_with_actors).
 //
 // A PUT takes either form (oc_chef_authz_acl validate_actors_clients_users,
-// names_to_ids). In the merged form each name resolves to the user or the
-// client it names; a name that is both a client and a member user of the org
-// is ambiguous and refused with 422, as erchef refuses it.
+// names_to_ids). In the merged form each name resolves to the client of the org
+// or the user belonging to it that it names (see actorUsers); a name that is
+// both is ambiguous and refused with 422, as erchef refuses it. In the split
+// form "users" may name any user on the server, as in erchef.
 //
 // Stores written before this kept one untyped "actors" list. UpgradeACLActors
 // converts it at startup; permission checks ignore an untyped "actors" list,
@@ -189,7 +190,7 @@ func (a *API) resolveACE(members *store.Org, ace map[string]any) (map[string]any
 	var unknownActors, ambiguous []string
 	if !isSplitACE(ace) {
 		actors := jsonStrings(ace["actors"])
-		isUser, err := existingNames(a.store.Global(), "users", actors)
+		isUser, err := a.actorUsers(members, actors)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -211,17 +212,7 @@ func (a *API) resolveACE(members *store.Org, ace map[string]any) (map[string]any
 			seen[name] = true
 			switch {
 			case isUser[name] && isClient[name]:
-				// erchef's find_org_actors_by_name sees member users only: a
-				// global user outside the org does not compete with the client.
-				member, err := principalOrgMember(members, "user", name)
-				if err != nil {
-					return nil, nil, err
-				}
-				if member {
-					ambiguous = append(ambiguous, name)
-				} else {
-					clients = append(clients, name)
-				}
+				ambiguous = append(ambiguous, name)
 			case isClient[name]:
 				clients = append(clients, name)
 			default:
@@ -246,7 +237,11 @@ func (a *API) resolveACE(members *store.Org, ace map[string]any) (map[string]any
 	if len(unknownActors) > 0 || len(unknownGroups) > 0 {
 		var msgs []string
 		if len(unknownActors) > 0 {
-			msgs = append(msgs, "The actor(s) "+strings.Join(unknownActors, ", ")+" do not exist.")
+			msg := "The actor(s) " + strings.Join(unknownActors, ", ") + " do not exist"
+			if members != nil {
+				msg += " in this organization as clients or users"
+			}
+			msgs = append(msgs, msg+".")
 		}
 		if len(unknownGroups) > 0 {
 			msgs = append(msgs, "The group(s) "+strings.Join(unknownGroups, ", ")+" do not exist in this organization.")
@@ -262,6 +257,31 @@ func (a *API) resolveACE(members *store.Org, ace map[string]any) (map[string]any
 				" and use an empty array for the value of 'actors'."}}, nil
 	}
 	return typedACE(dedup(users), dedup(clients), dedup(groups)), nil, nil
+}
+
+// actorUsers reports which of names, listed as a merged-form ACE's actors, are
+// users it may name: for an org's ACL the users belonging to the org and the
+// superusers, who are in ACLs without belonging to any (erchef's
+// find_org_actors_by_name, which makes that exception for pivotal); for a
+// global user's ACL (nil members) any user.
+func (a *API) actorUsers(members *store.Org, names []string) (map[string]bool, error) {
+	global := a.store.Global()
+	isUser, err := existingNames(global, "users", names)
+	if err != nil || members == nil {
+		return isUser, err
+	}
+	isMember, err := existingNames(members, assocColl, names)
+	if err != nil {
+		return nil, err
+	}
+	for name, exists := range isUser {
+		if exists && !isMember[name] {
+			if isUser[name], err = isSuperuser(global, name); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return isUser, nil
 }
 
 // splitMembers resolves a split-form ACE's users (as global users) and clients
