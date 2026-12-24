@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +44,10 @@ type API struct {
 	// refs indexes which ACLs and groups name each actor and group, for
 	// renames (see refindex.go).
 	refs *refIndexCache
+	// emails indexes which users hold an email address, and emailWrites
+	// orders the writes that give a user one; see user_email.go.
+	emails      *emailIndex
+	emailWrites sync.Mutex
 	// searchIdx holds the inverted index for each searched collection, built on
 	// first use and kept current from the store's write stream.
 	searchIdx *searchIndexes
@@ -122,6 +127,7 @@ func New(st *store.Store, opts ...Option) *API {
 		search:    newSearchCache(),
 		groups:    newGroupIndexCache(),
 		refs:      newRefIndexCache(),
+		emails:    &emailIndex{},
 		searchIdx: newSearchIndexes(),
 		now:       time.Now,
 
@@ -138,6 +144,7 @@ func New(st *store.Store, opts ...Option) *API {
 	st.Watch(a.searchIdx.observe)
 	st.Watch(a.groups.observe)
 	st.Watch(a.refs.observe)
+	st.Watch(a.emails.observe)
 	return a
 }
 

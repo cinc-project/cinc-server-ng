@@ -47,7 +47,7 @@ func TestCreateExistingUserKeepsPassword(t *testing.T) {
 				if code != http.StatusConflict {
 					t.Fatalf("server-admin POST /users %s = %d: %s, want 409", name, code, body)
 				}
-				if want := `{"error":["Object already exists"]}`; strings.TrimSpace(body) != want {
+				if want := `{"error":["Username or email address already in use."]}`; strings.TrimSpace(body) != want {
 					t.Errorf("POST /users %s 409 body = %s, want %s", name, body, want)
 				}
 				if got := login(name, "taken-pw"); got != http.StatusUnauthorized {

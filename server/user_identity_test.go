@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -52,4 +53,45 @@ func TestOnlySuperuserChangesExternalAuthentication(t *testing.T) {
 		strings.Replace(record, "mal-ldap", "alice-ldap", 1)), http.StatusForbidden)
 	mustStatus(t, signedAs(t, "mallory", mallory, "PUT", u+"/mallory",
 		strings.Replace(record, `"mal-ldap"`, "null", 1)), http.StatusForbidden)
+}
+
+// Taking another user's address is refused at the server layer too, for a user
+// updating itself, and a store that already holds an address twice still
+// starts and authenticates both users.
+func TestUserCannotTakeAnotherUsersEmail(t *testing.T) {
+	srv := startServer(t, Options{Orgs: []string{"acme"}, EnforceACL: true})
+	u := srv.URL() + "/users"
+	mallory := []byte(createUser(t, srv, `{"name":"mallory"}`))
+	createUser(t, srv, `{"name":"bob"}`)
+
+	mustStatus(t, signedAs(t, "mallory", mallory, "PUT", u+"/mallory", validUserBody(t, `{"name":"mallory"}`)), http.StatusOK)
+	code, body := statusBody(t, signedAs(t, "mallory", mallory, "PUT", u+"/mallory",
+		validUserBody(t, `{"name":"mallory","email":"BOB@example.test"}`)))
+	if code != http.StatusConflict || strings.TrimSpace(body) != `{"error":["User 'mallory' already exists"]}` {
+		t.Errorf("take bob's email = %d %s, want erchef's 409", code, body)
+	}
+}
+
+func TestServerStartsWithDuplicateEmails(t *testing.T) {
+	opts := Options{Orgs: []string{"acme"}, EnforceACL: true, Storage: "sqlite", DB: filepath.Join(t.TempDir(), "x.db")}
+	srv := startServer(t, opts)
+	keys := map[string][]byte{}
+	for _, n := range []string{"alice", "bob"} {
+		keys[n] = []byte(createUser(t, srv, `{"name":"`+n+`"}`))
+		raw, _, err := srv.store.Global().Get("users", n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := strings.Replace(string(raw), n+"@example.test", "shared@example.test", 1)
+		if err := srv.store.Global().Put("users", n, []byte(doc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopServer(t, srv)
+
+	srv = startServer(t, opts)
+	for n, key := range keys {
+		mustStatus(t, signedAs(t, n, key, "PUT", srv.URL()+"/users/"+n,
+			validUserBody(t, `{"name":"`+n+`","email":"shared@example.test"}`)), http.StatusOK)
+	}
 }

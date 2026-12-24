@@ -52,6 +52,7 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "Field 'name' missing")
 			return
 		}
+		email := "" // a user's address
 		if segment == "users" {
 			if msg := validateUser(obj, nil, true); msg != "" {
 				writeError(w, http.StatusBadRequest, msg)
@@ -59,6 +60,7 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 			}
 			lowerEmail(obj)
 			dropRequestedPrivilege(r, obj)
+			email = str(obj["email"])
 		}
 		if segment == "clients" && !clientNameRE.MatchString(name) {
 			writeError(w, http.StatusBadRequest, invalidClientNameMessage(name))
@@ -115,14 +117,19 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 		if pub != "" {
 			obj["public_key"] = pub
 		} else if !v1 || createKey {
-			// Generating the pair is the expensive part, so a name already
-			// taken is refused first, with the answer the create would give.
-			// The create checks again: this only spares the work.
-			if _, exists, err := org.View(segment, name); err != nil {
+			// Generating the pair is the expensive part, so a name or email
+			// address already taken is refused first, with the answer the
+			// create would give. The create checks again: this only spares
+			// the work.
+			_, taken, err := org.View(segment, name)
+			if err == nil && !taken {
+				taken, err = a.emailTaken(email, name)
+			}
+			if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
-			} else if exists {
-				writeError(w, http.StatusConflict, "Object already exists")
+			} else if taken {
+				writeCreateConflict(w, segment)
 				return
 			}
 			key, err := a.newKey(r.Context())
@@ -162,6 +169,15 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 		// row behind (see groupmembers.go).
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
+		release, taken, err := a.claimEmail(email, name)
+		defer release()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		} else if taken {
+			writeCreateConflict(w, segment)
+			return
+		}
 		// Keys authenticate by actor name, so key rows left under this name
 		// with no actor (by an older version, or a state directory) would
 		// pass to the new actor. Deleting an actor removes its keys, and a
@@ -204,7 +220,7 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 			})
 		}
 		if errors.Is(err, store.ErrConflict) {
-			writeError(w, http.StatusConflict, "Object already exists")
+			writeCreateConflict(w, segment)
 			return
 		} else if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -448,10 +464,10 @@ func (a *API) scopedList(segment string, scope scopeFunc) http.HandlerFunc {
 		}
 
 		// Chef Infra Server supports exact-match filtering of the actor list by
-		// query parameter (notably GET /users?email= and
+		// query parameter (notably GET /users?email=, which ignores case, and
 		// ?external_authentication_uid=). When a recognized filter is present,
-		// only actors whose stored field matches exactly are returned; an
-		// unrecognized value yields an empty map rather than an error.
+		// only actors whose stored field matches are returned; an unrecognized
+		// value yields an empty map rather than an error.
 		filters := map[string]string{}
 		for _, field := range []string{"email", "external_authentication_uid"} {
 			if v := r.URL.Query().Get(field); v != "" {
@@ -460,7 +476,14 @@ func (a *API) scopedList(segment string, scope scopeFunc) http.HandlerFunc {
 		}
 
 		out := map[string]string{}
-		keys, err := org.Keys(segment)
+		var keys []string
+		var err error
+		if email := filters["email"]; email != "" && segment == "users" {
+			keys, err = a.emails.holders(org, email)
+			delete(filters, "email")
+		} else {
+			keys, err = org.Keys(segment)
+		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -623,6 +646,7 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 		// A user update is validated like erchef's, then merged into the stored
 		// record rather than replacing it: a field the body omits keeps its
 		// value, and only an explicit null removes one.
+		newEmail := "" // an address the update gives a user
 		if segment == "users" {
 			stored, err := storedRecord(org, segment, name)
 			if err != nil {
@@ -647,6 +671,12 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			lowerEmail(obj)
 			obj = mergeUser(stored, obj)
 			obj["username"] = newName
+			// An address the user holds already is not checked: a store
+			// written before addresses were unique may hold it twice, and
+			// its users must still be able to update themselves.
+			if e := str(obj["email"]); e != strings.ToLower(str(stored["email"])) {
+				newEmail = e
+			}
 		}
 		// Stored apart from the record, as a hash (see PasswordsCollection). The
 		// record, which GET returns, never holds one, hashed or not.
@@ -741,6 +771,10 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			if err == nil {
 				_, held, err = org.Get(segment, name)
 			}
+			release := func() {}
+			if err == nil && !taken {
+				release, taken, err = a.claimEmail(newEmail, name)
+			}
 			switch {
 			case err != nil:
 			case !held:
@@ -763,6 +797,7 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 				raw = mustEncode(obj)
 				err = a.renameClient(r, org, name, newName, raw)
 			}
+			release()
 			unlock()
 			if errors.Is(err, store.ErrConflict) {
 				writeRenameConflict(w, segment, newName)
@@ -804,6 +839,13 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 				if _, ok, err := org.Get(segment, name); err != nil || !ok {
 					return ok, err
 				}
+				release, taken, err := a.claimEmail(newEmail, name)
+				defer release()
+				if err != nil {
+					return true, err
+				} else if taken {
+					return true, errEmailTaken
+				}
 				if rotateDefault {
 					if err := setStoredDefaultPublicKey(org, segment, name, pub); err != nil {
 						return true, err
@@ -811,7 +853,10 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 				}
 				return true, write()
 			}()
-			if err != nil {
+			if errors.Is(err, errEmailTaken) {
+				writeRenameConflict(w, segment, name)
+				return
+			} else if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			} else if !ok {
@@ -841,8 +886,19 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 	}
 }
 
+// writeCreateConflict is the 409 for creating an actor that exists or, for a
+// user, one whose email address another user holds; erchef does not say which
+// (oc_chef_wm_users:conflict_message).
+func writeCreateConflict(w http.ResponseWriter, segment string) {
+	if segment == "users" {
+		writeError(w, http.StatusConflict, "Username or email address already in use.")
+		return
+	}
+	writeError(w, http.StatusConflict, "Object already exists")
+}
+
 // writeRenameConflict is erchef's 409 for an update that renames an actor onto
-// a taken name (chef_wm_named_client and oc_chef_wm_named_user
+// a taken name, or gives a user another user's email address (chef_wm_named_client and oc_chef_wm_named_user
 // conflict_message).
 func writeRenameConflict(w http.ResponseWriter, segment, name string) {
 	if segment == "users" {
