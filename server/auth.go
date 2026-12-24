@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cinc-project/cinc-server-ng/internal/api"
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
@@ -385,8 +386,25 @@ func (e skewError) Error() string { return e.msg }
 // known actor with several keys has each of them tried.
 func (s *Server) authFailed(w http.ResponseWriter, r *http.Request, name, reason string) {
 	s.opts.Logger.Info("authentication failed",
-		"actor", name, "method", r.Method, "path", r.URL.Path, "reason", reason)
+		"actor", clipForLog(name), "method", clipForLog(r.Method), "path", clipForLog(r.URL.Path), "reason", reason)
 	unauthorized(w, "Failed to authenticate as '"+name+"'. Ensure that your node_name and client key are correct.")
+}
+
+// maxLoggedValue is how many bytes of a value the caller chose go in the log.
+const maxLoggedValue = 256
+
+// clipForLog shortens s to maxLoggedValue bytes, at a character boundary. A
+// request that fails to authenticate costs its sender nothing, so what it puts
+// in the log is bounded.
+func clipForLog(s string) string {
+	if len(s) <= maxLoggedValue {
+		return s
+	}
+	n := maxLoggedValue
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
 }
 
 func unauthorized(w http.ResponseWriter, msg string) {

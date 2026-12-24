@@ -765,6 +765,7 @@ func (s *Server) Start() error {
 		Handler:           s.handler,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 	serve := s.httpSrv.Serve
 	if s.certs != nil {
@@ -903,6 +904,12 @@ func (s *Server) Metrics() *metrics.Registry { return s.api.Metrics() }
 // they would cap whole bodies and responses and cut off large cookbook
 // transfers on slow links.
 var readHeaderTimeout = 10 * time.Second
+
+// maxHeaderBytes bounds a request's line and headers together; net/http
+// answers 431 past it. A signed request's headers take a few KB, and the rest
+// leaves room for a long search query in the URL. Without it net/http reads
+// up to 1 MB per request from clients that have not authenticated.
+const maxHeaderBytes = 64 << 10
 
 // idleTimeout closes keep-alive connections that sit unused, so idle sockets
 // cannot accumulate either. Clients reconnect transparently.
