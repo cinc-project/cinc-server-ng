@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cinc-project/cinc-server-ng/internal/api"
@@ -167,6 +168,11 @@ type Options struct {
 	// embedding tests inject a specific store.Backend (e.g. a shared in-memory
 	// SQLite DB).
 	Backend store.Backend
+
+	// certs, set by a Runner, is the certificate it already loaded, and ctx ends
+	// an attempt to open the store.
+	certs *certLoader
+	ctx   context.Context
 }
 
 // The default body caps, Chef Infra Server's: opscode_erchef's
@@ -529,10 +535,9 @@ func New(opts Options) (_ *Server, err error) {
 		}
 		opts.ExternalURL = base
 	}
-	var certs *certLoader
-	if opts.TLSCertFile != "" || opts.TLSKeyFile != "" {
-		var err error
-		if certs, err = newCertLoader(opts.TLSCertFile, opts.TLSKeyFile, opts.TLSMinVersion); err != nil {
+	certs := opts.certs
+	if certs == nil {
+		if certs, err = opts.loadCerts(); err != nil {
 			return nil, err
 		}
 	}
@@ -545,7 +550,9 @@ func New(opts Options) (_ *Server, err error) {
 			_ = st.Close() // already failing; a close error adds nothing
 		}
 	}()
+	var unknownOutcomes atomic.Int64
 	st.OnUnknownOutcome(func(org, coll, key string, err error) {
+		unknownOutcomes.Add(1)
 		opts.Logger.Error("a write failed without saying whether it was stored; reading back what is",
 			"org", org, "collection", coll, "key", key, "error", err)
 	})
@@ -773,6 +780,17 @@ func New(opts Options) (_ *Server, err error) {
 		api.WithLogger(opts.Logger),
 	)
 	s.api = apiInstance
+	apiInstance.Metrics().Gauge("cinc_server_ng_store_held",
+		"1 while this server is sure that it owns its store; it answers 503 otherwise",
+		func() float64 {
+			if st.Held() {
+				return 1
+			}
+			return 0
+		})
+	apiInstance.Metrics().CounterFunc("cinc_server_ng_store_unknown_outcomes_total",
+		"Writes that failed without saying whether they were stored, so that what is stored was read back",
+		func() float64 { return float64(unknownOutcomes.Load()) })
 	handler := s.enforceBodySize(apiInstance.Handler())
 	if !opts.DisableAuth {
 		handler = s.authMiddleware(handler)
@@ -781,6 +799,9 @@ func New(opts Options) (_ *Server, err error) {
 	// signature: an unacceptable version is a 406 even unsigned, and a 401
 	// carries the negotiation header too.
 	handler = api.WithAPIVersion(handler)
+	// Judge the store before anything reads it, and inside the measurements, so
+	// that an outage shows in them.
+	handler = s.whileHeld(handler)
 	// Measure outside authentication, so requests rejected before they reach a
 	// route are counted too — a flood of bad credentials is worth seeing.
 	handler = apiInstance.Instrument(handler)
@@ -794,6 +815,14 @@ func New(opts Options) (_ *Server, err error) {
 	handler = api.WithoutTrailingSlash(handler)
 	s.handler = handler
 	return s, nil
+}
+
+// loadCerts loads the configured certificate, or returns nil if there is none.
+func (o *Options) loadCerts() (*certLoader, error) {
+	if o.TLSCertFile == "" && o.TLSKeyFile == "" {
+		return nil, nil
+	}
+	return newCertLoader(o.TLSCertFile, o.TLSKeyFile, o.TLSMinVersion)
 }
 
 // generateKeys generates n RSA key pairs concurrently and returns them in order.
@@ -823,44 +852,56 @@ func generateKeys(n int) ([]*rsa.PrivateKey, error) {
 
 // Start binds the listener and serves in a background goroutine.
 func (s *Server) Start() error {
-	ln, err := net.Listen("tcp", s.opts.Addr)
-	if err != nil {
+	var err error
+	if s.httpSrv, s.listener, s.url, err = listen(&s.opts, s.certs, s.handler, s.failed); err != nil {
 		return err
 	}
-	if s.opts.MaxConnections > 0 {
-		ln = limitListener(ln, s.opts.MaxConnections)
-	}
-	s.listener = ln
-	s.url = "http://" + ln.Addr().String()
-	s.httpSrv = &http.Server{
-		Handler:           s.handler,
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       idleTimeout,
-		MaxHeaderBytes:    maxHeaderBytes,
-	}
-	serve := s.httpSrv.Serve
-	if s.certs != nil {
-		s.url = "https://" + ln.Addr().String()
-		s.httpSrv.TLSConfig = s.certs.config()
-		// The certificate comes from TLSConfig.GetCertificate, so no files here.
-		serve = func(ln net.Listener) error { return s.httpSrv.ServeTLS(ln, "", "") }
-	}
-	go func() {
-		// ErrServerClosed is Stop. Anything else means the process is up but
-		// answers nobody.
-		if err := serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.opts.Logger.Error("stopped serving: the listener failed", "error", err)
-			s.failed <- fmt.Errorf("serve %s: %w", s.url, err)
-		}
-	}()
-
-	s.stopSweep, s.sweepDone = make(chan struct{}), make(chan struct{})
-	go s.sweepSandboxes(s.stopSweep, s.sweepDone)
+	s.startSweep()
 
 	// Warm the serving path so the first real client request is not the one that
 	// pays for cold connection handling, code paths, pools, and GC heap growth.
 	s.prewarm()
 	return nil
+}
+
+// listen binds opts.Addr and serves handler on it, delivering to failed the
+// error that ends serving, unless it was the returned server being closed.
+func listen(opts *Options, certs *certLoader, handler http.Handler, failed chan<- error) (*http.Server, net.Listener, string, error) {
+	ln, err := net.Listen("tcp", opts.Addr)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if opts.MaxConnections > 0 {
+		ln = limitListener(ln, opts.MaxConnections)
+	}
+	url := "http://" + ln.Addr().String()
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+	serve := srv.Serve
+	if certs != nil {
+		url = "https://" + ln.Addr().String()
+		srv.TLSConfig = certs.config()
+		// The certificate comes from TLSConfig.GetCertificate, so no files here.
+		serve = func(ln net.Listener) error { return srv.ServeTLS(ln, "", "") }
+	}
+	go func() {
+		// ErrServerClosed is Stop. Anything else means the process is up but
+		// answers nobody.
+		if err := serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			opts.Logger.Error("stopped serving: the listener failed", "error", err)
+			failed <- fmt.Errorf("serve %s: %w", url, err)
+		}
+	}()
+	return srv, ln, url, nil
+}
+
+func (s *Server) startSweep() {
+	s.stopSweep, s.sweepDone = make(chan struct{}), make(chan struct{})
+	go s.sweepSandboxes(s.stopSweep, s.sweepDone)
 }
 
 // sweepSandboxes reclaims expired sandboxes and the files only they named,
@@ -896,7 +937,13 @@ const closeGrace = 2 * time.Second
 // closes the SQLite handle). It returns ctx's error if work was still in
 // progress when ctx ended.
 func (s *Server) Stop(ctx context.Context) error {
-	if s.httpSrv == nil {
+	return s.stop(ctx, s.httpSrv)
+}
+
+// stop is Stop for a server whose requests arrive through httpSrv, or not at
+// all if it is nil.
+func (s *Server) stop(ctx context.Context, httpSrv *http.Server) error {
+	if httpSrv == nil && s.stopSweep == nil {
 		return s.store.Close()
 	}
 	var swept <-chan struct{}
@@ -904,11 +951,13 @@ func (s *Server) Stop(ctx context.Context) error {
 		close(s.stopSweep)
 		s.stopSweep, swept = nil, s.sweepDone
 	}
-	err := s.httpSrv.Shutdown(ctx)
-	if err != nil {
-		// The deadline passed with requests still in flight: cut them off rather
-		// than leave them running against a closed store.
-		_ = s.httpSrv.Close()
+	var err error
+	if httpSrv != nil {
+		if err = httpSrv.Shutdown(ctx); err != nil {
+			// The deadline passed with requests still in flight: cut them off
+			// rather than leave them running against a closed store.
+			_ = httpSrv.Close()
+		}
 	}
 	if swept != nil {
 		select {

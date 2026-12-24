@@ -172,6 +172,11 @@ func (a *API) Metrics() *metrics.Registry { return a.stats.registry }
 // Accept that prefers text/plain (every scraper's) gets Prometheus exposition.
 // The JSON is erchef's shape (metrics.WriteJSON).
 func (a *API) statsHandler(w http.ResponseWriter, r *http.Request) {
+	WriteStats(w, r, a.stats.registry)
+}
+
+// WriteStats answers a request for /_stats with what is in registry.
+func WriteStats(w http.ResponseWriter, r *http.Request, registry *metrics.Registry) {
 	var text bool
 	switch format := r.URL.Query().Get("format"); {
 	case !r.URL.Query().Has("format"):
@@ -183,7 +188,7 @@ func (a *API) statsHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotAcceptable, "Unsupported format: "+format)
 		return
 	}
-	families := a.stats.registry.Gather()
+	families := registry.Gather()
 	if text {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.WriteHeader(http.StatusOK)

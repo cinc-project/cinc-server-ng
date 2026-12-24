@@ -62,7 +62,12 @@ up, and keep it out of error messages.
 
 **Ownership.** `Open` returns a store this process alone owns, or an
 `*connector.OwnedError`. `Held` reports, without I/O, whether that is still
-certain.
+certain. Every write must check it, in the same transaction, and return
+`ErrNotOwner` once another process is the owner, even a delete that finds nothing.
+Close the channel `Lost` returns as soon as you know, and look for it now and
+then while there are no writes. The server then drops everything it derived from
+the store and calls `Open` again. Run `backendtest.RunShared` if more than one
+process can reach the store.
 
 **Optional interfaces** (`ObjectViewer`, `BlobViewer`) may only save copying. The
 conformance suite runs with them hidden as well.

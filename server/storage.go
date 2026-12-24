@@ -32,7 +32,11 @@ func buildStore(opts Options) (*store.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := conn.Open(context.Background(), o)
+	ctx := opts.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	b, err := conn.Open(ctx, o)
 	if err != nil {
 		return nil, fmt.Errorf("open storage %q (%s): %w", conn.Name, o.Describe(), err)
 	}

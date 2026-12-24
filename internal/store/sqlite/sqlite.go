@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -28,7 +29,16 @@ type migration struct {
 	version int
 	name    string
 	up      func(q querier) error
+	// usableBy is the schema version of the oldest server that can go on using
+	// the database after this migration, so that one which only adds something
+	// does not stop a rollback. Zero means none older. It is never below
+	// ownedVersion: an older server does not check who owns the database.
+	usableBy int
 }
+
+// ownedVersion is the first schema version whose servers own the database they
+// use, and that records what usableBy says.
+const ownedVersion = 3
 
 // migrations is the ordered, append-only schema history. To evolve the schema,
 // append a new entry with the next version; never edit or reorder existing ones.
@@ -62,6 +72,20 @@ ALTER TABLE objects ADD COLUMN updated_by TEXT;`)
 			return err
 		},
 	},
+	{
+		version: ownedVersion,
+		name:    "store owner",
+		up: func(q querier) error {
+			_, err := q.Exec(`
+CREATE TABLE store_owner (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  token TEXT NOT NULL, holder TEXT NOT NULL, since INTEGER NOT NULL);
+CREATE TABLE schema_usable_by (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  version INTEGER NOT NULL, as_of INTEGER NOT NULL);`)
+			return err
+		},
+	},
 }
 
 // querier is the subset of *sql.DB / *sql.Tx the data methods use, so the same
@@ -91,23 +115,20 @@ type Backend struct {
 	q   querier
 	rq  querier
 
-	stObjGet    *sql.Stmt // reader pool: SELECT one object body
-	stObjPut    *sql.Stmt // writer pool: upsert one object
-	stObjCreate *sql.Stmt // writer pool: insert-if-absent one object
-	stObjUpdate *sql.Stmt // writer pool: replace one existing object
-	stObjDelete *sql.Stmt // writer pool: delete one object
+	stObjGet *sql.Stmt // reader pool: SELECT one object body
 
-	stHasOrg     *sql.Stmt // reader pool: org-existence probe (run on every request)
-	stBlobGet    *sql.Stmt // reader pool: SELECT one blob body
-	stBlobHas    *sql.Stmt // reader pool: blob-existence probe (cookbook upload)
-	stBlobPut    *sql.Stmt // writer pool: upsert one blob
-	stBlobDelete *sql.Stmt // writer pool: delete one blob
+	stOwned   *sql.Stmt // writer pool: ownership check of every write transaction
+	stHasOrg  *sql.Stmt // reader pool: org-existence probe (run on every request)
+	stBlobGet *sql.Stmt // reader pool: SELECT one blob body
+	stBlobHas *sql.Stmt // reader pool: blob-existence probe (cookbook upload)
 
 	// cw, when non-nil, batches writes through a single coalescing committer
 	// (WithGroupCommit). It is set only on the top-level Backend; the Tx view and
 	// the coalescer's own per-batch view leave it nil, so writes made through
 	// those run directly on their transaction connection.
 	cw *coalescer
+
+	own *owner // set only on the top-level Backend
 }
 
 // Option configures an optional Backend behavior at Open time.
@@ -116,6 +137,7 @@ type Option func(*config)
 // config holds the resolved Open options.
 type config struct {
 	groupCommit bool
+	noLock      bool // set by tests: behave as where file locks do not work
 }
 
 // WithGroupCommit enables the coalescing writer: instead of committing every
@@ -140,8 +162,23 @@ func Open(path string, opts ...Option) (*Backend, error) {
 	if err := securePath(path); err != nil {
 		return nil, err
 	}
+	// Owned before anything is changed or read.
+	file, err := databaseFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var lockFile *os.File
+	if file != "" && !cfg.noLock {
+		if lockFile, err = lock(path, file); err != nil {
+			return nil, err
+		}
+	}
+	own := &owner{file: file, lock: lockFile, lost: make(chan struct{}), closed: make(chan struct{})}
 	db, err := sql.Open("sqlite", dsnWithPragmas(path))
 	if err != nil {
+		if lockFile != nil {
+			_ = lockFile.Close() // already failing; a close error adds nothing
+		}
 		return nil, err
 	}
 	// SQLite (even in WAL) admits exactly one writer at a time. With Go's default
@@ -151,7 +188,7 @@ func Open(path string, opts ...Option) (*Backend, error) {
 	// a single connection turns that into a cheap in-process queue: writes serialize
 	// on Go's connection mutex instead of spinning inside SQLite.
 	db.SetMaxOpenConns(1)
-	b := &Backend{db: db, q: db, rdb: db, rq: db}
+	b := &Backend{db: db, q: db, rdb: db, rq: db, own: own}
 
 	// WAL admits many readers concurrently with the single writer. Capping the
 	// writer pool to one connection is right for writes, but forcing reads through
@@ -164,7 +201,7 @@ func Open(path string, opts ...Option) (*Backend, error) {
 	if !isMemory(path) {
 		rdb, err := sql.Open("sqlite", dsnWithPragmas(path)+"&_pragma=query_only=true")
 		if err != nil {
-			_ = db.Close() // already failing; a close error adds nothing
+			_ = b.Close() // already failing; a close error adds nothing
 			return nil, err
 		}
 		readers := max(4, runtime.NumCPU())
@@ -178,12 +215,19 @@ func Open(path string, opts ...Option) (*Backend, error) {
 		_ = b.Close() // already failing; a close error adds nothing
 		return nil, err
 	}
+	if err := b.takeOwnership(path); err != nil {
+		_ = b.Close() // already failing; a close error adds nothing
+		return nil, err
+	}
 	if err := b.prepare(); err != nil {
 		_ = b.Close() // already failing; a close error adds nothing
 		return nil, err
 	}
 	if cfg.groupCommit {
 		b.cw = newCoalescer(b)
+	}
+	if !isMemory(path) {
+		go b.watchOwner()
 	}
 	return b, nil
 }
@@ -277,9 +321,9 @@ func (c *coalescer) txView(tx *sql.Tx) *Backend {
 // each job still gets its true result. A failed commit fails every job instead: it may have landed, and
 // a job run again would answer for the second run (a delete would find nothing to delete).
 func (c *coalescer) runBatch(batch []*writeJob) {
-	tx, err := c.b.db.Begin()
+	tx, err := c.b.begin(context.Background())
 	if err != nil {
-		c.fail(batch, connector.NotApplied(err))
+		c.fail(batch, err)
 		return
 	}
 	tb := c.txView(tx)
@@ -307,9 +351,9 @@ func (c *coalescer) runBatch(batch []*writeJob) {
 // overwrites any result it captures.
 func (c *coalescer) runIsolated(batch []*writeJob) {
 	for _, j := range batch {
-		tx, err := c.b.db.Begin()
+		tx, err := c.b.begin(context.Background())
 		if err != nil {
-			j.done <- connector.NotApplied(err)
+			j.done <- err
 			continue
 		}
 		err = j.apply(c.txView(tx))
@@ -390,16 +434,7 @@ func (b *Backend) prepare() error {
 	if b.stObjGet, err = b.rdb.Prepare(sqlObjGet); err != nil {
 		return err
 	}
-	if b.stObjPut, err = b.db.Prepare(sqlObjPut); err != nil {
-		return err
-	}
-	if b.stObjCreate, err = b.db.Prepare(sqlObjCreate); err != nil {
-		return err
-	}
-	if b.stObjUpdate, err = b.db.Prepare(sqlObjUpdate); err != nil {
-		return err
-	}
-	if b.stObjDelete, err = b.db.Prepare(sqlObjDelete); err != nil {
+	if b.stOwned, err = b.db.Prepare(sqlOwned); err != nil {
 		return err
 	}
 	if b.stHasOrg, err = b.rdb.Prepare(sqlHasOrg); err != nil {
@@ -409,12 +444,6 @@ func (b *Backend) prepare() error {
 		return err
 	}
 	if b.stBlobHas, err = b.rdb.Prepare(sqlBlobHas); err != nil {
-		return err
-	}
-	if b.stBlobPut, err = b.db.Prepare(sqlBlobPut); err != nil {
-		return err
-	}
-	if b.stBlobDelete, err = b.db.Prepare(sqlBlobDelete); err != nil {
 		return err
 	}
 	return nil
@@ -430,28 +459,17 @@ func (b *Backend) queryRow(st *sql.Stmt, query string, args ...any) *sql.Row {
 	return b.rq.QueryRow(query, args...)
 }
 
-// exec runs a write through the prepared statement st when set, else as raw SQL
-// on q (the path taken inside a Tx).
-func (b *Backend) exec(st *sql.Stmt, query string, args ...any) (sql.Result, error) {
-	if st != nil {
-		return st.Exec(args...)
-	}
-	return b.q.Exec(query, args...)
-}
-
-// coalesce runs the write fn either through the group-commit coalescer (when
-// enabled on this Backend) or directly. fn is written once against a *Backend:
-// run directly it sees the prepared statements and writes in autocommit; run by
-// the coalescer it receives a batch-transaction view (cw and stmts nil), so the
-// same body takes its in-transaction path (raw SQL on the shared tx). The fn may
-// run more than once if a job in its batch fails and the rest are retried, so it
-// must be safe to repeat — every write method here is (it only issues SQL and
-// overwrites any captured result).
+// coalesce runs the write fn in a transaction that checks ownership: one the
+// group-commit coalescer shares between the writes that are waiting (when
+// enabled on this Backend), the one b is already bound to, or one of its own. fn
+// may run more than once if a job in its batch fails and the rest are retried,
+// so it must be safe to repeat: every write method here is (it only issues SQL
+// and overwrites any captured result).
 func (b *Backend) coalesce(fn func(tb *Backend) error) error {
 	if b.cw != nil {
 		return b.cw.submit(fn)
 	}
-	return fn(b)
+	return b.atomically(fn)
 }
 
 // Connector describes the SQLite store.
@@ -534,6 +552,11 @@ func applyMigrations(db *sql.DB, migs []migration) error {
 		last = migs[len(migs)-1].version
 	}
 	if current > last {
+		var usableBy int
+		// Believed only if the newest migration vouched for it.
+		if err := db.QueryRow(`SELECT version FROM schema_usable_by WHERE as_of=?`, current).Scan(&usableBy); err == nil && usableBy <= last {
+			return nil
+		}
 		return fmt.Errorf("database schema is version %d but this cinc-server-ng only knows up to %d; upgrade the binary", current, last)
 	}
 	for _, m := range migs {
@@ -551,6 +574,17 @@ func applyMigrations(db *sql.DB, migs []migration) error {
 		if _, err := tx.Exec(`INSERT INTO schema_migrations(version) VALUES (?)`, m.version); err != nil {
 			tx.Rollback()
 			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+		if m.version >= ownedVersion {
+			usableBy := m.usableBy
+			if usableBy == 0 {
+				usableBy = m.version
+			}
+			// Never lowered: an earlier migration's demand still stands.
+			if _, err := tx.Exec(`INSERT INTO schema_usable_by(id,version,as_of) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET version=max(version,excluded.version), as_of=excluded.as_of`, max(usableBy, ownedVersion), m.version); err != nil {
+				tx.Rollback()
+				return fmt.Errorf("record migration %d: %w", m.version, err)
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -574,7 +608,7 @@ func (b *Backend) Get(ctx context.Context, org, coll, key string) ([]byte, bool,
 func (b *Backend) Put(ctx context.Context, org, coll, key string, val []byte, st connector.Stamp) error {
 	at, by := nanos(st.At), text(st.By)
 	return b.coalesce(func(tb *Backend) error {
-		res, err := tb.exec(tb.stObjPut, sqlObjPut, org, coll, key, val, at, at, by)
+		res, err := tb.q.Exec(sqlObjPut, org, coll, key, val, at, at, by)
 		return orgWritten(res, err)
 	})
 }
@@ -598,7 +632,7 @@ func orgWritten(res sql.Result, err error) error {
 func (b *Backend) Create(ctx context.Context, org, coll, key string, val []byte, st connector.Stamp) error {
 	at, by := nanos(st.At), text(st.By)
 	return b.coalesce(func(tb *Backend) error {
-		res, err := tb.exec(tb.stObjCreate, sqlObjCreate, org, coll, key, val, at, at, by)
+		res, err := tb.q.Exec(sqlObjCreate, org, coll, key, val, at, at, by)
 		if err != nil {
 			return err
 		}
@@ -642,7 +676,7 @@ func (b *Backend) CreateAll(ctx context.Context, org string, writes []connector.
 func (b *Backend) Update(ctx context.Context, org, coll, key string, val []byte, st connector.Stamp) error {
 	at, by := nanos(st.At), text(st.By)
 	return b.coalesce(func(tb *Backend) error {
-		res, err := tb.exec(tb.stObjUpdate, sqlObjUpdate, val, at, by, org, coll, key)
+		res, err := tb.q.Exec(sqlObjUpdate, val, at, by, org, coll, key)
 		return objectWritten(res, err)
 	})
 }
@@ -692,7 +726,7 @@ func (b *Backend) Meta(ctx context.Context, org, coll, key string) (connector.Me
 
 func (b *Backend) SetMeta(ctx context.Context, org, coll, key string, m connector.Meta) error {
 	return b.coalesce(func(tb *Backend) error {
-		res, err := tb.exec(nil, sqlObjSetMeta, nanos(m.CreatedAt), nanos(m.UpdatedAt), text(m.UpdatedBy), org, coll, key)
+		res, err := tb.q.Exec(sqlObjSetMeta, nanos(m.CreatedAt), nanos(m.UpdatedAt), text(m.UpdatedBy), org, coll, key)
 		return objectWritten(res, err)
 	})
 }
@@ -726,13 +760,7 @@ func (b *Backend) Delete(ctx context.Context, org, coll, key string) ([]byte, bo
 	err := b.coalesce(func(tb *Backend) error {
 		old, existed = nil, false
 		var body []byte
-		var err error
-		if tb.stObjDelete != nil {
-			err = tb.stObjDelete.QueryRow(org, coll, key).Scan(&body)
-		} else {
-			// The write connection, or the transaction's.
-			err = tb.q.QueryRow(sqlObjDelete, org, coll, key).Scan(&body)
-		}
+		err := tb.q.QueryRow(sqlObjDelete, org, coll, key).Scan(&body)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -803,7 +831,7 @@ func (b *Backend) Collections(ctx context.Context, org string) ([]string, error)
 
 func (b *Backend) PutBlob(ctx context.Context, org, checksum string, data []byte) error {
 	return b.coalesce(func(tb *Backend) error {
-		return orgWritten(tb.exec(tb.stBlobPut, sqlBlobPut, org, checksum, data))
+		return orgWritten(tb.q.Exec(sqlBlobPut, org, checksum, data))
 	})
 }
 
@@ -830,7 +858,7 @@ func (b *Backend) HasBlob(ctx context.Context, org, checksum string) (bool, erro
 
 func (b *Backend) DeleteBlob(ctx context.Context, org, checksum string) error {
 	return b.coalesce(func(tb *Backend) error {
-		_, err := tb.exec(tb.stBlobDelete, sqlBlobDelete, org, checksum)
+		_, err := tb.q.Exec(sqlBlobDelete, org, checksum)
 		return err
 	})
 }
@@ -927,9 +955,9 @@ func (b *Backend) HasOrg(ctx context.Context, name string) (bool, error) {
 // queries through the transaction, so it observes its own writes and nothing is
 // visible to other connections until commit.
 func (b *Backend) Tx(ctx context.Context, fn func(tx connector.Tx) error) error {
-	sqlTx, err := b.db.Begin()
+	sqlTx, err := b.begin(ctx)
 	if err != nil {
-		return connector.NotApplied(err)
+		return err
 	}
 	// Inside the transaction both reads and writes use the tx connection so it
 	// observes its own uncommitted writes (the reader pool would only see the last
@@ -952,24 +980,23 @@ func (b *Backend) Ping(ctx context.Context) error {
 	return b.rdb.QueryRowContext(ctx, "PRAGMA schema_version").Scan(&v)
 }
 
-// Held implements connector.Backend.
-func (b *Backend) Held() bool { return true }
-
-// Lost implements connector.Backend.
-func (b *Backend) Lost() <-chan struct{} { return nil }
-
 func (b *Backend) Close() error {
+	if !b.own.end() {
+		return nil
+	}
 	// Stop the coalescing writer first so no batch is mid-commit on the writer
 	// pool when we close it (and so its goroutine exits).
 	if b.cw != nil {
 		b.cw.close()
 	}
+	// Let go of the database, unless it has another owner by now. The lock says
+	// so too, but not where locks do not work.
+	_, _ = b.db.Exec(`DELETE FROM store_owner WHERE token=?`, b.own.token) // the next owner replaces it anyway
 	// db.Close releases statements prepared against the pool, but close them
 	// explicitly first for orderly teardown (and to release reader-pool
 	// statements before that pool closes below). Each is nil-safe to close.
 	for _, st := range []*sql.Stmt{
-		b.stObjGet, b.stObjPut, b.stObjCreate, b.stObjUpdate, b.stObjDelete,
-		b.stHasOrg, b.stBlobGet, b.stBlobHas, b.stBlobPut, b.stBlobDelete,
+		b.stOwned, b.stObjGet, b.stHasOrg, b.stBlobGet, b.stBlobHas,
 	} {
 		if st != nil {
 			_ = st.Close() // db.Close releases these anyway; its error is the one returned
@@ -979,6 +1006,12 @@ func (b *Backend) Close() error {
 	if b.rdb != nil && b.rdb != b.db {
 		if rerr := b.rdb.Close(); err == nil {
 			err = rerr
+		}
+	}
+	// Last, so that the next owner finds everything this one wrote.
+	if b.own.lock != nil {
+		if lerr := b.own.lock.Close(); err == nil {
+			err = lerr
 		}
 	}
 	return err

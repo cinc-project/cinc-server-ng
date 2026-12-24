@@ -54,6 +54,7 @@ type statusIndexing struct {
 
 // registerSystemRoutes wires server-level, unauthenticated status endpoints.
 func (a *API) registerSystemRoutes(mux *recordingMux) {
+	mux.HandleFunc("GET "+LivePath, func(w http.ResponseWriter, _ *http.Request) { WriteLive(w) })
 	mux.HandleFunc("GET /_status", func(w http.ResponseWriter, r *http.Request) {
 		if a.draining.Load() {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "draining"})
@@ -75,6 +76,26 @@ func (a *API) registerSystemRoutes(mux *recordingMux) {
 		}
 		writeJSON(w, code, resp)
 	})
+}
+
+// LivePath answers 200 for as long as the process can answer at all, whatever
+// the state of its store: it is for a supervisor deciding whether to restart
+// it. A restart cures no outage of a database, and loses the client's patience.
+// /_status says whether to send it requests.
+const LivePath = "/_live"
+
+// WriteLive answers a request for LivePath.
+func WriteLive(w http.ResponseWriter) { writeJSON(w, http.StatusOK, map[string]any{"status": "alive"}) }
+
+// WriteUnavailable answers a request that cannot be served in the named state.
+// A Chef client retries a 503 for a minute or more.
+func WriteUnavailable(w http.ResponseWriter, r *http.Request, state string) {
+	w.Header().Set("Retry-After", "5")
+	if r.URL.Path == "/_status" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": state})
+		return
+	}
+	writeError(w, http.StatusServiceUnavailable, "the server is not ready ("+state+"), please try again")
 }
 
 // pingEvery is how long a health check's result stands for later ones.
@@ -141,6 +162,7 @@ func (a *API) pingStore(ctx context.Context) string {
 // /server_api_version is not one: erchef signs it like any API route.
 var SystemPaths = map[string]bool{
 	"/_status": true,
+	LivePath:   true,
 }
 
 // Drain marks the server as shutting down: from now on /_status answers 503,
