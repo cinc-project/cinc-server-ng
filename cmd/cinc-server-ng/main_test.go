@@ -484,3 +484,14 @@ func TestKeyOutTightensAnExistingFile(t *testing.T) {
 		t.Errorf("key file does not hold just the key: %.80q", got)
 	}
 }
+
+// --orgs "" means no organizations, not the library's default one.
+func TestEmptyOrgsFlag(t *testing.T) {
+	f, err := parseFlags([]string{"--orgs", ""}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orgs := f.serverOptions(nil).Orgs; orgs == nil || len(orgs) != 0 {
+		t.Errorf("Orgs = %#v, want empty and not nil", orgs)
+	}
+}

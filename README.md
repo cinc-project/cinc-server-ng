@@ -182,6 +182,20 @@ later created under it starts fresh. As on Chef Infra Server, a renamed client
 loses its default key until one is added. An environment is renamed the same way and keeps
 its ACL; nodes and roles that name it keep the old name, as on Chef Infra Server.
 
+## Install on Linux
+
+Every [release](https://github.com/cinc-project/cinc-server-ng/releases) has
+`.deb` and `.rpm` packages for amd64 and arm64, for running a long-lived server
+on Debian, Ubuntu, Red Hat Enterprise Linux and their relatives. They include a
+systemd service that serves HTTPS on port 443 and keeps its state in SQLite:
+
+```sh
+sudo apt install ./cinc-server-ng_<version>_linux_amd64.deb   # or: sudo dnf install ./<file>.rpm
+sudo systemctl enable --now cinc-server-ng
+```
+
+[docs/INSTALL.md](docs/INSTALL.md) goes from the download to a first node.
+
 ## Use as a binary
 
 ```sh

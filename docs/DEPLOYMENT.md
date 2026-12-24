@@ -4,6 +4,9 @@ This covers running the standalone binary where real clients reach it over
 HTTPS: serving TLS directly, putting it behind a reverse proxy or load
 balancer, and stopping it without dropping requests.
 
+To install the `.deb` or `.rpm` package, which sets up a systemd service with
+HTTPS already on, start with [INSTALL.md](INSTALL.md).
+
 ## Topologies
 
 | topology | TLS terminates at | cinc-server-ng flags |
