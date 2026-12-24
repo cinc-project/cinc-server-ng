@@ -1,13 +1,13 @@
 # Installing cinc-server-ng on Linux
 
 This takes you from a fresh Debian, Ubuntu or Red Hat family machine to a
-running server with an organization, a user and a first node. The packages are
+running server with an organization, a user and a first managed node. The packages are
 tested on Debian 12 and 13, Ubuntu 22.04 and 24.04, and Rocky Linux 8, 9 and 10.
 
 You need a machine for the server with port 443 free, and a workstation with
 the [`cinc` command line](https://github.com/cinc-project/cinc-cli), v0.32.0 or
-later, a single binary from its [releases
-page](https://github.com/cinc-project/cinc-cli/releases). Nodes and the
+later, a single binary ([how to install
+it](https://github.com/cinc-project/cinc-cli#install)). Nodes and the
 workstation must be able to resolve the server's host name; `chef.example.com` stands for it below. Set that name on the server
 before starting it for the first time (`sudo hostnamectl set-hostname
 chef.example.com`), because the generated certificate is made out to it.
@@ -76,10 +76,10 @@ ssh chef.example.com rm pivotal.pem
 
 `pivotal` has full control of the server, so treat its key like a root password.
 
-Create a profile. The organization in the URL is the one you create next:
+Create a profile for it. The organization in the URL is the one you create next:
 
 ```sh
-cinc config create \
+cinc config create --profile pivotal \
   --server-url https://chef.example.com/organizations/myorg \
   --client-name pivotal --client-key ~/.cinc/pivotal.pem
 ```
@@ -90,45 +90,60 @@ different one means something is intercepting the connection. With a certificate
 from a public CA there is no question.
 
 ```sh
-cinc org list
+cinc org list --profile pivotal
 ```
 
-An empty list means you are connected: a new server has no organizations.
+An empty list means you are connected: a new server has no organizations. Until
+you create `myorg`, `cinc config validate` reports `Cannot find org myorg`.
 
 ## 4. Create an organization and a user
 
 ```sh
-cinc org create myorg "My Organization" --filename myorg-validator.pem
-cinc user create alice --email alice@example.com --key-file ~/.cinc/alice.pem
-cinc org member add alice
-cinc group member add admins alice
+cinc org create myorg "My Organization" --filename myorg-validator.pem --profile pivotal
+cinc user create alice --email alice@example.com --key-file ~/.cinc/alice.pem --profile pivotal
+cinc org member add alice --profile pivotal
+cinc group member add admins alice --profile pivotal
 ```
 
-`cinc user create` asks for a password. The last command makes `alice` an admin
-of the organization; leave it out for an ordinary member.
-`myorg-validator.pem` lets new nodes register themselves, and the server does
-not show it again, so keep it safe.
+`cinc user create` asks for a password, which only the web console uses. The last
+command makes `alice` an admin of the organization; leave it out for an ordinary
+member. `myorg-validator.pem` lets new nodes register themselves. You need it only
+to set nodes up by hand, and the server does not show it again. If you lose it, an
+admin can replace it, which stops the old one working:
+`cinc client reregister myorg-validator --key-file myorg-validator.pem`.
 
-For everyday work, switch the profile to `alice`:
+For everyday work, make `alice` the default profile:
 
 ```sh
 cinc config create \
   --server-url https://chef.example.com/organizations/myorg \
   --client-name alice --client-key ~/.cinc/alice.pem
+cinc config validate
 ```
+
+Keep the `pivotal` profile: creating another user or organization takes
+`--profile pivotal`, since an admin of one organization may not.
 
 ## 5. Add a node
 
-From the workstation, over SSH:
+From the workstation, over SSH. The node needs `curl`, and `<user>` must be able
+to run `sudo` there without a password. Log in once with `ssh` first, which adds
+the node's host key to your `known_hosts`:
 
 ```sh
-cinc node bootstrap node1.example.com --ssh-user <user> --node-name node1
+ssh <user>@node1.example.com sudo -n true
+cinc node bootstrap node1.example.com --ssh-user <user> --node-name node1 \
+  --ssh-identity-file ~/.ssh/id_ed25519
 cinc node list
 ```
 
 This installs Cinc Client on the node, copies the certificates you trust to it,
-registers it and does a first run. The node's SSH host key must already be in
-your `known_hosts`.
+registers it and does a first run. It prints nothing until it is done, which can
+take a few minutes. Unlike `ssh`, it does not try the keys in `~/.ssh` by itself:
+name one as above, or leave the option out if your key is in an SSH agent.
+
+If it fails, it has usually already registered the node, and a second try is
+refused with `client "node1" already exists`. Run `cinc client delete node1` first.
 
 To set a node up by hand instead, install Cinc Client on it, copy
 `myorg-validator.pem` to `/etc/cinc/` and the server's certificate,
@@ -142,7 +157,95 @@ validation_key         '/etc/cinc/myorg-validator.pem'
 ```
 
 Run `sudo cinc-client` on it. Delete the validator key from the node after that
-first run.
+first run. The node is named after its fully qualified host name; to choose
+another, add `node_name 'node1'` to `client.rb` before the first run.
+
+## 6. Manage the node
+
+The node is registered, but it has nothing to do, and Cinc Client does not run
+again by itself. This cookbook fixes both: it writes a file, and sets up a systemd
+timer that runs Cinc Client every 30 minutes. On the workstation:
+
+```sh
+mkdir -p cookbooks/base/recipes
+cat > cookbooks/base/metadata.rb <<'EOF'
+name 'base'
+version '0.1.0'
+EOF
+cat > cookbooks/base/recipes/default.rb <<'EOF'
+file '/etc/motd' do
+  content "Managed by Cinc\n"
+end
+
+chef_client_systemd_timer 'cinc-client' do
+  interval '30min'
+end
+EOF
+```
+
+Upload it, add it to the node's run-list, and run Cinc Client once more:
+
+```sh
+cinc cookbook upload cookbooks/base
+cinc node run-list add node1 'recipe[base]'
+cinc node ssh name:node1 'sudo cinc-client' --ssh-user <user> \
+  --ssh-identity-file ~/.ssh/id_ed25519
+```
+
+From now on the node picks up changes by itself: raise the version in
+`metadata.rb`, upload again, and it applies them at its next run.
+`cinc node status` shows when each node last ran.
+
+**With a Policyfile** instead of a run-list, put this `Policyfile.rb` beside
+`cookbooks`:
+
+```ruby
+name 'base'
+default_source :supermarket
+run_list 'base::default'
+cookbook 'base', path: 'cookbooks/base'
+```
+
+Lock it and push it to a policy group, then bootstrap new nodes into the group:
+
+```sh
+cinc policy install
+cinc policy push prod
+cinc node bootstrap node2.example.com --ssh-user <user> --node-name node2 \
+  --ssh-identity-file ~/.ssh/id_ed25519 --policy-name base --policy-group prod
+```
+
+To move a node you already have, run `cinc node policy-set node1 prod base`.
+
+## 7. Add the web console (optional)
+
+[cinc-console](https://github.com/cinc-project/cinc-console) is a separate web
+application. It needs a key that lets it act for the users who log in. On the
+server, generate a pair for it and give the server the public half:
+
+```sh
+openssl genrsa -traditional -out webui_priv.pem 2048
+openssl rsa -in webui_priv.pem -pubout -out webui_pub.pem
+sudo install -m 0644 webui_pub.pem /etc/cinc-server-ng/webui_pub.pem
+```
+
+In `/etc/cinc-server-ng/cinc-server-ng.env`, set the flag below, beside any others
+you have there, and run `sudo systemctl restart cinc-server-ng`:
+
+```sh
+CINC_SERVER_NG_OPTS="--webui-key /etc/cinc-server-ng/webui_pub.pem"
+```
+
+Move `webui_priv.pem` to the console's host, and delete it from the server: whoever
+has it can act as any user. The console also needs a copy of
+`/etc/cinc-server-ng/tls/server.crt`, unless you use a certificate from a public
+CA. Then follow [its Compose
+guide](https://github.com/cinc-project/cinc-console/blob/main/deploy/compose/README.md),
+and log in as `alice` with the password from step 4.
+
+If the console refuses a password you know is right, look at
+`journalctl -u cinc-server-ng` for `web UI signature did not verify`: the
+console's private key does not match the server's public one.
 
 ## Files
 
@@ -151,6 +254,7 @@ first run.
 | `/etc/cinc-server-ng/cinc-server-ng.env` | Settings. Your changes are kept on upgrade. |
 | `/etc/cinc-server-ng/tls/` | `server.crt` and `server.key`. |
 | `/etc/cinc-server-ng/keys/pivotal.pem` | The superuser's private key, written by the server. |
+| `/etc/cinc-server-ng/webui_pub.pem` | The console's public key, if you added one in step 7. |
 | `/var/lib/cinc-server-ng/cinc.db` | All state: a SQLite database, with its `-wal` and `-shm` files. |
 
 The service runs as the unprivileged user `cinc-server-ng`. Its log is in the
