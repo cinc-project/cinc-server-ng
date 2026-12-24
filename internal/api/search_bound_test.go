@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -90,7 +91,7 @@ func TestPostingsViewLocksPerLookup(t *testing.T) {
 		}
 	}()
 	for range 200 {
-		if _, ok := planForTest(q, postingsView{ci}); !ok {
+		if _, ok := planForTest(q, postingsView{context.Background(), ci}); !ok {
 			t.Fatal("query not plannable")
 		}
 	}

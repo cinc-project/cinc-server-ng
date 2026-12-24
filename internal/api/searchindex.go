@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"sync"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
@@ -147,31 +148,40 @@ func (f *fieldIndex) lookup(value string) *idSet {
 	return nil
 }
 
-// each calls fn for every value the field holds.
-func (f *fieldIndex) each(fn func(value string, ids *idSet)) {
+// each calls fn for every value the field holds until fn returns false, and
+// reports whether it got through them all.
+func (f *fieldIndex) each(fn func(value string, ids *idSet) bool) bool {
 	if f.values == nil {
-		if !f.ids.empty() {
-			fn(f.value, &f.ids)
-		}
-		return
+		return f.ids.empty() || fn(f.value, &f.ids)
 	}
 	for v, ids := range f.values {
-		fn(v, ids)
+		if !fn(v, ids) {
+			return false
+		}
 	}
+	return true
 }
 
 // collIndex is the inverted index for one collection of one organization. The
 // postings view takes mu for each lookup it makes on the planner's behalf.
 type collIndex struct {
 	mu       sync.RWMutex
+	coll     string
 	merge    bool // node-style attribute precedence merge before flattening
 	fields   map[string]*fieldIndex
 	docTerms map[string][]term
 	all      map[string]struct{}
+
+	// While the index is built, which holds mu throughout, observe leaves the
+	// writes that land in pending, the last for each document, for the build
+	// to apply. pending is nil once it has. Take pendMu after mu, or alone.
+	pendMu  sync.Mutex
+	pending map[string]store.Event
 }
 
-func newCollIndex(merge bool) *collIndex {
+func newCollIndex(coll string, merge bool) *collIndex {
 	return &collIndex{
+		coll:     coll,
 		merge:    merge,
 		fields:   map[string]*fieldIndex{},
 		docTerms: map[string][]term{},
@@ -192,7 +202,7 @@ func (c *collIndex) putRaw(id string, raw []byte) {
 	if c.merge {
 		searchable = nodeSearchDoc(doc)
 	}
-	c.put(id, search.Flatten(searchable))
+	c.put(id, searchFields(c.coll, searchable))
 }
 
 // put replaces a document's entry with the given flattened fields.
@@ -249,9 +259,22 @@ func (c *collIndex) size() int { return len(c.all) }
 // A plan's lookups can therefore see the index at different moments, with
 // writes landing between them. Each lookup is consistent on its own, and a
 // search is no more a snapshot than Solr's eventually-committed index is.
-type postingsView struct{ c *collIndex }
+//
+// Once ctx is done every method gives up and answers with whatever it has,
+// which ends the plan quickly rather than correctly: the caller must check ctx
+// before using the result.
+type postingsView struct {
+	ctx context.Context
+	c   *collIndex
+}
+
+// done reports whether the plan is to be abandoned.
+func (p postingsView) done() bool { return p.ctx.Err() != nil }
 
 func (p postingsView) All() search.DocIDs {
+	if p.done() {
+		return search.DocIDs{}
+	}
 	p.c.mu.RLock()
 	defer p.c.mu.RUnlock()
 	out := make(search.DocIDs, len(p.c.all))
@@ -262,6 +285,9 @@ func (p postingsView) All() search.DocIDs {
 }
 
 func (p postingsView) Exact(field, value string) search.DocIDs {
+	if p.done() {
+		return search.DocIDs{}
+	}
 	p.c.mu.RLock()
 	defer p.c.mu.RUnlock()
 	f, ok := p.c.fields[field]
@@ -277,6 +303,23 @@ func (p postingsView) Exact(field, value string) search.DocIDs {
 	return out
 }
 
+// ExactAny looks value up in each field, which costs the number of fields
+// rather than the number of values they hold.
+func (p postingsView) ExactAny(value string) search.DocIDs {
+	out := search.DocIDs{}
+	if p.done() {
+		return out
+	}
+	p.c.mu.RLock()
+	defer p.c.mu.RUnlock()
+	for _, f := range p.c.fields {
+		if ids := f.lookup(value); ids != nil {
+			ids.addTo(out)
+		}
+	}
+	return out
+}
+
 // Exists is the union of the field's values' documents: keeping a separate
 // per-field document set would cost a set for every field of every document.
 func (p postingsView) Exists(field string) search.DocIDs {
@@ -284,31 +327,46 @@ func (p postingsView) Exists(field string) search.DocIDs {
 }
 
 func (p postingsView) Match(field string, pred func(string) bool) search.DocIDs {
+	out := search.DocIDs{}
+	collect := p.collector(pred, out)
 	p.c.mu.RLock()
 	defer p.c.mu.RUnlock()
-	out := search.DocIDs{}
 	if f, ok := p.c.fields[field]; ok {
-		f.each(func(value string, ids *idSet) {
-			if pred(value) {
-				ids.addTo(out)
-			}
-		})
+		f.each(collect)
 	}
 	return out
 }
 
 func (p postingsView) MatchAny(pred func(string) bool) search.DocIDs {
+	out := search.DocIDs{}
+	collect := p.collector(pred, out)
 	p.c.mu.RLock()
 	defer p.c.mu.RUnlock()
-	out := search.DocIDs{}
 	for _, f := range p.c.fields {
-		f.each(func(value string, ids *idSet) {
-			if pred(value) {
-				ids.addTo(out)
-			}
-		})
+		if !f.each(collect) {
+			break
+		}
 	}
 	return out
+}
+
+// collector returns a function for fieldIndex.each that adds the documents of
+// the values satisfying pred to out, stopping once the plan is abandoned. It
+// checks that before the first value and every so many after, since a check
+// takes a lock and comparing one value usually costs less.
+func (p postingsView) collector(pred func(string) bool, out search.DocIDs) func(string, *idSet) bool {
+	const checkEvery = 256
+	n := 0
+	return func(value string, ids *idSet) bool {
+		if n%checkEvery == 0 && p.done() {
+			return false
+		}
+		n++
+		if pred(value) {
+			ids.addTo(out)
+		}
+		return true
+	}
 }
 
 // searchIndexes holds one index per (organization, collection), built on first
@@ -327,9 +385,9 @@ func indexKey(org, coll string) string { return org + "\x00" + coll }
 // get returns the index for a collection, building it on first use.
 //
 // The build inserts the (write-locked) index into the registry before reading
-// the collection, so a write landing mid-build blocks on that lock and is
-// applied straight after rather than being lost. Applying a write the build
-// already saw is harmless: indexing a document is idempotent.
+// the collection, so a write landing mid-build is either read by it or left in
+// pending and applied straight after, rather than being lost. Applying a write
+// the build already saw is harmless: indexing a document is idempotent.
 func (s *searchIndexes) get(org *store.Org, coll string, merge bool) (*collIndex, error) {
 	key := indexKey(org.Name(), coll)
 
@@ -345,16 +403,16 @@ func (s *searchIndexes) get(org *store.Org, coll string, merge bool) (*collIndex
 		s.mu.Unlock()
 		return idx, nil
 	}
-	idx = newCollIndex(merge)
+	idx = newCollIndex(coll, merge)
+	idx.pending = map[string]store.Event{}
 	idx.mu.Lock()
 	s.m[key] = idx
 	s.mu.Unlock()
 	defer idx.mu.Unlock()
 
-	if err := org.Range(coll, func(id string, raw []byte) bool {
-		idx.putRaw(id, raw)
-		return true
-	}); err != nil {
+	err := idx.build(org)
+	idx.applyPending()
+	if err != nil {
 		// Leave nothing half-built behind for the next caller to trust.
 		s.mu.Lock()
 		delete(s.m, key)
@@ -362,6 +420,68 @@ func (s *searchIndexes) get(org *store.Org, coll string, merge bool) (*collIndex
 		return nil, err
 	}
 	return idx, nil
+}
+
+// build indexes every document in the collection. The caller holds c.mu.
+//
+// It reads them one at a time rather than with Range, which on the memory
+// backend holds the store's lock for as long as its callback runs: flattening a
+// fleet there would stop every write in every org.
+func (c *collIndex) build(org *store.Org) error {
+	ids, err := org.Keys(c.coll)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		raw, ok, err := org.View(c.coll, id)
+		if err != nil {
+			return err
+		}
+		if ok { // or it was deleted since
+			c.putRaw(id, raw)
+		}
+	}
+	return nil
+}
+
+// applyPending applies the writes that landed during the build and ends it.
+// The caller holds c.mu.
+func (c *collIndex) applyPending() {
+	// Writes go on landing while the first batch is applied, so only the few
+	// that did are applied with the writers held back.
+	c.pendMu.Lock()
+	batch := c.pending
+	c.pending = map[string]store.Event{}
+	c.pendMu.Unlock()
+	for _, ev := range batch {
+		c.apply(ev)
+	}
+	c.pendMu.Lock()
+	defer c.pendMu.Unlock()
+	for _, ev := range c.pending {
+		c.apply(ev)
+	}
+	c.pending = nil
+}
+
+// apply applies one write. The caller holds c.mu.
+func (c *collIndex) apply(ev store.Event) {
+	if ev.Deleted {
+		c.remove(ev.Key)
+		return
+	}
+	c.putRaw(ev.Key, ev.Value)
+}
+
+// deferToBuild leaves a write for the build under way, if there is one, to apply.
+func (c *collIndex) deferToBuild(ev store.Event) bool {
+	c.pendMu.Lock()
+	defer c.pendMu.Unlock()
+	if c.pending == nil {
+		return false
+	}
+	c.pending[ev.Key] = ev
+	return true
 }
 
 // observe applies one committed write to whichever index covers it. Writes to
@@ -379,13 +499,12 @@ func (s *searchIndexes) observe(ev store.Event) {
 	if !ok {
 		return
 	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	if ev.Deleted {
-		idx.remove(ev.Key)
+	if idx.deferToBuild(ev) {
 		return
 	}
-	idx.putRaw(ev.Key, ev.Value)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.apply(ev)
 }
 
 // dropOrg discards every index belonging to an organization, so a name that is

@@ -34,6 +34,8 @@ func FuzzParse(f *testing.F) {
 		"[",
 		`"unterminated`,
 		"a TO b",
+		"name:web01 && !role:db || (a:1&&b:2)",
+		`tags:"a \"b\" c\\"`,
 	}
 	for _, s := range seeds {
 		f.Add(s)

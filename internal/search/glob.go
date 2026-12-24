@@ -17,8 +17,10 @@ import (
 // at its stars into fixed-length segments, and each is placed at its leftmost
 // occurrence after the previous one: a segment of fixed length placed earlier
 // leaves strictly more of the value for the rest, so the first placement found
-// is the one to keep, and nothing is ever retried. A match costs the value's
-// length times the longest segment, however many stars there are.
+// is the one to keep, and nothing is ever retried. A segment with no '?' is a
+// substring search; a short one with a '?' is tried at each offset, and a long
+// one goes through a bitGlob, so a match costs about the value's length however
+// the pattern is written.
 type globMatcher struct {
 	// lines is the pattern split at literal newlines. Since a wildcard cannot
 	// match a newline, every newline in the value must line up with one of
@@ -39,11 +41,71 @@ type globLine struct {
 const anyRune rune = -1
 
 // globSeg is a fixed-length piece of pattern: runes, with anyRune for '?'.
-// lit is its UTF-8 form when it holds no '?', for a substring search.
+// lit is its UTF-8 form when it holds no '?', for a substring search. bits is
+// set for a segment that has one and is too long to try at every offset.
 type globSeg struct {
 	runes []rune
 	lit   string
 	isLit bool
+	bits  *bitGlob
+}
+
+// maxTriedSegment is the longest segment holding a '?' that find places by
+// trying it at each offset.
+const maxTriedSegment = 64
+
+// bitGlob finds a segment in one pass over a value (the Shift-And algorithm).
+// Bit i of the running state says that the segment's first i+1 runes end at the
+// rune just read; masks holds, for each rune in the segment, the positions
+// accepting it, and wild the positions of its '?'s, which accept any.
+type bitGlob struct {
+	n     int
+	wild  []uint64
+	masks map[rune][]uint64
+}
+
+func newBitGlob(runes []rune) *bitGlob {
+	words := (len(runes) + 63) / 64
+	b := &bitGlob{n: len(runes), wild: make([]uint64, words), masks: map[rune][]uint64{}}
+	for i, r := range runes {
+		if r == anyRune {
+			b.wild[i/64] |= 1 << (i % 64)
+		}
+	}
+	for i, r := range runes {
+		if r == anyRune {
+			continue
+		}
+		m, ok := b.masks[r]
+		if !ok {
+			m = append([]uint64(nil), b.wild...)
+			b.masks[r] = m
+		}
+		m[i/64] |= 1 << (i % 64)
+	}
+	return b
+}
+
+// find reports where the segment's leftmost occurrence in v ends.
+func (b *bitGlob) find(v string) (int, bool) {
+	state := make([]uint64, len(b.wild))
+	last, done := (b.n-1)/64, uint64(1)<<((b.n-1)%64)
+	for i, r := range v {
+		mask, ok := b.masks[r]
+		if !ok {
+			mask = b.wild
+		}
+		carry := uint64(1) // the segment may start at any rune
+		for w := range state {
+			next := state[w] >> 63
+			state[w] = (state[w]<<1 | carry) & mask[w]
+			carry = next
+		}
+		if state[last]&done != 0 {
+			return i + utf8.RuneLen(r), true
+		}
+	}
+	return 0, false
 }
 
 func compileGlob(pattern string) *globMatcher {
@@ -101,6 +163,8 @@ func newGlobSeg(runes []rune) globSeg {
 	}
 	if s.isLit {
 		s.lit = string(runes)
+	} else if len(runes) > maxTriedSegment {
+		s.bits = newBitGlob(runes)
 	}
 	return s
 }
@@ -209,6 +273,10 @@ func (s globSeg) find(v string, from int) (int, bool) {
 			return 0, false
 		}
 		return from + j + len(s.lit), true
+	}
+	if s.bits != nil {
+		end, ok := s.bits.find(v[from:])
+		return from + end, ok
 	}
 	for i := from; i < len(v); {
 		if end, ok := s.at(v, i); ok {

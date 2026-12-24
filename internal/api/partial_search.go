@@ -107,7 +107,13 @@ func (a *API) encodePartialRows(w io.Writer, r *http.Request, org *store.Org, id
 		}
 		// Re-fetch the merged view for this row only (a flatten-cache hit, since
 		// collectMatches flattened every match); the full result set is not merged.
-		merged, _, _ := a.searchDoc(idx.collection, m.id, m.raw, idx.mergeAttrs)
+		var merged map[string]any
+		if idx.collection == "clients" {
+			// Undecodable leaves it nil, and every value null, as below.
+			_ = json.Unmarshal(clientSearchRow(r, m.raw), &merged)
+		} else {
+			merged, _, _ = a.searchDoc(idx.collection, m.id, m.raw, idx.mergeAttrs)
+		}
 		e.raw(`{"data":{`)
 		for j, name := range names {
 			if j > 0 {

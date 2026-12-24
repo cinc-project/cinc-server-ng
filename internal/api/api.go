@@ -51,6 +51,9 @@ type API struct {
 	// searchIdx holds the inverted index for each searched collection, built on
 	// first use and kept current from the store's write stream.
 	searchIdx *searchIndexes
+	// searchTimeout bounds how long one search query is evaluated. Defaults
+	// to maxSearchTime.
+	searchTimeout time.Duration
 	// stats holds the server's instruments, served by /_stats.
 	stats *instruments
 	// mux is the router, retained so authorization can ask whether a request
@@ -138,6 +141,8 @@ func New(st *store.Store, opts ...Option) *API {
 		emails:    &emailIndex{},
 		searchIdx: newSearchIndexes(),
 		now:       time.Now,
+
+		searchTimeout: maxSearchTime,
 
 		generateKey: auth.GenerateKey,
 		keygenSlots: make(chan struct{}, keygenConcurrency()),

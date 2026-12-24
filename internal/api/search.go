@@ -2,16 +2,20 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"net/url"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/search"
@@ -93,10 +97,23 @@ func (a *API) searchDoc(coll, id string, raw []byte, mergeAttrs bool) (merged ma
 	if mergeAttrs {
 		searchable = nodeSearchDoc(doc)
 	}
-	fields = search.Flatten(searchable)
+	fields = searchFields(coll, searchable)
 
 	a.search.store(key, searchEntry{raw: raw, merged: searchable, fields: fields})
 	return searchable, fields, true
+}
+
+// searchFields flattens the searchable view of a document in coll. A data bag
+// item is searchable by the data_bag and chef_type erchef gives it when
+// indexing (chef_data_bag_item:ejson_for_indexing), which replace any of its
+// own but are no part of the item a partial search projects from.
+func searchFields(coll string, view map[string]any) map[string][]string {
+	if bag, ok := strings.CutPrefix(coll, dataBagItemsColl("")); ok {
+		view = maps.Clone(view)
+		view["data_bag"] = bag
+		view["chef_type"] = chefTypeDataBagItem
+	}
+	return search.Flatten(view)
 }
 
 // searchDocCached returns the cached searchable view for a document if one is
@@ -160,7 +177,7 @@ func (a *API) collectAll(org *store.Org, idx searchIndex) ([]match, error) {
 // workers. Documents are read copy-free and the flatten cache it populates makes
 // later scans cheap. Splitting the work this way keeps warm scans free of any
 // goroutine overhead while still parallelizing the cold flatten.
-func (a *API) collectMatches(org *store.Org, idx searchIndex, query search.Query) ([]match, error) {
+func (a *API) collectMatches(ctx context.Context, org *store.Org, idx searchIndex, query search.Query) ([]match, error) {
 	type doc struct {
 		id  string
 		raw []byte
@@ -168,6 +185,9 @@ func (a *API) collectMatches(org *store.Org, idx searchIndex, query search.Query
 	var matches []match
 	var misses []doc
 	if err := org.Range(idx.collection, func(id string, raw []byte) bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		if fields, ok := a.searchDocCached(idx.collection, id, raw); ok {
 			if query.Matches(fields) {
 				matches = append(matches, match{id: id, raw: raw})
@@ -189,6 +209,9 @@ func (a *API) collectMatches(org *store.Org, idx searchIndex, query search.Query
 		// nosemgrep: go-uncontrolled-allocation
 		hit := make([]bool, len(misses))
 		parallelFor(len(misses), func(i int) {
+			if ctx.Err() != nil {
+				return
+			}
 			_, fields, ok := a.searchDoc(idx.collection, misses[i].id, misses[i].raw, idx.mergeAttrs)
 			if ok && query.Matches(fields) {
 				hit[i] = true
@@ -199,6 +222,9 @@ func (a *API) collectMatches(org *store.Org, idx searchIndex, query search.Query
 				matches = append(matches, match{id: d.id, raw: d.raw})
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err // the scan was abandoned part way
 	}
 
 	sort.Slice(matches, func(i, j int) bool { return matches[i].id < matches[j].id })
@@ -246,6 +272,12 @@ func parallelFor(n int, fn func(i int)) {
 // override < automatic) plus top-level fields, matching chef-client.
 
 const defaultSearchRows = 1000
+
+// maxSearchTime is how long one query may be evaluated before it is refused.
+// The limits on a query's size (search.Parse) leave room for one that walks
+// every value in a large index thousands of times. An ordinary query takes
+// milliseconds, so this is reached only by one no fleet could want answered.
+const maxSearchTime = 30 * time.Second
 
 func (a *API) registerSearchRoutes(mux *recordingMux) {
 	mux.HandleFunc("GET /organizations/{org}/search", a.listSearchIndexes)
@@ -423,6 +455,32 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	// The parameters are judged before the index is looked up, in this order,
+	// as erchef's validate_request does.
+	params := r.URL.Query()
+	qStr := "*:*"
+	if params.Has("q") {
+		qStr = params.Get("q")
+	}
+	query, err := search.Parse(qStr)
+	if errors.Is(err, search.ErrLimit) {
+		// Not echoed, since it may be very long, and erchef has no such limits.
+		writeError(w, http.StatusBadRequest, "invalid search query: "+err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid search query: '"+qStr+"'")
+		return
+	}
+	start, ok := searchParam(w, params, "start", 0)
+	if !ok {
+		return
+	}
+	rows, ok := searchParam(w, params, "rows", defaultSearchRows)
+	if !ok {
+		return
+	}
+
 	indexName := r.PathValue("index")
 	idx, ok, err := a.resolveIndex(r, org, indexName)
 	if err != nil {
@@ -431,16 +489,6 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		writeError(w, http.StatusNotFound, "I don't know how to search for "+indexName+" data objects.")
-		return
-	}
-
-	qStr := r.URL.Query().Get("q")
-	if qStr == "" {
-		qStr = "*:*"
-	}
-	query, err := search.Parse(qStr)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid search query: "+err.Error())
 		return
 	}
 
@@ -464,7 +512,11 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	if search.IsMatchAll(query) {
 		matches, err = a.collectAll(org, idx)
 	} else {
-		matches, err = a.findMatches(org, idx, query)
+		matches, err = a.findMatches(r.Context(), org, idx, query)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, http.StatusServiceUnavailable, "search took too long to evaluate; try a narrower query")
+		return
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -479,13 +531,11 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	start := queryInt(r, "start", 0)
-	rows := queryInt(r, "rows", defaultSearchRows)
 	total := len(matches)
 	// Clamp the window without ever computing start+rows directly: both are
 	// caller-supplied and can be near math.MaxInt, so the sum can overflow to a
 	// negative value and produce an invalid (low > high) slice. rows is
-	// non-negative (queryInt rejects negatives), so comparing it against the
+	// non-negative (searchParam rejects negatives), so comparing it against the
 	// remaining row count is overflow-safe.
 	lo := clamp(start, 0, total)
 	hi := total
@@ -497,11 +547,14 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	if partial == nil {
 		rows := make([]json.RawMessage, len(window))
 		for i, m := range window {
-			if idx.aclObject != "" {
+			switch {
+			case idx.aclObject != "":
 				// A data bag item comes back through search in Chef's wrapped
 				// form, unlike the flat document a direct read returns.
 				rows[i] = wrapStoredDataBagItem(idx.aclObject, m.id, m.raw)
-			} else {
+			case idx.collection == "clients":
+				rows[i] = clientSearchRow(r, m.raw)
+			default:
 				rows[i] = m.raw
 			}
 		}
@@ -510,6 +563,13 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.writePartialSearch(w, r, org, idx, partial, total, start, window)
+}
+
+// clientSearchRow is a stored client as search returns it: the document a
+// direct read gives at the request's API version (both are erchef's
+// chef_client:assemble_client_ejson).
+func clientSearchRow(r *http.Request, raw []byte) []byte {
+	return enveloped("clients", orgSegment(r), actorView(r, raw))
 }
 
 // nodeSearchDoc produces the searchable view of a node, as erchef's
@@ -584,13 +644,20 @@ func traversePath(doc map[string]any, path []string) any {
 	return cur
 }
 
-func queryInt(r *http.Request, key string, def int) int {
-	if v := r.URL.Query().Get(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			return n
-		}
+// searchParam reads start or rows, or answers 400 and returns false when it is
+// not a non-negative integer (chef_index_query:decode). One too large for an int
+// is read as the largest, which is past the end of any result just the same.
+func searchParam(w http.ResponseWriter, params url.Values, key string, def int) (int, bool) {
+	if !params.Has(key) {
+		return def, true
 	}
-	return def
+	v := params.Get(key)
+	n, err := strconv.Atoi(v)
+	if n < 0 || (err != nil && !errors.Is(err, strconv.ErrRange)) {
+		writeError(w, http.StatusBadRequest, "invalid '"+key+"' value: '"+v+"'")
+		return 0, false
+	}
+	return n, true
 }
 
 func clamp(v, lo, hi int) int {
@@ -606,21 +673,30 @@ func clamp(v, lo, hi int) int {
 // findMatches resolves a query through the collection's inverted index, so cost
 // tracks the number of candidates rather than the size of the collection. A
 // query the planner does not recognize falls back to scanning, which is always
-// correct — the index is an optimization of the scan, never a redefinition.
-func (a *API) findMatches(org *store.Org, idx searchIndex, query search.Query) ([]match, error) {
+// correct — the index is an optimization of the scan, never a redefinition. It
+// stops once ctx is done or the query has run for searchTimeout, returning the
+// context's error.
+func (a *API) findMatches(ctx context.Context, org *store.Org, idx searchIndex, query search.Query) ([]match, error) {
 	ci, err := a.searchIdx.get(org, idx.collection, idx.mergeAttrs)
 	if err != nil {
 		return nil, err
 	}
-	ids, planned := search.Plan(query, postingsView{ci})
+	// Taking the lock waits for a build under way, which is not charged to the
+	// query.
 	ci.mu.RLock()
 	indexed := ci.size()
 	ci.mu.RUnlock()
+	ctx, cancel := context.WithTimeout(ctx, a.searchTimeout)
+	defer cancel()
+	ids, planned := search.Plan(query, postingsView{ctx, ci})
+	if err := ctx.Err(); err != nil {
+		return nil, err // the plan was abandoned part way
+	}
 	if !planned {
 		// Falling back to a scan costs what the index exists to avoid, so it is
 		// counted rather than left to be inferred from latency.
 		a.stats.searches.With(searchScanned).Inc()
-		return a.collectMatches(org, idx, query)
+		return a.collectMatches(ctx, org, idx, query)
 	}
 	a.stats.searches.With(searchPlanned).Inc()
 	return fetchMatches(org, idx.collection, ids, indexed)

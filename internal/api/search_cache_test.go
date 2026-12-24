@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -138,7 +139,7 @@ func BenchmarkSearchScanCold(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		a.search = newSearchCache() // force a full recompute each iteration
-		if _, err := a.collectMatches(org, idx, q); err != nil {
+		if _, err := a.collectMatches(context.Background(), org, idx, q); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -148,12 +149,12 @@ func BenchmarkSearchScanCold(b *testing.B) {
 // cache — the steady-state cost of repeated queries over unchanged objects.
 func BenchmarkSearchScanWarm(b *testing.B) {
 	a, org, idx, q := benchSearchOrg(b, 200)
-	if _, err := a.collectMatches(org, idx, q); err != nil { // warm the cache
+	if _, err := a.collectMatches(context.Background(), org, idx, q); err != nil { // warm the cache
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := a.collectMatches(org, idx, q); err != nil {
+		if _, err := a.collectMatches(context.Background(), org, idx, q); err != nil {
 			b.Fatal(err)
 		}
 	}

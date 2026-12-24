@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // referenceGlobRegexp is the regexp translation the glob matcher replaced,
@@ -78,5 +79,69 @@ func TestGlobMatchesReferenceRegexp(t *testing.T) {
 	}
 	for range 20000 {
 		check(gen(patAlpha, 8), gen(valAlpha, 10))
+	}
+}
+
+// A '?' keeps a piece of pattern from being found by a substring search, and
+// placing it by trying every offset costs the value's length times the
+// piece's. Values that match all but the end of the piece at every offset are
+// what a caller would send to make that expensive.
+//
+// The two are timed against each other rather than against a limit, which would
+// depend on the machine and on how -race and -cover slow the build.
+func TestGlobSegmentCostIsBounded(t *testing.T) {
+	v := strings.Repeat("a", 8<<10)
+	seg := newGlobSeg(append([]rune(strings.Repeat("a", 1250)), anyRune, 'b'))
+	if seg.bits == nil {
+		t.Fatal("a long piece with a '?' is tried at every offset")
+	}
+	tried := seg
+	tried.bits = nil
+	timeFind := func(s globSeg) time.Duration {
+		start := time.Now()
+		if _, ok := s.find(v, 0); ok {
+			t.Fatal("matched a value with no b")
+		}
+		return time.Since(start)
+	}
+	// About 40 times fewer steps, so a factor of 4 leaves room for noise.
+	if got, slow := timeFind(seg), timeFind(tried); got > slow/4 {
+		t.Errorf("one search took %v, trying every offset %v", got, slow)
+	}
+	if !compileGlob("*" + strings.Repeat("a", 1250) + "?b*").match(v + "bb") {
+		t.Fatal("did not match a value holding the piece")
+	}
+}
+
+// Pieces longer than one machine word, which the short random patterns above
+// never build, agree with the reference too.
+func TestGlobLongSegmentsMatchReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	for range 3000 {
+		var p, v strings.Builder
+		p.WriteString("*")
+		v.WriteString(strings.Repeat("a", rng.Intn(4)))
+		for range 60 + rng.Intn(80) {
+			r := []string{"a", "a", "a", "é", "b"}[rng.Intn(5)]
+			v.WriteString(r)
+			switch rng.Intn(20) {
+			case 0:
+				p.WriteString("?")
+			case 1:
+				if rng.Intn(8) == 0 {
+					p.WriteString("b") // usually no longer a match
+					continue
+				}
+				p.WriteString(r)
+			default:
+				p.WriteString(r)
+			}
+		}
+		p.WriteString("*")
+		v.WriteString(strings.Repeat("b", rng.Intn(3)))
+		want := referenceGlobRegexp(p.String()).MatchString(v.String())
+		if got := compileGlob(p.String()).match(v.String()); got != want {
+			t.Fatalf("glob %q against %q = %v, regexp says %v", p.String(), v.String(), got, want)
+		}
 	}
 }

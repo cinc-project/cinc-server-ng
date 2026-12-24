@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"sort"
@@ -47,7 +48,7 @@ func TestSearchIndexTracksWrites(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		set, ok := planForTest(q, postingsView{ci})
+		set, ok := planForTest(q, postingsView{context.Background(), ci})
 		if !ok {
 			t.Fatalf("query %q not plannable", query)
 		}
@@ -150,7 +151,7 @@ func heapInUse() uint64 {
 func TestSearchIndexWideDocumentHeap(t *testing.T) {
 	raw := wideNode(2_000_000)
 	before := heapInUse()
-	ci := newCollIndex(true)
+	ci := newCollIndex("nodes", true)
 	ci.putRaw("wide", raw)
 	retained := heapInUse() - before
 	fields := len(ci.fields)
@@ -169,7 +170,7 @@ func TestSearchIndexWideDocumentHeap(t *testing.T) {
 // A field moves between holding one value and several as documents come and
 // go; every lookup must answer the same through those transitions.
 func TestSearchIndexFieldValueTransitions(t *testing.T) {
-	ci := newCollIndex(false)
+	ci := newCollIndex("nodes", false)
 	look := func(what string, got search.DocIDs, want ...string) {
 		t.Helper()
 		ids := make([]string, 0, len(got))
@@ -182,7 +183,7 @@ func TestSearchIndexFieldValueTransitions(t *testing.T) {
 			t.Fatalf("%s = %v, want %v", what, ids, want)
 		}
 	}
-	p := postingsView{ci}
+	p := postingsView{context.Background(), ci}
 	isB := func(v string) bool { return v == "b" }
 
 	ci.putRaw("1", []byte(`{"f":"a"}`))

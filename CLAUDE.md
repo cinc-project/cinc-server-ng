@@ -63,7 +63,7 @@ Other invariants that are easy to violate one half of:
 
 ## Derived indexes and the write stream
 
-`searchIdx` and `groups` are patched from `store.Watch` observers, which run **synchronously on the goroutine performing the write**. So an observer must be cheap, must not write back into the store, and must be safe against the readers of whatever it mutates — a published index is not frozen, and the cache lock only guards *which* index is current, not the contents of one that is. `groupsGen` deliberately does not advance for `group_members` writes (that would restore the quadratic bootstrap), so a rebuild has to be serialized against the observer rather than relying on the generation.
+`searchIdx` and `groups` are patched from `store.Watch` observers, which run **synchronously on the goroutine performing the write**. So an observer must be cheap, must not write back into the store, and must be safe against the readers of whatever it mutates — a published index is not frozen, and the cache lock only guards *which* index is current, not the contents of one that is. A `searchIdx` build holds only its own index: writes that land meanwhile are left in `pending` and applied when it ends, and it reads documents one by one, because `Range` on the memory backend holds the store's lock while its callback runs. `groupsGen` deliberately does not advance for `group_members` writes (that would restore the quadratic bootstrap), so a rebuild has to be serialized against the observer rather than relying on the generation.
 
 ## Backend differences the default tests will not catch
 

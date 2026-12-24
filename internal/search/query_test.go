@@ -145,3 +145,121 @@ func TestParseErrors(t *testing.T) {
 		}
 	}
 }
+
+// &&, || and ! are the operators AND, OR and NOT, as erchef's grammar
+// (chef_lucene.peg bool_op and not_op) and Lucene have them.
+func TestSymbolicOperators(t *testing.T) {
+	fields := Flatten(mustDoc(t, `{"name":"web01","os":"linux","note":"a!b","amp":"r&d","pipe":"x|y"}`))
+	cases := []struct {
+		query string
+		want  bool
+	}{
+		{`name:web01 && os:linux`, true},
+		{`name:web01 && os:windows`, false},
+		{`name:web01&&os:windows`, false}, // no spaces needed
+		{`name:web02 || os:linux`, true},
+		{`name:web02||os:linux`, true},
+		{`name:web02 || os:windows`, false},
+		{`!name:web02`, true},
+		{`!name:web01`, false},
+		{`! name:web01`, false},
+		{`os:linux !name:web01`, false},
+		{`os:linux && !name:web02`, true},
+		{`os:linux AND !(name:web01 || name:web02)`, false},
+		{`(name:web01 && os:linux) || name:nope`, true},
+		{`!"web01"`, false},
+		// Escaped, or a single & or |, they are ordinary characters.
+		{`note:a\!b`, true},
+		{`amp:r&d`, true},
+		{`pipe:x|y`, true},
+	}
+	for _, c := range cases {
+		q, err := Parse(c.query)
+		if err != nil {
+			t.Errorf("Parse(%q) error: %v", c.query, err)
+			continue
+		}
+		if got := q.Matches(fields); got != c.want {
+			t.Errorf("Matches(%q) = %v, want %v", c.query, got, c.want)
+		}
+	}
+	// Each still needs its operands, as the words do.
+	for _, q := range []string{"!", "name:a &&", "|| name:a", "name:!a", "name:a!"} {
+		if _, err := Parse(q); err == nil {
+			t.Errorf("Parse(%q) expected error, got nil", q)
+		}
+	}
+}
+
+// A backslash in a phrase escapes the next character, a quote included. The
+// "words" cases are erchef's own (chef_index/test/search_queries.txt).
+func TestPhraseEscapes(t *testing.T) {
+	fields := Flatten(mustDoc(t, `{
+		"words": ["one \"two\" three", "\"one two\" three", "one two \"three\""],
+		"run_list": ["recipe[base]"],
+		"path": "c:\\temp dir",
+		"star": "*"
+	}`))
+	cases := []struct {
+		query string
+		want  bool
+	}{
+		{`words:"one \"two\" three"`, true},
+		{`words:"\"one two\" three"`, true},
+		{`words:"one two \"three\""`, true},
+		{`words:"one two three"`, false},
+		{`words:"one two \"three\"" OR words:"nope" AND words:"one \"two\" three"`, true},
+		{`run_list:"recipe\[base\]"`, true},
+		{`run_list:"recipe[base]"`, true},
+		{`path:"c:\\temp dir"`, true},
+		{`"one \"two\" three"`, true}, // any field
+		{`star:"\*"`, true},
+		{`path:"\*"`, false}, // a literal star, not "has a path"
+	}
+	for _, c := range cases {
+		q, err := Parse(c.query)
+		if err != nil {
+			t.Errorf("Parse(%q) error: %v", c.query, err)
+			continue
+		}
+		if got := q.Matches(fields); got != c.want {
+			t.Errorf("Matches(%q) = %v, want %v", c.query, got, c.want)
+		}
+	}
+	for _, q := range []string{`words:"one \"`, `words:"one \`} {
+		if _, err := Parse(q); err == nil {
+			t.Errorf("Parse(%q) expected error, got nil", q)
+		}
+	}
+}
+
+// "nan" and "inf" are text, not numbers: compared as numbers, NaN is within
+// every range, and an infinity within every open one.
+func TestRangeTreatsOnlyFiniteNumbersAsNumbers(t *testing.T) {
+	cases := []struct {
+		query, value string
+		want         bool
+	}{
+		{"v:[1 TO 5]", "nan", false},
+		{"v:[5 TO *]", "nan", true}, // as text, "nan" is after "5"
+		{"v:[* TO 5]", "inf", false},
+		{"v:[* TO 5]", "-inf", true}, // as text, "-" is before "5"
+		{"v:[nan TO nan]", "3", false},
+		{"v:[a TO nan]", "3", false},
+		{"v:[a TO inf]", "b", true},
+		{"v:[inf TO *]", "infinity", true},
+		{"v:[2 TO 10]", "3", true}, // numbers still compare as numbers
+		{"v:{2 TO 10}", "10", false},
+		{"v:[2 TO 1e999]", "3", false}, // out of range, so text
+	}
+	for _, c := range cases {
+		q, err := Parse(c.query)
+		if err != nil {
+			t.Errorf("Parse(%q): %v", c.query, err)
+			continue
+		}
+		if got := q.Matches(map[string][]string{"v": {c.value}}); got != c.want {
+			t.Errorf("%s against %q = %v, want %v", c.query, c.value, got, c.want)
+		}
+	}
+}

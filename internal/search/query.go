@@ -1,7 +1,9 @@
 package search
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -16,13 +18,14 @@ type Query interface {
 // nested keys, wildcards (* and ?), inclusive [a TO b] and exclusive {a TO b}
 // ranges with open bounds (*), quoted "phrases", field existence (field:*),
 // the match-all *:*, bare terms (matched against any field), boolean AND / OR /
-// NOT with parentheses, implicit AND between adjacent clauses, and leading-dash
-// negation (-field:value), and Lucene backslash escapes, which make the next
-// character literal (run_list:recipe\[base\], a\*b). Fuzzy (~), boosting (^),
+// NOT (also written && / || / !) with parentheses, implicit AND between
+// adjacent clauses, leading-dash negation (-field:value), and Lucene backslash
+// escapes, which make the next character literal, in a phrase too
+// (run_list:recipe\[base\], a\*b, "say \"hi\""). Fuzzy (~), boosting (^),
 // and per-field grouping (field:(a OR b)) are not supported.
 func Parse(s string) (Query, error) {
 	if len(s) > maxQueryLength {
-		return nil, fmt.Errorf("search: query is longer than %d bytes", maxQueryLength)
+		return nil, fmt.Errorf("%w: query is longer than %d bytes", ErrLimit, maxQueryLength)
 	}
 	toks, err := lex(s)
 	if err != nil {
@@ -63,7 +66,17 @@ const (
 	// counts more generously than Solr: 4096 is as many one-letter terms as
 	// fit in the 8 KiB request line a real Chef Infra Server accepts.
 	maxQueryClauses = 4096
+
+	// maxWildcardLength caps a value holding a * or ?, which is matched
+	// against every value of its field, each of which may be large. It is the
+	// 8 KiB request line again, so no client of a real Chef Infra Server can
+	// have sent a longer one.
+	maxWildcardLength = 8 << 10
 )
+
+// ErrLimit is wrapped by the error for a query refused for its size rather than
+// its syntax.
+var ErrLimit = errors.New("search")
 
 // --- AST ------------------------------------------------------------------
 
@@ -143,9 +156,24 @@ func (q existsQ) Matches(f map[string][]string) bool {
 // rangeQ matches values within [lo, hi]; lo/hi may be "*" for open bounds.
 type rangeQ struct {
 	field        string
-	lo, hi       string
+	lo, hi       bound
 	incLo, incHi bool
 }
+
+// bound is one end of a range, with its value as a number when it is one, read
+// once rather than for every value compared with it.
+type bound struct {
+	text  string
+	num   float64
+	isNum bool
+}
+
+func newBound(text string) bound {
+	n, ok := parseFloat(text)
+	return bound{text, n, ok}
+}
+
+func (b bound) open() bool { return b.text == "*" }
 
 func (q rangeQ) Matches(f map[string][]string) bool {
 	for _, v := range f[q.field] {
@@ -157,54 +185,57 @@ func (q rangeQ) Matches(f map[string][]string) bool {
 }
 
 func (q rangeQ) inRange(v string) bool {
-	vn, vok := parseFloat(v)
-	lon, lok := parseFloat(q.lo)
-	hin, hok := parseFloat(q.hi)
-	numeric := vok && (q.lo == "*" || lok) && (q.hi == "*" || hok)
-	if numeric {
-		if q.lo != "*" && (vn < lon || (!q.incLo && vn == lon)) {
-			return false
+	if (q.lo.open() || q.lo.isNum) && (q.hi.open() || q.hi.isNum) {
+		if n, ok := parseFloat(v); ok {
+			if !q.lo.open() && (n < q.lo.num || (!q.incLo && n == q.lo.num)) {
+				return false
+			}
+			if !q.hi.open() && (n > q.hi.num || (!q.incHi && n == q.hi.num)) {
+				return false
+			}
+			return true
 		}
-		if q.hi != "*" && (vn > hin || (!q.incHi && vn == hin)) {
-			return false
-		}
-		return true
 	}
 	// Lexical comparison.
-	if q.lo != "*" && (v < q.lo || (!q.incLo && v == q.lo)) {
+	if !q.lo.open() && (v < q.lo.text || (!q.incLo && v == q.lo.text)) {
 		return false
 	}
-	if q.hi != "*" && (v > q.hi || (!q.incHi && v == q.hi)) {
+	if !q.hi.open() && (v > q.hi.text || (!q.incHi && v == q.hi.text)) {
 		return false
 	}
 	return true
 }
 
+// parseFloat reads a finite number. ParseFloat also reads "nan", "inf" and
+// "infinity", which in a document or a query are text.
 func parseFloat(s string) (float64, bool) {
 	f, err := strconv.ParseFloat(s, 64)
-	return f, err == nil
+	return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
 // buildTerm constructs the right leaf query for a field:value pair, recognizing
 // *:* (match all), field:* (existence), and wildcards. value is the literal
 // term; glob is the same term with only its literal wildcard characters (and
 // backslashes) still escaped, so a backslash-escaped * or ? matches itself.
-// A phrase is always literal and passes glob == value.
-func buildTerm(field, value, glob string, phrase bool) Query {
+// A phrase is always literal, except that a lone unescaped * means existence.
+func buildTerm(field, value, glob string, phrase bool) (Query, error) {
 	field = strings.ToLower(field)
 	value = strings.ToLower(value)
 	glob = strings.ToLower(glob)
 	if glob == "*" {
 		if field == "" || field == "*" {
-			return matchAll{}
+			return matchAll{}, nil
 		}
-		return existsQ{field: field}
+		return existsQ{field: field}, nil
 	}
 	t := termQ{field: field, value: value, phrase: phrase}
 	if !phrase && hasWildcard(glob) {
+		if len(glob) > maxWildcardLength {
+			return nil, fmt.Errorf("%w: wildcard is longer than %d bytes", ErrLimit, maxWildcardLength)
+		}
 		t.glob = compileGlob(glob)
 	}
-	return t
+	return t, nil
 }
 
 // hasWildcard reports whether glob has an unescaped * or ?.
@@ -242,9 +273,9 @@ type token struct {
 	text         string
 	lo, hi       string // for tRange
 	incLo, incHi bool   // for tRange
-	// For tWord: text has backslash escapes resolved, glob keeps \*, \? and
-	// \\ escaped for wildcard matching, and negate records an unescaped
-	// leading '-'.
+	// For tWord and tPhrase: text has backslash escapes resolved, and glob
+	// keeps \*, \? and \\ escaped for wildcard matching. For tWord, negate
+	// records an unescaped leading '-'.
 	glob   string
 	negate bool
 }
@@ -267,12 +298,20 @@ func lex(s string) ([]token, error) {
 			toks = append(toks, token{kind: tColon, text: ":"})
 			i++
 		case '"':
-			end := strings.IndexByte(s[i+1:], '"')
-			if end < 0 {
+			i++
+			text, glob, n, err := lexText(s[i:], func(rest string) bool { return rest[0] == '"' })
+			if err != nil {
+				return nil, err
+			}
+			i += n
+			if i == len(s) {
 				return nil, fmt.Errorf("search: unterminated phrase")
 			}
-			toks = append(toks, token{kind: tPhrase, text: s[i+1 : i+1+end]})
-			i += end + 2
+			i++ // the closing quote
+			toks = append(toks, token{kind: tPhrase, text: text, glob: glob})
+		case '!':
+			toks = append(toks, token{kind: tNot, text: "!"})
+			i++
 		case '[', '{':
 			close := byte(']')
 			incLo, incHi := true, true
@@ -296,31 +335,22 @@ func lex(s string) ([]token, error) {
 			})
 			i += end + 2
 		default:
-			start := i
-			// A backslash makes the next character literal, as in Lucene:
-			// it neither ends the word nor acts as a wildcard, keyword or
-			// negation. text is the word with its escapes resolved; glob
-			// keeps only the escapes a wildcard pattern still needs.
-			var text, glob strings.Builder
-			for i < len(s) && !strings.ContainsRune(" \t\n\r()[]{}\":", rune(s[i])) {
-				if s[i] != '\\' {
-					text.WriteByte(s[i])
-					glob.WriteByte(s[i])
-					i++
-					continue
-				}
-				if i+1 >= len(s) {
-					return nil, fmt.Errorf("search: query cannot end with an escape character")
-				}
-				_, n := utf8.DecodeRuneInString(s[i+1:])
-				esc := s[i+1 : i+1+n]
-				text.WriteString(esc)
-				if esc == "*" || esc == "?" || esc == "\\" {
-					glob.WriteByte('\\')
-				}
-				glob.WriteString(esc)
-				i += 1 + n
+			if strings.HasPrefix(s[i:], "&&") {
+				toks = append(toks, token{kind: tAnd, text: "&&"})
+				i += 2
+				continue
 			}
+			if strings.HasPrefix(s[i:], "||") {
+				toks = append(toks, token{kind: tOr, text: "||"})
+				i += 2
+				continue
+			}
+			start := i
+			text, glob, n, err := lexText(s[i:], endsWord)
+			if err != nil {
+				return nil, err
+			}
+			i += n
 			if i == start {
 				// A delimiter with no lexer case of its own — a stray range
 				// closer ']' or '}' with no matching opener. It is neither
@@ -338,7 +368,7 @@ func lex(s string) ([]token, error) {
 				toks = append(toks, token{kind: tNot, text: word})
 			default:
 				toks = append(toks, token{
-					kind: tWord, text: text.String(), glob: glob.String(),
+					kind: tWord, text: text, glob: glob,
 					negate: len(word) > 1 && word[0] == '-',
 				})
 			}
@@ -346,6 +376,49 @@ func lex(s string) ([]token, error) {
 	}
 	toks = append(toks, token{kind: tEOF})
 	return toks, nil
+}
+
+// endsWord reports whether a word stops before rest, which is not empty: at
+// white space, punctuation of the query language, or a symbolic operator. A
+// single & or | is part of the word.
+func endsWord(rest string) bool {
+	switch rest[0] {
+	case ' ', '\t', '\n', '\r', '(', ')', '[', ']', '{', '}', '"', ':', '!':
+		return true
+	case '&', '|':
+		return len(rest) > 1 && rest[1] == rest[0]
+	}
+	return false
+}
+
+// lexText reads a word or the inside of a phrase from the start of s, up to
+// where end says it stops, and reports how many bytes that is. A backslash
+// makes the next character literal, as in Lucene: it neither ends the text nor
+// acts as a wildcard, keyword or negation. text has its escapes resolved; glob
+// keeps only the escapes a wildcard pattern still needs.
+func lexText(s string, end func(rest string) bool) (text, glob string, n int, err error) {
+	var t, g strings.Builder
+	i := 0
+	for i < len(s) && !end(s[i:]) {
+		if s[i] != '\\' {
+			t.WriteByte(s[i])
+			g.WriteByte(s[i])
+			i++
+			continue
+		}
+		if i+1 >= len(s) {
+			return "", "", 0, fmt.Errorf("search: query cannot end with an escape character")
+		}
+		_, size := utf8.DecodeRuneInString(s[i+1:])
+		esc := s[i+1 : i+1+size]
+		t.WriteString(esc)
+		if esc == "*" || esc == "?" || esc == "\\" {
+			g.WriteByte('\\')
+		}
+		g.WriteString(esc)
+		i += 1 + size
+	}
+	return t.String(), g.String(), i, nil
 }
 
 // --- parser (precedence: NOT > AND > OR; juxtaposition is AND) -------------
@@ -362,7 +435,7 @@ type parser struct {
 func (p *parser) enter() error {
 	p.depth++
 	if p.depth > maxQueryDepth {
-		return fmt.Errorf("search: query nests more than %d levels deep", maxQueryDepth)
+		return fmt.Errorf("%w: query nests more than %d levels deep", ErrLimit, maxQueryDepth)
 	}
 	return nil
 }
@@ -371,7 +444,7 @@ func (p *parser) enter() error {
 func (p *parser) clause() error {
 	p.clauses++
 	if p.clauses > maxQueryClauses {
-		return fmt.Errorf("search: query has more than %d clauses", maxQueryClauses)
+		return fmt.Errorf("%w: query has more than %d clauses", ErrLimit, maxQueryClauses)
 	}
 	return nil
 }
@@ -469,7 +542,7 @@ func (p *parser) parsePrimary() (Query, error) {
 		if err := p.clause(); err != nil {
 			return nil, err
 		}
-		return buildTerm("", t.text, t.text, true), nil
+		return buildTerm("", t.text, t.glob, true)
 	case tWord:
 		return p.parseClause()
 	default:
@@ -488,22 +561,27 @@ func (p *parser) parseClause() (Query, error) {
 	}
 
 	var q Query
+	var err error
 	if p.peek().kind == tColon {
 		p.next()
 		v := p.next()
 		switch v.kind {
 		case tWord:
-			q = buildTerm(field, v.text, v.glob, false)
+			q, err = buildTerm(field, v.text, v.glob, false)
 		case tPhrase:
-			q = buildTerm(field, v.text, v.text, true)
+			q, err = buildTerm(field, v.text, v.glob, true)
 		case tRange:
-			q = rangeQ{field: strings.ToLower(field), lo: v.lo, hi: v.hi, incLo: v.incLo, incHi: v.incHi}
+			q = rangeQ{field: strings.ToLower(field), lo: newBound(v.lo), hi: newBound(v.hi), incLo: v.incLo, incHi: v.incHi}
 		default:
 			return nil, fmt.Errorf("search: expected value after ':'")
 		}
 	} else {
 		// Bare term: match against any field.
-		q = buildTerm("", field, glob, false)
+		q, err = buildTerm("", field, glob, false)
+	}
+
+	if err != nil {
+		return nil, err
 	}
 
 	if negate {

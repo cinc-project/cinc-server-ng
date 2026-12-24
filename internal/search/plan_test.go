@@ -71,6 +71,10 @@ func (m memPostings) MatchAny(pred func(string) bool) DocIDs {
 	return out
 }
 
+func (m memPostings) ExactAny(value string) DocIDs {
+	return m.MatchAny(func(v string) bool { return v == value })
+}
+
 func planCorpus() memPostings {
 	return memPostings{docs: map[string]map[string][]string{
 		"web01": {
