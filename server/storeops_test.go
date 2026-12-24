@@ -33,6 +33,11 @@ func (c *countingBackend) Put(org, coll, key string, val []byte, st store.Stamp)
 	return c.Backend.Put(org, coll, key, val, st)
 }
 
+func (c *countingBackend) Update(org, coll, key string, val []byte, st store.Stamp) error {
+	c.puts.Add(1)
+	return c.Backend.Update(org, coll, key, val, st)
+}
+
 func (c *countingBackend) Range(org, coll string, fn func(string, []byte) bool) error {
 	c.ranges.Add(1)
 	return c.Backend.Range(org, coll, fn)

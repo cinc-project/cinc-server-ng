@@ -73,19 +73,7 @@ func (a *API) createDataBag(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Field 'name' invalid")
 		return
 	}
-	// Item rows are keyed by the bag's name alone. One written while an
-	// earlier bag of this name was being deleted would otherwise appear in
-	// the new bag, so any left over goes before the bag exists.
-	if _, ok, err := org.Get(dataBagsColl, name); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	} else if !ok {
-		if err := deleteDataBagItems(org, name); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	if err := org.Create(dataBagsColl, name, mustEncode(map[string]any{"name": name})); errors.Is(err, store.ErrConflict) {
+	if err := a.storeDataBag(r, org, name); errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "Data bag already exists")
 		return
 	} else if err != nil {
@@ -97,6 +85,25 @@ func (a *API) createDataBag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{"uri": dataBagURL(r, org.Name(), name)})
+}
+
+// storeDataBag stores a new, empty data bag, or returns store.ErrConflict when
+// the name is taken. Item rows are keyed by the bag's name alone, and one
+// written while an earlier bag of this name was being deleted would otherwise
+// appear in the new bag, so any left over are removed. That happens in the
+// transaction that creates the bag, with other writes held off: a bag created
+// in between would have its own items taken for leftovers.
+func (a *API) storeDataBag(r *http.Request, org *store.Org, name string) error {
+	return a.store.TxExclusive(func(tx *store.Store) error {
+		org, err := txScope(tx, org)
+		if err != nil {
+			return err
+		}
+		if err := org.As(actorID(r)).Create(dataBagsColl, name, mustEncode(map[string]any{"name": name})); err != nil {
+			return err
+		}
+		return deleteDataBagItems(org, name)
+	})
 }
 
 func (a *API) deleteDataBag(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +283,12 @@ func (a *API) putDataBagItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "DataBagItem name mismatch.")
 		return
 	}
-	if err := org.Put(dataBagItemsColl(bag), item, raw); err != nil {
+	err = org.Update(dataBagItemsColl(bag), item, raw)
+	if errors.Is(err, store.ErrNotFound) { // deleted since the check above
+		writeError(w, http.StatusNotFound, dataBagItemNotFoundMessage(r.Method, bag, item))
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

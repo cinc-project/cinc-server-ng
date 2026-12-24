@@ -94,6 +94,7 @@ type Backend struct {
 	stObjGet    *sql.Stmt // reader pool: SELECT one object body
 	stObjPut    *sql.Stmt // writer pool: upsert one object
 	stObjCreate *sql.Stmt // writer pool: insert-if-absent one object
+	stObjUpdate *sql.Stmt // writer pool: replace one existing object
 	stObjDelete *sql.Stmt // writer pool: delete one object
 
 	stHasOrg     *sql.Stmt // reader pool: org-existence probe (run on every request)
@@ -350,6 +351,7 @@ const (
 	sqlOrgExists  = ` WHERE ?1='' OR EXISTS (SELECT 1 FROM orgs WHERE name=?1)`
 	sqlObjPut     = `INSERT INTO objects(org,collection,key,body,created_at,updated_at,updated_by) SELECT ?1,?2,?3,?4,?5,?6,?7` + sqlOrgExists + ` ON CONFLICT(org,collection,key) DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at, updated_by=excluded.updated_by`
 	sqlObjCreate  = `INSERT INTO objects(org,collection,key,body,created_at,updated_at,updated_by) SELECT ?1,?2,?3,?4,?5,?6,?7` + sqlOrgExists + ` ON CONFLICT(org,collection,key) DO NOTHING`
+	sqlObjUpdate  = `UPDATE objects SET body=?, updated_at=?, updated_by=? WHERE org=? AND collection=? AND key=?`
 	sqlObjMeta    = `SELECT created_at, updated_at, updated_by FROM objects WHERE org=? AND collection=? AND key=?`
 	sqlObjSetMeta = `UPDATE objects SET created_at=?, updated_at=?, updated_by=? WHERE org=? AND collection=? AND key=?`
 	sqlObjDelete  = `DELETE FROM objects WHERE org=? AND collection=? AND key=?`
@@ -375,6 +377,9 @@ func (b *Backend) prepare() error {
 		return err
 	}
 	if b.stObjCreate, err = b.db.Prepare(sqlObjCreate); err != nil {
+		return err
+	}
+	if b.stObjUpdate, err = b.db.Prepare(sqlObjUpdate); err != nil {
 		return err
 	}
 	if b.stObjDelete, err = b.db.Prepare(sqlObjDelete); err != nil {
@@ -574,6 +579,30 @@ func (b *Backend) Create(org, coll, key string, val []byte, st store.Stamp) erro
 	})
 }
 
+func (b *Backend) Update(org, coll, key string, val []byte, st store.Stamp) error {
+	at, by := nanos(st.At), text(st.By)
+	return b.coalesce(func(tb *Backend) error {
+		res, err := tb.exec(tb.stObjUpdate, sqlObjUpdate, val, at, by, org, coll, key)
+		return objectWritten(res, err)
+	})
+}
+
+// objectWritten turns the result of an UPDATE of one object into ErrNotFound
+// when there was none.
+func objectWritten(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
 // writable reports whether org is the global space or an org that exists, read
 // on the write connection (or transaction) so it sees what the write just saw.
 func (b *Backend) writable(org string) (bool, error) {
@@ -604,17 +633,7 @@ func (b *Backend) Meta(org, coll, key string) (store.Meta, bool, error) {
 func (b *Backend) SetMeta(org, coll, key string, m store.Meta) error {
 	return b.coalesce(func(tb *Backend) error {
 		res, err := tb.exec(nil, sqlObjSetMeta, nanos(m.CreatedAt), nanos(m.UpdatedAt), text(m.UpdatedBy), org, coll, key)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return store.ErrNotFound
-		}
-		return nil
+		return objectWritten(res, err)
 	})
 }
 
@@ -911,7 +930,7 @@ func (b *Backend) Close() error {
 	// explicitly first for orderly teardown (and to release reader-pool
 	// statements before that pool closes below). Each is nil-safe to close.
 	for _, st := range []*sql.Stmt{
-		b.stObjGet, b.stObjPut, b.stObjCreate, b.stObjDelete,
+		b.stObjGet, b.stObjPut, b.stObjCreate, b.stObjUpdate, b.stObjDelete,
 		b.stHasOrg, b.stBlobGet, b.stBlobHas, b.stBlobPut, b.stBlobDelete,
 	} {
 		if st != nil {

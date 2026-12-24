@@ -417,6 +417,24 @@ func (o *Org) Put(coll, key string, val []byte) error {
 	return err
 }
 
+// Update stores val under coll/key only if a value is there to replace, and
+// returns ErrNotFound otherwise. An update that found its object uses it rather
+// than Put, which would bring back one deleted in the meantime.
+func (o *Org) Update(coll, key string, val []byte) error {
+	if o.counts != nil {
+		o.counts.Writes.Add(1)
+	}
+	if o.gate != nil {
+		o.gate.RLock()
+		defer o.gate.RUnlock()
+	}
+	err := o.backend.Update(o.name, coll, key, val, o.stamp())
+	if err == nil {
+		o.note(coll, key, val, false)
+	}
+	return err
+}
+
 // Get returns the value at coll/key. The returned slice is the caller's to keep.
 func (o *Org) Get(coll, key string) ([]byte, bool, error) {
 	if o.counts != nil {

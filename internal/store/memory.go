@@ -116,6 +116,16 @@ func (m *memoryBackend) Create(org, coll, key string, val []byte, st Stamp) erro
 	return nil
 }
 
+func (m *memoryBackend) Update(org, coll, key string, val []byte, st Stamp) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.data[org][coll][key]; !ok {
+		return ErrNotFound
+	}
+	m.set(org, coll, key, val, st)
+	return nil
+}
+
 func (m *memoryBackend) Meta(org, coll, key string) (Meta, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

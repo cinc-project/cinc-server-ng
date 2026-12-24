@@ -187,7 +187,12 @@ func (a *API) putObject(segment string) http.HandlerFunc {
 			a.renameEnvironment(w, r, org, name, newName, raw)
 			return
 		}
-		if err := org.Put(segment, name, raw); err != nil {
+		err = org.Update(segment, name, raw)
+		if errors.Is(err, store.ErrNotFound) { // deleted since the check above
+			writeError(w, http.StatusNotFound, notFoundMessage(segment, name))
+			return
+		}
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -221,7 +226,7 @@ func (a *API) deleteObject(segment string) http.HandlerFunc {
 			return
 		}
 		name := r.PathValue("name")
-		raw, ok, err := org.Delete(segment, name)
+		raw, ok, err := a.deleteWithACL(org, segment, name)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -230,12 +235,26 @@ func (a *API) deleteObject(segment string) http.HandlerFunc {
 			writeError(w, http.StatusNotFound, notFoundMessage(segment, name))
 			return
 		}
-		if err := deleteACL(org, segment, name); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
 		writeRaw(w, http.StatusOK, raw)
 	}
+}
+
+// deleteWithACL deletes an object and its ACL as one write. Apart, a delete of
+// the object first would let the name be created again and then strip the new
+// object's ACL, and a delete of the ACL first would leave the object readable
+// under its container's ACL for a moment.
+func (a *API) deleteWithACL(org *store.Org, segment, name string) (raw []byte, ok bool, err error) {
+	err = a.store.TxExclusive(func(tx *store.Store) error {
+		org, err := txScope(tx, org)
+		if err != nil {
+			return err
+		}
+		if raw, ok, err = org.Delete(segment, name); err != nil || !ok {
+			return err
+		}
+		return deleteACL(org, segment, name)
+	})
+	return raw, ok, err
 }
 
 func (a *API) headObject(segment string) http.HandlerFunc {
