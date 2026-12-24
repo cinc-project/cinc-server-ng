@@ -455,3 +455,32 @@ func TestKeyOutSkipsARetiredAdminKey(t *testing.T) {
 		t.Errorf("no warning that the key was not written, got: %q", buf.String())
 	}
 }
+
+// The key file is the superuser's private key: written over an existing file
+// that others can read, it must not stay readable to them.
+func TestKeyOutTightensAnExistingFile(t *testing.T) {
+	keyFile := filepath.Join(t.TempDir(), "pivotal.pem")
+	if err := os.WriteFile(keyFile, []byte(strings.Repeat("old contents\n", 1000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(keyFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--init", "--key-out", keyFile}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Errorf("key file mode = %04o, want 0600", got)
+	}
+	got, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(got), "-----BEGIN") || strings.Contains(string(got), "old contents") {
+		t.Errorf("key file does not hold just the key: %.80q", got)
+	}
+}

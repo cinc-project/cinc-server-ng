@@ -210,7 +210,7 @@ func run(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "WARNING: admin key not written to %s: %q no longer holds the key it was bootstrapped with (rotated, deleted or expired through the keys API)\n",
 			f.keyFile, srv.AdminName())
 	} else if f.keyFile != "" {
-		if err := os.WriteFile(f.keyFile, srv.AdminKey(), 0o600); err != nil {
+		if err := writeKeyFile(f.keyFile, srv.AdminKey()); err != nil {
 			return fmt.Errorf("write key file: %w", err)
 		}
 		fmt.Fprintf(out, "Admin key for %q written to %s\n", srv.AdminName(), f.keyFile)
@@ -406,4 +406,32 @@ func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
 		BodyTimeout:       f.bodyTimeout,
 		MaxConnections:    f.maxConnections,
 	}
+}
+
+// writeKeyFile writes a private key to path, readable by its owner only. The
+// mode given at creation does not apply to a file that already exists, so one
+// that others may read is restricted before the key goes in. A path that is
+// not a regular file (/dev/stdout, a pipe) keeps its mode.
+func writeKeyFile(path string, key []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	err = func() error {
+		fi, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 != 0 {
+			if err := f.Chmod(0o600); err != nil {
+				return err
+			}
+		}
+		_, err = f.Write(key)
+		return err
+	}()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
