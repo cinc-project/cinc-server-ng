@@ -135,7 +135,7 @@ containers, …), the org's own ACL (`/organizations/<org>/organizations/_acl`,
 erchef's path), and the global actor endpoints: the
 `/users` collection is superuser-only (a user may still read or update its own
 record), and `/users/<name>/_acl` is governed by the grant permission on that
-user. Listing every organization (`GET /organizations`) is for the superuser,
+user, which every user holds on itself. Listing every organization (`GET /organizations`) is for the superuser,
 as on Chef (and for server-admins, below); any other user lists its own with
 `GET /users/<name>/organizations`. The bootstrap admin is a superuser and bypasses ACLs, mirroring Chef's
 `pivotal`.

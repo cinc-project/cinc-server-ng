@@ -512,8 +512,12 @@ func classifyUsers(method string, rest []string) (*authzCheck, bool) {
 		return nil, false
 	}
 	// /users/{name}/_acl[/{perm}] — grant on the user object (global space).
+	// A user holds it on itself: bifrost puts a new actor in its own ACL with
+	// every permission. That is the self rule here, as for the rest of its
+	// record, rather than an entry in the stored ACL, so it needs no upgrade
+	// of older stores and an edit to the ACL can't take it away.
 	if rest[1] == "_acl" {
-		return &authzCheck{global: true, aclType: "users", aclName: rest[0], perm: "grant", aclEndpoint: true}, true
+		return &authzCheck{global: true, aclType: "users", aclName: rest[0], perm: "grant", aclEndpoint: true, allowSelf: rest[0]}, true
 	}
 	// /users/{name}/organizations — erchef serves it from the named-user
 	// resource with the same check as GET /users/{name}, so which orgs a user
