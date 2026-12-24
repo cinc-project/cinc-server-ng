@@ -140,7 +140,7 @@ func TestOpenSecuresFileOfPathWithQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 3 {
-		t.Errorf("files next to the database: %v, want it and its two sidecars", entries)
+	if len(entries) != 4 {
+		t.Errorf("files next to the database: %v, want it, its two sidecars and its lock", entries)
 	}
 }

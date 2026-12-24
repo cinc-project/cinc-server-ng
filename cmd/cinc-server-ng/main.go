@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -62,6 +63,7 @@ type cliFlags struct {
 	tlsKey          string
 	tlsMinVersion   uint16
 	externalURL     string
+	storageWait     time.Duration
 	shutdownDelay   time.Duration
 	shutdownTimeout time.Duration
 	maxRequestSize  int64
@@ -93,6 +95,7 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.StringVar(&f.storage, "storage", envOr("CINC_SERVER_NG_STORAGE", "memory"), storageUsageText())
 	storageOpts := optFlag{}
 	fs.Var(storageOpts, "storage-opt", "an option of the --storage in use, as name=value; repeatable. Also CINC_SERVER_NG_STORAGE_OPT_<NAME>, which is the only way to give a secret, other than naming a file that holds it with <name>_file")
+	storageWait := fs.String("storage-wait", envOr("CINC_SERVER_NG_STORAGE_WAIT", "2m"), "how long to wait at startup for a store that another server is using or that cannot be reached, before giving up: a duration, 0 not to wait, or \"forever\" (for a standby)")
 	db := fs.String("db", os.Getenv("CINC_SERVER_NG_DB"), "sqlite database file path: short for --storage-opt path=<file>")
 	groupCommit := fs.Bool("sqlite-group-commit", true, "short for --storage-opt group_commit=<true|false>")
 	fs.StringVar(&f.statsUser, "stats-user", envOr("CINC_SERVER_NG_STATS_USER", server.DefaultStatsUser), "HTTP Basic user for GET /_stats")
@@ -139,6 +142,13 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 		f.tlsMinVersion = tls.VersionTLS13
 	default:
 		return nil, fmt.Errorf("--tls-min-version must be 1.2 or 1.3, not %q", *tlsMin)
+	}
+	if *storageWait == "forever" {
+		f.storageWait = server.WaitForever
+	} else if d, err := time.ParseDuration(*storageWait); err != nil || d < 0 {
+		return nil, fmt.Errorf("--storage-wait must be a duration or \"forever\", not %q", *storageWait)
+	} else {
+		f.storageWait = d
 	}
 	set := map[string]bool{}
 	fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
@@ -203,12 +213,50 @@ func run(args []string, out io.Writer) error {
 		f.enforceACLs = false
 	}
 
-	srv, err := server.New(f.serverOptions(webuiKey))
+	opts := f.serverOptions(webuiKey)
+
+	// --init seeds the store (bootstrap plus any --state/--repo load happened in
+	// server.New) and exits without serving, leaving a populated database behind.
+	if f.initOnly {
+		srv, err := server.New(opts)
+		if err != nil {
+			return err
+		}
+		if err := f.saveAdminKey(srv, out); err != nil {
+			_ = srv.Stop(context.Background()) // the key is the error to report
+			return err
+		}
+		if f.conn.Durable {
+			fmt.Fprintf(out, "initialized %s storage (%s); exiting without serving\n", f.storage, f.storageShown)
+		} else {
+			fmt.Fprintln(out, "initialized in-memory store; nothing persisted (use --storage sqlite --db to pre-bake a database)")
+		}
+		return srv.Stop(context.Background())
+	}
+
+	// The store is opened once the address is bound (see server.Runner), so what
+	// there is to say about it is said then, and again if it is lost and regained.
+	out = &lockedWriter{w: out}
+	run, err := server.NewRunner(opts, server.RunnerOptions{
+		StorageWait: f.storageWait,
+		Ready:       func(srv *server.Server) error { return f.saveAdminKey(srv, out) },
+		Serving:     func(srv *server.Server) { f.printBanner(srv, out) },
+	})
 	if err != nil {
 		return err
 	}
-	// The admin key is available right after New (before Start), so --key-out and
-	// --init both work without binding a listener.
+	if err := run.Start(); err != nil {
+		return err
+	}
+
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigs)
+	return serveUntilSignal(run, sigs, f.shutdownDelay, f.shutdownTimeout, out)
+}
+
+// saveAdminKey writes the superuser's private key to --key-out, if given.
+func (f *cliFlags) saveAdminKey(srv *server.Server, out io.Writer) error {
 	// The server holds only the private key it bootstrapped the admin with. If
 	// the admin has since replaced, deleted or let that key expire, it no
 	// longer authenticates, and the file is left as it is (it may hold the
@@ -222,21 +270,11 @@ func run(args []string, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "Admin key for %q written to %s\n", srv.AdminName(), f.keyFile)
 	}
+	return nil
+}
 
-	// --init seeds the store (bootstrap plus any --state/--repo load happened in
-	// server.New) and exits without serving, leaving a populated database behind.
-	if f.initOnly {
-		if f.conn.Durable {
-			fmt.Fprintf(out, "initialized %s storage (%s); exiting without serving\n", f.storage, f.storageShown)
-		} else {
-			fmt.Fprintln(out, "initialized in-memory store; nothing persisted (use --storage sqlite --db to pre-bake a database)")
-		}
-		return srv.Stop(context.Background())
-	}
-
-	if err := srv.Start(); err != nil {
-		return err
-	}
+// printBanner says what is being served, and how.
+func (f *cliFlags) printBanner(srv *server.Server, out io.Writer) {
 	fmt.Fprintf(out, "cinc-server-ng listening on %s\n", srv.URL())
 	fmt.Fprintf(out, "  orgs: %s\n  admin user: %s (auth %s, acl-enforcement %s)\n",
 		f.orgsCSV, srv.AdminName(), authState(f.noAuth), enforceState(f.enforceACLs))
@@ -269,11 +307,26 @@ func run(args []string, out io.Writer) error {
 	} else if f.bootstrapUser != "" {
 		fmt.Fprintf(out, "  bootstrap user: %s (server-admin, admin of %s)\n", f.bootstrapUser, f.orgsCSV)
 	}
+}
 
-	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigs)
-	return serveUntilSignal(srv, sigs, f.shutdownDelay, f.shutdownTimeout, out)
+// lockedWriter lets the Runner's goroutine and the signal loop both write.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// service is a running server.Server or server.Runner.
+type service interface {
+	Failed() <-chan error
+	ReloadTLS() error
+	Drain()
+	Stop(ctx context.Context) error
 }
 
 // serveUntilSignal runs a started server until SIGTERM or SIGINT, reloading the
@@ -284,7 +337,7 @@ func run(args []string, out io.Writer) error {
 //
 // If the listener fails there is nothing left to drain: it stops at once and
 // returns the failure, so that the process exits and a supervisor notices.
-func serveUntilSignal(srv *server.Server, sigs <-chan os.Signal, delay, timeout time.Duration, out io.Writer) error {
+func serveUntilSignal(srv service, sigs <-chan os.Signal, delay, timeout time.Duration, out io.Writer) error {
 	stop := func() error {
 		fmt.Fprintln(out, "shutting down...")
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)

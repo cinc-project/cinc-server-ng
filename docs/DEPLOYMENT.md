@@ -21,18 +21,33 @@ HTTPS already on, start with [INSTALL.md](INSTALL.md).
 Put **one** active cinc-server-ng behind a load balancer, never several. State
 lives in the process (the memory backend) or in a local SQLite file, and the
 search index and group-membership index are built in memory and updated as
-that process writes. A second instance, even one opened on the same SQLite
-file, would not see the first one's writes in its search results or
-authorization decisions. Use the load balancer for TLS, a stable address,
-health checking and draining.
+that process writes. A second instance on the same SQLite file would not see the
+first one's writes in its search results or authorization decisions, so it is
+refused: a server owns its database while it runs, by a lock on `<database>.lock`
+beside it. Leave that file alone; it holds nothing, and deleting it while a
+server runs lets a second one in. Use the load balancer for TLS, a stable
+address, health checking and draining.
 
-For high availability, run active/passive: a standby host with access to the
-storage holding the SQLite file, that the load balancer sends traffic to once the
-primary fails its health check. **Do not start cinc-server-ng on the standby until
-the primary has stopped.** It builds its group membership and search indexes when
-it starts, so one started early can still grant access that was revoked on the
-primary in the meantime. For the same reason an upgrade must stop the old process
-before starting the new one: do not use a rolling update that overlaps them.
+A server that finds the database in use answers everything with `503` and tries
+again until it is free, for `--storage-wait` (two minutes by default), and then
+exits. So a restart that overlaps the old process sorts itself out.
+
+**For a standby** on the same host, start a second server with
+`--storage-wait forever`. It takes over within seconds of the first one's end,
+however that ended, having read everything that one wrote. Point the load balancer
+at both; `/_status` is `200` only on the one that is serving. Leave
+`--shutdown-delay` at `0` here, since the standby cannot serve until the first
+server has stopped.
+
+**Standbys on another host** need a filesystem with locks that work between hosts.
+Many network filesystems have none, and SQLite itself is unsafe on those. There,
+start the standby only once the primary is known to have stopped. If a second
+server does start, it takes the database over, and the first one notices at its
+next write or within a few seconds, and answers `503` until the second one has
+been stopped.
+
+**Versions before this one take no lock.** On the first upgrade to a version that
+does, make sure the old process has stopped before the new one starts.
 
 ## Serving TLS directly
 
@@ -135,6 +150,20 @@ server's clock synchronized.
   all zeros, since keys are generated per request rather than from a
   pre-generated pool; `indexing.mode` is `inline`, since writes update the
   search index before the request returns.
+- `/_status` also answers `503` while the server is not serving yet or not
+  sure that it owns its store, with the state as its `status`: `starting`,
+  `standby` (another process is using the store) or `suspended`. API requests get
+  a `503` too, which Chef clients retry for a minute or more. The port is bound
+  before the store is opened, so wait for `/_status`, not for the port, before
+  using a server or its `--key-out` file.
+- `GET /_live` answers `200` in every one of those states, for as long as the process can answer at all.
+  Use it where a failure means a restart (a Kubernetes liveness probe), and
+  `/_status` where it means no traffic. Restarting a standby, or a server whose
+  storage is out, only makes the wait longer.
+- `GET /_stats` has `cinc_server_ng_serving` and `cinc_server_ng_store_held`
+  (each `0` or `1`), `cinc_server_ng_store_losses_total` and
+  `cinc_server_ng_store_unknown_outcomes_total`. Alert when no instance is
+  serving for a minute, and on any increase of the last two.
 - `--shutdown-delay` (default `0`): on `SIGTERM` or `SIGINT`, the server first
   drains. `/_status` starts failing so the load balancer takes it out of
   rotation, every other request is still served, and each connection is closed
@@ -146,7 +175,7 @@ server's clock synchronized.
   requests (for example a slow cookbook upload) get to finish before their
   connections are cut. If any are cut, the process exits non-zero.
 - On Kubernetes, set `terminationGracePeriodSeconds` above
-  `shutdown-delay + shutdown-timeout`, and use `/_status` as the readiness probe.
+  `shutdown-delay + shutdown-timeout`, and see [Kubernetes](#kubernetes).
 
 ### 4. Timeouts and body sizes
 
@@ -386,8 +415,63 @@ volumes:
   `CINC_SERVER_NG_TLS_*` settings shown above and publish the port on the
   public interface instead.
 - **One replica.** Don't scale this service (see "Run one active instance").
-- The image's `HEALTHCHECK` applies unchanged, and `docker compose ps` shows
-  `healthy` once `/_status` answers.
+- The image's `HEALTHCHECK` applies unchanged. It asks whether the process is
+  alive, so `docker compose ps` shows `healthy` for a server that is still
+  waiting for its database as well. For whether it is serving, ask `/_status`.
+
+## Kubernetes
+
+Use one replica in a `StatefulSet`, which stops the old pod before it starts the
+new one. A default `Deployment` starts the new pod first and waits for it to be
+ready, which it cannot be while the old one has the database; if you use one,
+set `strategy: {type: Recreate}`. Don't add a `PodDisruptionBudget` with
+`minAvailable: 1`: with a single replica it blocks every node drain.
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cinc-server-ng
+spec:
+  serviceName: cinc-server-ng
+  replicas: 1
+  selector:
+    matchLabels: {app: cinc-server-ng}
+  template:
+    metadata:
+      labels: {app: cinc-server-ng}
+    spec:
+      terminationGracePeriodSeconds: 45  # above --shutdown-timeout (30s)
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+      containers:
+        - name: cinc-server-ng
+          image: ghcr.io/cinc-project/cinc-server-ng:latest  # pin a version
+          args: ["--addr", "0.0.0.0:8889", "--storage", "sqlite", "--db", "/data/cinc.db",
+                 "--storage-wait", "forever", "--key-out", "/data/admin.pem"]
+          ports:
+            - {name: http, containerPort: 8889}
+          readinessProbe:
+            httpGet: {path: /_status, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /_live, port: http}
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOncePod]
+        resources: {requests: {storage: 10Gi}}
+```
 
 ## What TLS costs
 

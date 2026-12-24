@@ -334,6 +334,13 @@ organizations that should exist: one created over the API is adopted as it is,
 and one deleted over the API is created again, empty, if it is still listed.
 (The in-memory backend always starts fresh.)
 
+**One server per database.** A running server owns its database, by a lock on
+`<database>.lock` beside it, and a second one is refused, `--init` and the
+`storage` commands included. Started as a server, the second one answers `503` and
+takes over once the first has stopped. It gives up after `--storage-wait`: two
+minutes by default, `0` not to wait, or `forever` for a
+[standby](docs/DEPLOYMENT.md#run-one-active-instance).
+
 **Backups** are delegated to the backend; cinc-server-ng ships no backup subsystem.
 For SQLite, any of these gives a consistent copy:
 
@@ -369,7 +376,8 @@ Restoring an old backup also restores the keys and memberships revoked since.
 **Upgrades** are forward-only: the SQLite schema carries a `schema_migrations`
 version and any pending migrations are applied automatically at startup, so
 upgrading the binary against an existing database needs no extra step. Back up
-the database first: an older binary refuses a newer schema. Because object
+the database first, and make sure the old server has stopped: an older binary
+refuses a newer schema, and versions before the ownership lock do not take it. Because object
 bodies are stored as opaque JSON, the schema is tiny and rarely changes.
 Downgrading the binary against a newer database is not supported.
 
@@ -455,10 +463,12 @@ docker run -p 8889:8889 -v cinc-data:/data \
   ghcr.io/cinc-project/cinc-server-ng:latest --storage sqlite --db /data/cinc.db
 ```
 
-The image defines a `HEALTHCHECK` that runs `cinc-server-ng healthcheck`, which
-probes `/_status` on `127.0.0.1:8889` and exits non-zero unless it answers 200.
+The image defines a `HEALTHCHECK` that runs `cinc-server-ng healthcheck --live`, which
+asks `/_live` on `127.0.0.1:8889` whether the process is alive, and exits non-zero
+unless it answers 200. Without `--live` it asks `/_status` whether the server is
+ready for requests.
 If you change the listen port, override the check with `--addr` (for example
-`--health-cmd "/cinc-server-ng healthcheck --addr 127.0.0.1:9000"`). The same
+`--health-cmd "/cinc-server-ng healthcheck --live --addr 127.0.0.1:9000"`). The same
 subcommand works as a Kubernetes `exec` probe.
 
 The container runs with a read-only root filesystem and no capabilities. A
@@ -481,7 +491,8 @@ follow the `Host` and `X-Forwarded-Proto` headers, or a fixed `--external-url`
 when the proxy rewrites them. `GET /_status` is the health check, and
 `--shutdown-delay` drains the instance (health check failing, requests still
 served) before it stops. Run a single active instance, since search and
-authorization indexes live in the process.
+authorization indexes live in the process. `GET /_live` is for a supervisor that
+restarts what fails it.
 **[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)** has nginx, Caddy, AWS and
 Docker setups and the details that matter behind a proxy.
 

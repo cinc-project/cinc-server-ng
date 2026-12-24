@@ -191,7 +191,8 @@ sudo sqlite3 /var/lib/cinc-server-ng/cinc.db "VACUUM INTO '/root/cinc-backup.db'
 
 Back up, then install the newer package the same way as the first. A running
 service is restarted on the new version, and the database is migrated at that
-start. Going back to an older version on a migrated database is not supported.
+start. Going back to an older version is possible only if that version still knows
+how to use the migrated database; it refuses to start otherwise.
 
 ## Removing
 
