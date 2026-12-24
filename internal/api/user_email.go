@@ -57,7 +57,16 @@ func (x *emailIndex) add(email, name string) {
 
 // observe is a store.Watch observer.
 func (x *emailIndex) observe(ev store.Event) {
-	if ev.Org != "" || ev.Collection != "users" || ev.Deleted {
+	if ev.Org != "" {
+		return
+	}
+	if ev.Reset {
+		x.mu.Lock()
+		x.names = nil
+		x.mu.Unlock()
+		return
+	}
+	if ev.Collection != "users" || ev.Deleted {
 		return
 	}
 	email := storedEmail(ev.Value)

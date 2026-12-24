@@ -65,6 +65,8 @@ Other invariants that are easy to violate one half of:
 
 `searchIdx` and `groups` are patched from `store.Watch` observers, which run **synchronously on the goroutine performing the write**. So an observer must be cheap, must not write back into the store, and must be safe against the readers of whatever it mutates — a published index is not frozen, and the cache lock only guards *which* index is current, not the contents of one that is. A `searchIdx` build holds only its own index: writes that land meanwhile are left in `pending` and applied when it ends, and it reads documents one by one, because `Range` on the memory backend holds the store's lock while its callback runs. `groupsGen` deliberately does not advance for `group_members` writes (that would restore the quadratic bootstrap), so a rebuild has to be serialized against the observer rather than relying on the generation.
 
+A write error other than `ErrConflict`, `ErrNotFound` or `ErrOrgNotFound` does not mean nothing was stored: the store re-reads the key and reports what it holds, or, if it cannot, sends an event with `Reset` set. Every observer must handle `Reset` for each org it covers, the global space included, by discarding what it holds. `userNames` and `emailIndex` once ignored it for the global space.
+
 ## Backend differences the default tests will not catch
 
 Almost every test runs on the memory backend. These differ under `--storage sqlite`:

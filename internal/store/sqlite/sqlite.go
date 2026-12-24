@@ -262,9 +262,10 @@ func (c *coalescer) txView(tx *sql.Tx) *Backend {
 
 // runBatch applies every job in one transaction and commits once. ErrConflict,
 // ErrNotFound and ErrOrgNotFound are normal write results (the row's statement
-// succeeded as a no-op; see noOp), so they do not abort the batch. Any other apply error, or a commit
-// failure, drops the whole batch to isolated single-job retries so one bad write cannot fail its
-// innocent neighbors and each job still gets its true result.
+// succeeded as a no-op; see noOp), so they do not abort the batch. Any other apply error drops the
+// whole batch to isolated single-job retries so one bad write cannot fail its innocent neighbors and
+// each job still gets its true result. A failed commit fails every job instead: it may have landed, and
+// a job run again would answer for the second run (a delete would find nothing to delete).
 func (c *coalescer) runBatch(batch []*writeJob) {
 	tx, err := c.b.db.Begin()
 	if err != nil {
@@ -282,7 +283,7 @@ func (c *coalescer) runBatch(batch []*writeJob) {
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		c.runIsolated(batch)
+		c.fail(batch, err)
 		return
 	}
 	for i, j := range batch {
@@ -290,8 +291,8 @@ func (c *coalescer) runBatch(batch []*writeJob) {
 	}
 }
 
-// runIsolated re-runs each job in its own transaction, used when a batch could
-// not be committed as a unit. Re-running an apply is safe: the failed batch was
+// runIsolated re-runs each job in its own transaction, used when a job in a
+// batch failed before the batch was committed. Re-running an apply is safe: the failed batch was
 // rolled back, so each job starts from the last committed state, and apply
 // overwrites any result it captures.
 func (c *coalescer) runIsolated(batch []*writeJob) {
@@ -324,7 +325,7 @@ func noOp(err error) bool {
 }
 
 // fail reports err to every job in batch (used when a batch transaction cannot
-// even begin).
+// begin or fails to commit).
 func (c *coalescer) fail(batch []*writeJob, err error) {
 	for _, j := range batch {
 		j.done <- err
@@ -431,7 +432,7 @@ func (b *Backend) exec(st *sql.Stmt, query string, args ...any) (sql.Result, err
 // run directly it sees the prepared statements and writes in autocommit; run by
 // the coalescer it receives a batch-transaction view (cw and stmts nil), so the
 // same body takes its in-transaction path (raw SQL on the shared tx). The fn may
-// run more than once if a batch fails and falls back to isolated retries, so it
+// run more than once if a job in its batch fails and the rest are retried, so it
 // must be safe to repeat — every write method here is (it only issues SQL and
 // overwrites any captured result).
 func (b *Backend) coalesce(fn func(tb *Backend) error) error {

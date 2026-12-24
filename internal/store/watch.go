@@ -12,22 +12,28 @@ import (
 // is what turns a fleet bootstrap quadratic, so instead the store reports each
 // committed write and derived indexes patch themselves.
 //
-// The stream is defined by two properties an index can rely on:
+// The stream is defined by the properties an index can rely on:
 //
 //   - Every write that actually changed something is reported exactly once. A
 //     Create that conflicted and a Delete that found nothing changed nothing,
 //     so they report nothing.
+//   - A write that failed without being refused may have been stored (see
+//     refused), so it is reported too, with what the store now holds.
 //   - Writes made inside a transaction are reported only once it commits, in
 //     order. A rolled-back transaction reports nothing, so an index can never
 //     describe data that never existed.
 //   - The last report of a key carries the value stored for it. A write that
 //     another of the same key overlapped reports what is stored when it is
 //     reported, which may be the other's value, or none (see order.go).
+//   - A Reset says that nothing reported before for its org still holds: the
+//     org was dropped or created, or a write's outcome could not be read. An
+//     index must discard what it has for the org, the global space ("")
+//     included, and read it afresh when next asked.
 //
 // Observers are called synchronously on the writing goroutine, so they must be
 // cheap and must not write back into the store.
 
-// Event describes one committed write.
+// Event describes one committed write, or a reset of an org.
 type Event struct {
 	Org        string // "" for the global space
 	Collection string
@@ -36,6 +42,9 @@ type Event struct {
 	// value and must not be modified.
 	Value   []byte
 	Deleted bool
+	// Reset marks an event about all of Org rather than one key: only Org is
+	// set with it.
+	Reset bool
 }
 
 // watchers fans events out to the registered observers. The observer list is

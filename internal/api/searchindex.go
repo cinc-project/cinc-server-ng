@@ -488,8 +488,7 @@ func (c *collIndex) deferToBuild(ev store.Event) bool {
 // collections nobody has searched are ignored: the index for such a collection
 // does not exist yet, and building it will read the current data.
 func (s *searchIndexes) observe(ev store.Event) {
-	// Dropping an organization invalidates every index it owns.
-	if ev.Deleted && ev.Collection == "" {
+	if ev.Reset {
 		s.dropOrg(ev.Org)
 		return
 	}
