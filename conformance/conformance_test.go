@@ -408,26 +408,29 @@ func TestKnifeCoreObjects(t *testing.T) {
 	// Node write + read-back: the stored document must round-trip.
 	write(t, filepath.Join(h.dir, "web01.json"),
 		`{"name":"web01","chef_environment":"_default","json_class":"Chef::Node",`+
-			`"chef_type":"node","normal":{"role":"frontend"},"run_list":["recipe[mycook]"]}`)
+			`"chef_type":"node","normal":{"tier":"frontend"},"run_list":["recipe[mycook]","role[web]"]}`)
 	h.run(t, "node", "from", "file", filepath.Join(h.dir, "web01.json"))
 
 	node := h.showJSON(t, "node", "show", "web01", "--long")
 	if got := field(t, node, "name"); got != "web01" {
 		t.Errorf("node name = %v, want web01", got)
 	}
-	if got := field(t, node, "normal", "role"); got != "frontend" {
-		t.Errorf("normal.role = %v, want frontend", got)
+	if got := field(t, node, "normal", "tier"); got != "frontend" {
+		t.Errorf("normal.tier = %v, want frontend", got)
 	}
 	runList, ok := field(t, node, "run_list").([]any)
-	if !ok || len(runList) != 1 || runList[0] != "recipe[mycook]" {
-		t.Errorf("run_list = %v, want [recipe[mycook]]", field(t, node, "run_list"))
+	if !ok || len(runList) != 2 || runList[0] != "recipe[mycook]" || runList[1] != "role[web]" {
+		t.Errorf("run_list = %v, want [recipe[mycook] role[web]]", field(t, node, "run_list"))
 	}
 
 	if out := h.run(t, "node", "list"); !strings.Contains(out, "web01") {
 		t.Fatalf("node list missing web01: %s", out)
 	}
-	if out := h.run(t, "search", "node", "role:frontend"); !strings.Contains(out, "web01") {
-		t.Fatalf("search did not find web01: %s", out)
+	// An attribute, and the role and recipe of the run list.
+	for _, q := range []string{"tier:frontend", "role:web", "recipe:mycook"} {
+		if out := h.run(t, "search", "node", q); !strings.Contains(out, "web01") {
+			t.Errorf("search %s did not find web01: %s", q, out)
+		}
 	}
 
 	// Data bag create + item upload + read-back.

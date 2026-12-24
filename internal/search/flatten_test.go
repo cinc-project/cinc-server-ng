@@ -34,8 +34,9 @@ func TestFlatten(t *testing.T) {
 		{"name", []string{"web01"}},
 		{"tags", []string{"prod", "frontend"}},
 		{"foo_bar_baz", []string{"qux"}}, // full path
-		{"bar_baz", []string{"qux"}},     // suffix
-		{"baz", []string{"qux"}},         // deepest suffix
+		{"baz", []string{"qux"}},         // own key
+		{"foo", []string{"bar"}},         // a key is a value of its parent
+		{"foo_bar", []string{"baz"}},
 		{"count", []string{"3"}},
 		{"enabled", []string{"true"}},
 	}
@@ -58,8 +59,8 @@ func TestFlattenLowercases(t *testing.T) {
 
 // TestFlattenArrayOfMaps pins the indexing of maps nested inside arrays and of
 // deep paths with mixed-case keys: array elements share the parent path, and
-// every suffix of a leaf's path is indexed. This is the behavior the cheaper
-// suffix builder must preserve.
+// each leaf is indexed under its full path and its own key, but under no path in
+// between.
 func TestFlattenArrayOfMaps(t *testing.T) {
 	fields := Flatten(mustDoc(t, `{
 		"Network": {"Interfaces": [{"Name": "eth0"}, {"Name": "eth1"}]},
@@ -70,12 +71,15 @@ func TestFlattenArrayOfMaps(t *testing.T) {
 		want []string
 	}{
 		{"network_interfaces_name", []string{"eth0", "eth1"}}, // both array elements, full path, lowercased
-		{"interfaces_name", []string{"eth0", "eth1"}},         // suffix
-		{"name", []string{"eth0", "eth1"}},                    // deepest suffix
+		{"network_interfaces", []string{"name"}},              // keys of the array's elements
+		{"name", []string{"eth0", "eth1"}},                    // own key
 		{"deep_a_b_c", []string{"v"}},
-		{"a_b_c", []string{"v"}},
-		{"b_c", []string{"v"}},
 		{"c", []string{"v"}},
+	}
+	for _, between := range []string{"interfaces_name", "a_b_c", "b_c"} {
+		if got, ok := fields[between]; ok {
+			t.Errorf("fields[%q] = %v, want it not indexed", between, got)
+		}
 	}
 	for _, c := range cases {
 		for _, w := range c.want {
@@ -131,8 +135,8 @@ func deepDoc(depth, leaves int) map[string]any {
 }
 
 // TestFlattenBoundsDeepDocuments pins the fix for a node body nested
-// thousands of levels deep: every suffix of every leaf's path would cost
-// leaves x depth^2 bytes, so past the per-document budget the document is
+// thousands of levels deep: the full path of every key would cost keys x depth
+// bytes, so past the per-document budget the document is
 // indexed under each leaf's own key only.
 func TestFlattenBoundsDeepDocuments(t *testing.T) {
 	fields := Flatten(deepDoc(5000, 2000))
@@ -153,12 +157,12 @@ func TestFlattenBoundsDeepDocuments(t *testing.T) {
 	}
 }
 
-// TestFlattenKeepsSuffixesUnderBudget pins that an ordinary deep-ish document
-// still gets every suffix of every path.
-func TestFlattenKeepsSuffixesUnderBudget(t *testing.T) {
+// TestFlattenKeepsPathsUnderBudget pins that an ordinary deep-ish document still
+// gets the full path of every leaf.
+func TestFlattenKeepsPathsUnderBudget(t *testing.T) {
 	fields := Flatten(deepDoc(40, 50))
 	full := strings.Repeat("a_", 40) + "l3"
-	for _, k := range []string{full, "a_a_l3", "l3", "automatic_" + full} {
+	for _, k := range []string{"l3", "automatic_" + full} {
 		if !slices.Contains(fields[k], "v") {
 			t.Errorf("fields[%.40q...] missing", k)
 		}

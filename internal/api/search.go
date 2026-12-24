@@ -512,9 +512,13 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	a.writePartialSearch(w, r, org, idx, partial, total, start, window)
 }
 
-// nodeSearchDoc produces the searchable view of a node: its attribute
-// precedence levels deep-merged (default < normal < override < automatic),
-// overlaid on the node's top-level fields (name, chef_environment, run_list…).
+// nodeSearchDoc produces the searchable view of a node, as erchef's
+// chef_node:ejson_for_indexing does: its attribute precedence levels
+// deep-merged (default < normal < override < automatic), overlaid with the
+// node's own fields, so an attribute named "name" or "chef_environment" cannot
+// disguise the node. "recipe" and "role" are the names in its run list. The
+// levels themselves are not part of it: only the winning value of an attribute
+// is searchable.
 func nodeSearchDoc(node map[string]any) map[string]any {
 	merged := map[string]any{}
 	for _, level := range []string{"default", "normal", "override", "automatic"} {
@@ -522,14 +526,29 @@ func nodeSearchDoc(node map[string]any) map[string]any {
 			deepMerge(merged, attrs)
 		}
 	}
-	out := map[string]any{}
-	for k, v := range node {
-		out[k] = v
+	for _, field := range []string{"name", "chef_environment", "policy_name", "policy_group"} {
+		if v := node[field]; v != nil {
+			merged[field] = v
+		}
 	}
-	for k, v := range merged {
-		out[k] = v
+	runList, _ := node["run_list"].([]any)
+	merged["chef_type"] = "node"
+	merged["run_list"] = runList
+	merged["recipe"] = runListNames(runList, "recipe[")
+	merged["role"] = runListNames(runList, "role[")
+	return merged
+}
+
+// runListNames returns the names of the run list items of one type, given as
+// its "recipe[" or "role[" prefix.
+func runListNames(runList []any, prefix string) []any {
+	names := []any{}
+	for _, item := range runList {
+		if s, ok := item.(string); ok && strings.HasPrefix(s, prefix) {
+			names = append(names, strings.TrimSuffix(s[len(prefix):], "]"))
+		}
 	}
-	return out
+	return names
 }
 
 // deepMerge recursively merges src into dst, with src winning on scalar keys.
