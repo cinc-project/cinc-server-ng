@@ -189,6 +189,33 @@ func (a *API) envRecipes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, recipes)
 }
 
+// nodeEnvironment returns the environment a stored node is in. Naming none, or
+// "", is being in _default. ok is false for a node stored with something other
+// than a string (before validation refused it, or loaded from disk), which is
+// in no environment, rather than an error that would fail the listing for the
+// whole org.
+func nodeEnvironment(raw []byte) (env string, ok bool, err error) {
+	// Nearly every node names one, near the start of a document that is mostly
+	// attributes, so read just that before decoding the document to find out
+	// why there is no string there.
+	env, ok = chefjson.String(raw, "chef_environment")
+	if !ok {
+		var node struct {
+			ChefEnvironment any `json:"chef_environment"`
+		}
+		if err := chefjson.Unmarshal(raw, &node); err != nil {
+			return "", false, err
+		}
+		if node.ChefEnvironment != nil {
+			return "", false, nil
+		}
+	}
+	if env == "" {
+		env = "_default"
+	}
+	return env, true, nil
+}
+
 func (a *API) envNodes(w http.ResponseWriter, r *http.Request) {
 	org := a.org(w, r)
 	if org == nil {
@@ -207,27 +234,12 @@ func (a *API) envNodes(w http.ResponseWriter, r *http.Request) {
 	out := map[string]string{}
 	var decodeErr error
 	if err := org.Range("nodes", func(name string, raw []byte) bool {
-		// chef_environment is read loosely: a node stored with a non-string
-		// one (before validation refused it, or loaded from disk) is in no
-		// environment, rather than failing the listing for the whole org.
-		var node struct {
-			ChefEnvironment any `json:"chef_environment"`
-		}
-		if err := chefjson.Unmarshal(raw, &node); err != nil {
+		nodeEnv, ok, err := nodeEnvironment(raw)
+		if err != nil {
 			decodeErr = err
 			return false
 		}
-		nodeEnv := "_default"
-		switch e := node.ChefEnvironment.(type) {
-		case nil:
-		case string:
-			if e != "" {
-				nodeEnv = e
-			}
-		default:
-			return true
-		}
-		if nodeEnv == env {
+		if ok && nodeEnv == env {
 			out[name] = objectURL(r, org.Name(), "nodes", name)
 		}
 		return true
