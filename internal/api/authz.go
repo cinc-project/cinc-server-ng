@@ -137,7 +137,7 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "Object already exists")
 		return
 	}
-	if err := clearMembers(org, name); err != nil {
+	if err := a.clearMembers(org, name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -336,8 +336,8 @@ func (a *API) deleteGroup(w http.ResponseWriter, r *http.Request) {
 	// a deleted group whose grants wait for the next group of its name.
 	for _, step := range []func() error{
 		func() error { return removeFromACLs(org, "groups", name) },
-		func() error { return removeActorFromAllGroups(org, memberGroups, name) },
-		func() error { return clearMembers(org, name) },
+		func() error { return a.removeActorFromAllGroups(org, memberGroups, name) },
+		func() error { return a.clearMembers(org, name) },
 		func() error { return deleteACL(org, "groups", name) },
 	} {
 		if err := step(); err != nil {

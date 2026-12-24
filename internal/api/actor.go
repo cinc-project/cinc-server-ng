@@ -925,7 +925,7 @@ func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {
 			// another actor and keeps its grants.
 			cleanup = append(cleanup,
 				func() error { return removeFromACLs(org, "clients", name) },
-				func() error { return removeActorFromAllGroups(org, memberClients, name) })
+				func() error { return a.removeActorFromAllGroups(org, memberClients, name) })
 		}
 		cleanup = append(cleanup,
 			func() error { return deleteACL(org, segment, name) },
@@ -980,7 +980,7 @@ func (a *API) removeUserFromOrgs(user string) error {
 		if _, _, err := org.Delete(assocReqColl, inviteID(user, name)); err != nil {
 			return err
 		}
-		if err := removeActorFromAllGroups(org, memberUsers, user); err != nil {
+		if err := a.removeActorFromAllGroups(org, memberUsers, user); err != nil {
 			return err
 		}
 		if err := removeFromACLs(org, "users", user); err != nil {

@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"slices"
 	"strings"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store"
@@ -108,12 +107,36 @@ func (a *API) replaceMembership(scope *store.Org, group string, doc []byte, by s
 }
 
 // clearMembers drops every membership row for a group.
-func clearMembers(org *store.Org, group string) error {
+func (a *API) clearMembers(org *store.Org, group string) error {
+	rows, err := memberRows(org, group)
+	if err != nil {
+		return err
+	}
+	return a.dropMemberRows(org, rows)
+}
+
+// clearMembersTx is clearMembers on a transaction's handle.
+func clearMembersTx(org *store.Org, group string) error {
 	rows, err := memberRows(org, group)
 	if err != nil {
 		return err
 	}
 	return deleteMemberRows(org, rows)
+}
+
+// dropMemberRows deletes the membership rows at keys in one transaction: a
+// group can have a row per node, and a commit for each is most of the cost.
+func (a *API) dropMemberRows(scope *store.Org, keys []string) error {
+	if len(keys) <= 1 {
+		return deleteMemberRows(scope, keys)
+	}
+	return a.store.Tx(func(tx *store.Store) error {
+		org, err := txScope(tx, scope)
+		if err != nil {
+			return err
+		}
+		return deleteMemberRows(org, keys)
+	})
 }
 
 // memberRows returns the keys of a group's membership rows.
@@ -153,8 +176,8 @@ func deleteMemberRows(org *store.Org, keys []string) error {
 // Effective membership is the union of the group document and the incremental
 // rows, so both have to be cleared: dropping only the rows would leave a
 // hand-authored (or explicitly written) group document still naming the actor.
-func removeActorFromAllGroups(org *store.Org, kind, actor string) error {
-	if err := removeMemberRows(org, kind, actor); err != nil {
+func (a *API) removeActorFromAllGroups(org *store.Org, kind, actor string) error {
+	if err := a.removeMemberRows(org, kind, actor); err != nil {
 		return err
 	}
 	return removeFromGroupDocs(org, kind, actor)
@@ -164,7 +187,7 @@ func removeActorFromAllGroups(org *store.Org, kind, actor string) error {
 // group. Rows are keyed (group, kind, actor), so they are found by suffix. Keys
 // are collected during the scan and deleted after it, since a Range callback
 // must not write back into the store.
-func removeMemberRows(org *store.Org, kind, actor string) error {
+func (a *API) removeMemberRows(org *store.Org, kind, actor string) error {
 	suffix := "\x00" + kind + "\x00" + actor
 	var keys []string
 	if err := org.Range(groupMembersColl, func(key string, _ []byte) bool {
@@ -175,12 +198,7 @@ func removeMemberRows(org *store.Org, kind, actor string) error {
 	}); err != nil {
 		return err
 	}
-	for _, key := range keys {
-		if _, _, err := org.Delete(groupMembersColl, key); err != nil {
-			return err
-		}
-	}
-	return nil
+	return a.dropMemberRows(org, keys)
 }
 
 // removeFromGroupDocs rewrites every group document that names the actor
@@ -257,24 +275,31 @@ func groupMembership(org *store.Org, group string) (users, clients, groups []str
 			users, clients, groups = groupMembers(g)
 		}
 	}
+	if len(rows) == 0 {
+		return users, clients, groups, nil
+	}
+	// Rows are distinct, so one can only repeat a name the document lists.
+	listed := make(map[refKey]bool, len(users)+len(clients)+len(groups))
+	for _, m := range []struct {
+		kind  string
+		names []string
+	}{{memberUsers, users}, {memberClients, clients}, {memberGroups, groups}} {
+		for _, n := range m.names {
+			listed[refKey{m.kind, n}] = true
+		}
+	}
 	for _, key := range rows {
 		_, kind, actor, ok := splitMemberKey(key)
-		if !ok {
+		if !ok || listed[refKey{kind, actor}] {
 			continue
 		}
 		switch kind {
 		case memberUsers:
-			if !slices.Contains(users, actor) {
-				users = append(users, actor)
-			}
+			users = append(users, actor)
 		case memberClients:
-			if !slices.Contains(clients, actor) {
-				clients = append(clients, actor)
-			}
+			clients = append(clients, actor)
 		case memberGroups:
-			if !slices.Contains(groups, actor) {
-				groups = append(groups, actor)
-			}
+			groups = append(groups, actor)
 		}
 	}
 	return users, clients, groups, nil

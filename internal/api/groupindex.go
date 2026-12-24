@@ -39,6 +39,10 @@ type groupIndex struct {
 	users   map[string][]string // user -> groups listing it directly
 	clients map[string][]string // client -> groups listing it directly
 	nests   map[string][]string // group -> groups that list it in their groups[]
+	// rows holds the keys of the membership rows folded in, so that observe
+	// can tell a deleted row the index holds from one it was built without.
+	// Only the build and observe use it, under orgGroupIndex.mu.
+	rows map[string]struct{}
 }
 
 // buildGroupIndex reads the org's groups once and inverts them.
@@ -51,14 +55,14 @@ func buildGroupIndex(org *store.Org) (*groupIndex, error) {
 		users:   map[string][]string{},
 		clients: map[string][]string{},
 		nests:   map[string][]string{},
+		rows:    map[string]struct{}{},
 	}
 	// Membership added incrementally lives in rows rather than the document, so
 	// the index has to fold those in too. They are read first: a group PUT
 	// moves members from the rows into the document (replaceMembership), so
 	// reading the document first could find a member in neither.
-	var rows []string
 	if err := org.Range(groupMembersColl, func(key string, _ []byte) bool {
-		rows = append(rows, key)
+		idx.rows[key] = struct{}{}
 		return true
 	}); err != nil {
 		return nil, err
@@ -70,7 +74,7 @@ func buildGroupIndex(org *store.Org) (*groupIndex, error) {
 	}); err != nil {
 		return nil, err
 	}
-	for _, key := range rows {
+	for key := range idx.rows {
 		if group, kind, actor, ok := splitMemberKey(key); ok {
 			idx.addOne(group, kind, actor)
 		}
@@ -266,10 +270,17 @@ func (c *groupIndexCache) observe(ev store.Event) {
 	}
 	if ev.Deleted {
 		// A removal is rare (an explicit group write clearing rows), and the
-		// membership lists are short, so drop the index and let it rebuild.
-		e.cur.Store(nil)
+		// document may still list the actor, so drop the index and let it
+		// rebuild. A group write clears every row in one transaction, whose
+		// events all arrive after it commits: an index rebuilt since then
+		// never held the rest, and dropping it for each of them would have
+		// concurrent checks rebuild it over and over.
+		if _, held := idx.rows[ev.Key]; held {
+			e.cur.Store(nil)
+		}
 		return
 	}
+	idx.rows[ev.Key] = struct{}{}
 	idx.addOne(group, kind, actor)
 }
 

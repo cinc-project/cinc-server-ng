@@ -201,7 +201,7 @@ func (a *API) disassociateUser(w http.ResponseWriter, r *http.Request) {
 	// ACL grants CRUD on the org's objects. The membership gate refuses the user
 	// while it is out of the org, but leaving the groups behind would hand every
 	// permission they carry back the moment the user is invited again.
-	if err := removeActorFromAllGroups(org, memberUsers, user); err != nil {
+	if err := a.removeActorFromAllGroups(org, memberUsers, user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
