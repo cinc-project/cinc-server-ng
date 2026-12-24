@@ -284,18 +284,28 @@ func (a *API) deleteOrganization(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find org "+name)
 		return
 	}
-	raw, ok, err := a.store.Global().Delete(orgsColl, name)
+	var raw []byte
+	var hadMeta, existed bool
+	// The metadata and the contents go together: a delete that fails partway must leave an org that can be deleted again.
+	// Exclusive, so a concurrent PUT of the org cannot make it fail.
+	err := a.store.TxExclusive(func(tx *store.Store) (err error) {
+		if raw, hadMeta, err = tx.Global().Delete(orgsColl, name); err != nil {
+			return err
+		}
+		existed, err = tx.DeleteOrg(name)
+		return err
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !ok {
+	if !hadMeta && !existed {
 		writeError(w, http.StatusNotFound, "Cannot find org "+name)
 		return
 	}
-	if _, err := a.store.DeleteOrg(name); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	if !hadMeta {
+		// What a delete that failed partway left in an earlier version.
+		raw = mustEncode(map[string]any{"name": name, "full_name": name})
 	}
 	writeRaw(w, http.StatusOK, raw)
 }
