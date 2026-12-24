@@ -758,6 +758,10 @@ type Actor struct {
 	// credential checks (authenticate_user), while object operations still run
 	// as this actor under its own ACLs.
 	ViaWebUI bool
+	// KeyName names the actor's key that signed the request, or is empty when
+	// none of its own did (a web-UI request signed with another key). When the
+	// actor holds the key under several names it is the first in name order.
+	KeyName string
 }
 
 // actorAllowed reports whether the actor holds perm on the object identified by

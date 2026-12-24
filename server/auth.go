@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cinc-project/cinc-server-ng/internal/api"
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
@@ -61,7 +62,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			unauthorized(w, err.Error())
 			return
 		}
-		if err := s.checkSkew(parsed.Timestamp); err != nil {
+		if err := s.checkSkew(parsed); err != nil {
 			unauthorized(w, err.Error())
 			return
 		}
@@ -108,7 +109,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				s.authFailed(w, r, parsed.UserID, "web UI request names no user that can sign")
 				return
 			}
-			webuiPubs, err := s.webuiKeys(candidates[0])
+			webuiPubs, own, err := s.webuiKeys(candidates[0])
 			if err != nil {
 				serverError(w, err)
 				return
@@ -121,12 +122,16 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				s.authFailed(w, r, parsed.UserID, "no webui key is in force")
 				return
 			}
-			if !s.verifyAny(prepared, webuiPubs) {
+			matched := s.match(prepared, webuiPubs)
+			if matched < 0 {
 				s.authFailed(w, r, parsed.UserID, "web UI signature did not verify against the webui key")
 				return
 			}
 			actor := candidates[0].actor
 			actor.ViaWebUI = true
+			if own {
+				actor.KeyName = candidates[0].keyName(matched)
+			}
 			r = r.WithContext(api.WithActor(r.Context(), actor))
 			next.ServeHTTP(w, r)
 			return
@@ -168,9 +173,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		verified := false
 		for _, c := range candidates {
 			// Chef Infra Server tries each of the requestor's unexpired keys
-			// in turn; VerifyAny tries each distinct one.
-			if s.verifyAny(prepared, c.pubs) {
+			// in turn; Match tries each distinct one.
+			if i := s.match(prepared, c.pubs); i >= 0 {
 				actor, verified = c.actor, true
+				actor.KeyName = c.keyName(i)
 				break
 			}
 		}
@@ -189,10 +195,16 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 // verifyAny reports whether the prepared request's signature verifies
 // against any of pubs.
 func (s *Server) verifyAny(prepared *auth.Prepared, pubs []*rsa.PublicKey) bool {
+	return s.match(prepared, pubs) >= 0
+}
+
+// match returns the index in pubs of the key the prepared request's signature
+// verifies against, or -1.
+func (s *Server) match(prepared *auth.Prepared, pubs []*rsa.PublicKey) int {
 	if s.onVerify != nil {
 		s.onVerify()
 	}
-	return prepared.VerifyAny(pubs)
+	return prepared.Match(pubs)
 }
 
 // wirePath returns the request path exactly as the client sent it, percent
@@ -212,7 +224,21 @@ func wirePath(u *url.URL) string {
 // authCandidate is an actor a request may be signed by, with its keys.
 type authCandidate struct {
 	pubs  []*rsa.PublicKey
+	names []string // of the keys in pubs
 	actor api.Actor
+}
+
+// keyName is the name of the key at index i of c.pubs. The actor may hold that
+// key under other names too; the first in order is taken, so the answer does
+// not depend on the order the store lists them in.
+func (c authCandidate) keyName(i int) string {
+	name := c.names[i]
+	for j, pub := range c.pubs {
+		if c.names[j] < name && pub.Equal(c.pubs[i]) {
+			name = c.names[j]
+		}
+	}
+	return name
 }
 
 // resolveAuth returns every actor answering to name on this path, each with
@@ -235,23 +261,23 @@ func (s *Server) resolveAuth(path, name string) ([]authCandidate, error) {
 			return nil, err
 		}
 		if found {
-			pubs, _, ok, err := s.parseActorRecord(o, "clients", name)
+			pubs, names, _, ok, err := s.parseActorRecord(o, "clients", name)
 			if err != nil {
 				return nil, err
 			}
 			if ok {
-				client = &authCandidate{pubs, api.Actor{Name: name, IsClient: true}}
+				client = &authCandidate{pubs, names, api.Actor{Name: name, IsClient: true}}
 			}
 		}
 	}
 	var out []authCandidate
 	if client == nil || s.users.has(name) {
-		pubs, admin, ok, err := s.parseActorRecord(s.store.Global(), "users", name)
+		pubs, names, admin, ok, err := s.parseActorRecord(s.store.Global(), "users", name)
 		if err != nil {
 			return nil, err
 		}
 		if ok {
-			out = append(out, authCandidate{pubs, api.Actor{Name: name, IsGlobalAdmin: admin}})
+			out = append(out, authCandidate{pubs, names, api.Actor{Name: name, IsGlobalAdmin: admin}})
 		}
 	}
 	if client != nil {
@@ -268,22 +294,23 @@ func (s *Server) resolveAuth(path, name string) ([]authCandidate, error) {
 // fixing the bootstrap key at startup, is what makes a key the admin rotates
 // away, deletes or lets expire stop impersonating users, and lets a console
 // moved to the admin's new key keep working. A request made as the admin
-// itself reuses the keys already read for it.
-func (s *Server) webuiKeys(actor authCandidate) ([]*rsa.PublicKey, error) {
+// itself reuses the keys already read for it, which own reports: the keys
+// returned are then actor.pubs.
+func (s *Server) webuiKeys(actor authCandidate) (pubs []*rsa.PublicKey, own bool, err error) {
 	if s.webuiPub != nil {
-		return []*rsa.PublicKey{s.webuiPub}, nil
+		return []*rsa.PublicKey{s.webuiPub}, false, nil
 	}
 	if !actor.actor.IsClient && actor.actor.Name == s.opts.AdminName {
 		if !actor.actor.IsGlobalAdmin {
-			return nil, nil
+			return nil, false, nil
 		}
-		return actor.pubs, nil
+		return actor.pubs, true, nil
 	}
-	pubs, admin, ok, err := s.parseActorRecord(s.store.Global(), "users", s.opts.AdminName)
+	pubs, _, admin, ok, err := s.parseActorRecord(s.store.Global(), "users", s.opts.AdminName)
 	if err != nil || !ok || !admin {
-		return nil, err
+		return nil, false, err
 	}
-	return pubs, nil
+	return pubs, false, nil
 }
 
 // standInKey is the key an unknown actor's signature is checked against, for
@@ -312,16 +339,16 @@ func parseWebUIKey(pemBytes []byte) (*rsa.PublicKey, error) {
 // parseActorRecord reads an actor record from a store collection and returns
 // the RSA public keys it may currently sign with (api.SigningKeys: its
 // unexpired keys, parsed through the server's key cache to avoid re-parsing
-// PEM/x509 on every request) and its admin flag. ok is false when the actor
+// PEM/x509 on every request), the keys' names, and its admin flag. ok is false when the actor
 // does not exist or has no usable key. The record is read copy-free since it
 // is only unmarshalled here.
-func (s *Server) parseActorRecord(org *store.Org, collection, name string) (pubs []*rsa.PublicKey, admin, ok bool, err error) {
+func (s *Server) parseActorRecord(org *store.Org, collection, name string) (pubs []*rsa.PublicKey, names []string, admin, ok bool, err error) {
 	raw, found, err := org.View(collection, name)
 	if err != nil {
-		return nil, false, false, err
+		return nil, nil, false, false, err
 	}
 	if !found {
-		return nil, false, false, nil
+		return nil, nil, false, false, nil
 	}
 	// Read each member by its exact name, never by struct-tag decoding:
 	// encoding/json matches names case-insensitively, so a record holding
@@ -329,34 +356,36 @@ func (s *Server) parseActorRecord(org *store.Org, collection, name string) (pubs
 	// its own record) would otherwise be read as the superuser flag or a key.
 	rec, err := chefjson.DecodeObject(raw)
 	if err != nil {
-		return nil, false, false, nil
+		return nil, nil, false, false, nil
 	}
 	publicKey, _ := rec["public_key"].(string)
 	admin = rec["admin"] == true
-	pems, err := api.SigningKeys(org, collection, name, publicKey, s.opts.Now())
+	keys, err := api.SigningKeys(org, collection, name, publicKey, s.opts.Now())
 	if err != nil {
-		return nil, false, false, err
+		return nil, nil, false, false, err
 	}
-	for _, pem := range pems {
-		if key, err := s.keyCache.Parse(pem); err == nil {
-			pubs = append(pubs, key)
+	for _, k := range keys {
+		if key, err := s.keyCache.Parse(k.PublicKey); err == nil {
+			pubs, names = append(pubs, key), append(names, k.Name)
 		}
 	}
 	if len(pubs) == 0 {
-		return nil, false, false, nil
+		return nil, nil, false, false, nil
 	}
-	return pubs, admin, true, nil
+	return pubs, names, admin, true, nil
 }
 
-// checkSkew rejects timestamps outside the allowed clock-skew window.
-func (s *Server) checkSkew(timestamp string) error {
-	ts, err := time.Parse(time.RFC3339, timestamp)
+// checkSkew rejects timestamps outside the allowed clock-skew window, with
+// erchef's text (chef_wm_malformed, bad_clock), by which chef-client tells its
+// user the clock is wrong. It is judged from the headers alone, for any name.
+func (s *Server) checkSkew(parsed *auth.Parsed) error {
+	ts, err := time.Parse(time.RFC3339, parsed.Timestamp)
 	if err != nil {
 		return skewError{"invalid X-Ops-Timestamp"}
 	}
 	delta := math.Abs(s.opts.Now().Sub(ts).Seconds())
 	if delta > float64(s.opts.SkewSeconds) {
-		return skewError{"Original request time stamp too far in the future or past."}
+		return skewError{"Failed to authenticate as " + parsed.UserID + ". Synchronize the clock on your host."}
 	}
 	return nil
 }
@@ -383,8 +412,25 @@ func (e skewError) Error() string { return e.msg }
 // known actor with several keys has each of them tried.
 func (s *Server) authFailed(w http.ResponseWriter, r *http.Request, name, reason string) {
 	s.opts.Logger.Info("authentication failed",
-		"actor", name, "method", r.Method, "path", r.URL.Path, "reason", reason)
+		"actor", clipForLog(name), "method", clipForLog(r.Method), "path", clipForLog(r.URL.Path), "reason", reason)
 	unauthorized(w, "Failed to authenticate as '"+name+"'. Ensure that your node_name and client key are correct.")
+}
+
+// maxLoggedValue is how many bytes of a value the caller chose go in the log.
+const maxLoggedValue = 256
+
+// clipForLog shortens s to maxLoggedValue bytes, at a character boundary. A
+// request that fails to authenticate costs its sender nothing, so what it puts
+// in the log is bounded.
+func clipForLog(s string) string {
+	if len(s) <= maxLoggedValue {
+		return s
+	}
+	n := maxLoggedValue
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
 }
 
 func unauthorized(w http.ResponseWriter, msg string) {

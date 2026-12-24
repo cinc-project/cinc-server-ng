@@ -700,6 +700,7 @@ func New(opts Options) (*Server, error) {
 		api.WithFileStoreKey(fileStoreKey),
 		api.WithClock(opts.Now),
 		api.WithExternalURL(opts.ExternalURL),
+		api.WithSuperuser(opts.AdminName),
 	)
 	s.api = apiInstance
 	handler := s.enforceBodySize(apiInstance.Handler())
@@ -765,6 +766,7 @@ func (s *Server) Start() error {
 		Handler:           s.handler,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 	serve := s.httpSrv.Serve
 	if s.certs != nil {
@@ -858,7 +860,7 @@ func (s *Server) AdminKey() []byte { return s.adminKey }
 // unexpired keys, so that it authenticates as the admin (and, with no WebUIKey
 // configured, signs web-UI requests).
 func (s *Server) AdminKeyCurrent() bool {
-	pubs, _, ok, err := s.parseActorRecord(s.store.Global(), "users", s.opts.AdminName)
+	pubs, _, _, ok, err := s.parseActorRecord(s.store.Global(), "users", s.opts.AdminName)
 	if err != nil || !ok {
 		return false
 	}
@@ -903,6 +905,12 @@ func (s *Server) Metrics() *metrics.Registry { return s.api.Metrics() }
 // they would cap whole bodies and responses and cut off large cookbook
 // transfers on slow links.
 var readHeaderTimeout = 10 * time.Second
+
+// maxHeaderBytes bounds a request's line and headers together; net/http
+// answers 431 past it. A signed request's headers take a few KB, and the rest
+// leaves room for a long search query in the URL. Without it net/http reads
+// up to 1 MB per request from clients that have not authenticated.
+const maxHeaderBytes = 64 << 10
 
 // idleTimeout closes keep-alive connections that sit unused, so idle sockets
 // cannot accumulate either. Clients reconnect transparently.

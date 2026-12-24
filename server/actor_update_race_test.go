@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,7 +16,6 @@ import (
 // update in flight long enough to matter, so it runs at a realistic cost here.
 func TestActorUpdateDoesNotUndoRevocation(t *testing.T) {
 	const rounds = 5
-	const profile = `{"display_name":"M","email":"m@example.com","password":"secret-password"}`
 	for _, tc := range []struct {
 		name, method, path, body string
 		// probe is a request the revocation must make fail.
@@ -23,7 +23,7 @@ func TestActorUpdateDoesNotUndoRevocation(t *testing.T) {
 		want  int
 	}{
 		{"key deleted", "DELETE", "/keys/default", "", "", http.StatusUnauthorized},
-		{"superuser demoted", "PUT", "", `{"display_name":"M","email":"m@example.com","admin":false}`, "/users/pivotal", http.StatusForbidden},
+		{"superuser demoted", "PUT", "", `{"display_name":"M","email":"NAME@example.test","admin":false}`, "/users/pivotal", http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := startServer(t, Options{Orgs: []string{"acme"}, EnforceACL: true})
@@ -31,8 +31,9 @@ func TestActorUpdateDoesNotUndoRevocation(t *testing.T) {
 				name := "mallory" + string(rune('a'+i))
 				key := []byte(createUser(t, srv, `{"name":"`+name+`"}`))
 				self := srv.URL() + "/users/" + name
+				profile := `{"display_name":"M","email":"` + name + `@example.test","password":"secret-password"}`
 				if tc.method == "PUT" {
-					mustStatus(t, signed(t, srv, "PUT", self, `{"display_name":"M","email":"m@example.com","admin":true}`), http.StatusOK)
+					mustStatus(t, signed(t, srv, "PUT", self, `{"display_name":"M","email":"`+name+`@example.test","admin":true}`), http.StatusOK)
 				}
 				probe := self
 				if tc.probe != "" {
@@ -54,7 +55,7 @@ func TestActorUpdateDoesNotUndoRevocation(t *testing.T) {
 					resp.Body.Close()
 				})
 				time.Sleep(20 * time.Millisecond)
-				mustStatus(t, signed(t, srv, tc.method, self+tc.path, tc.body), http.StatusOK)
+				mustStatus(t, signed(t, srv, tc.method, self+tc.path, strings.Replace(tc.body, "NAME", name, 1)), http.StatusOK)
 				wg.Wait()
 				restore()
 

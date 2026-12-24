@@ -2,8 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 
+	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -52,30 +55,43 @@ func (a *API) registerAuthenticateRoutes(mux *recordingMux) {
 	mux.HandleFunc("POST /authenticate_user", a.authenticateUser)
 }
 
-func (a *API) authenticateUser(w http.ResponseWriter, r *http.Request) {
-	// Only the superuser may verify another user's credentials. When the request
-	// carries an authenticated actor (the server layer always sets one; the ACL
-	// layer too), reject any non-admin caller. With no actor in context — auth
-	// disabled, or the API-layer tests — the endpoint stays open, matching the
-	// permissive default the rest of the package uses.
-	if actor, ok := actorFromContext(r.Context()); ok && !actor.IsGlobalAdmin && !actor.ViaWebUI {
-		writeError(w, http.StatusForbidden, "You are not allowed to take this action.")
-		return
-	}
+// malformedAuthentication is erchef's 400 for a body without both fields.
+const malformedAuthentication = "invalid user authentication request"
 
-	// chef-client/knife send the identity as "username"; accept "name" too.
-	var body struct {
-		Username string `json:"username"`
-		Name     string `json:"name"`
-		Password string `json:"password"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+// authenticationFailed is erchef's 401, the same whether the user exists.
+const authenticationFailed = "Failed to authenticate: Username and password incorrect"
+
+func (a *API) authenticateUser(w http.ResponseWriter, r *http.Request) {
+	// The body is judged before the caller, as in erchef.
+	var decoded any
+	if err := json.NewDecoder(r.Body).Decode(&decoded); errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, malformedAuthentication)
+		return
+	} else if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	name := body.Username
-	if name == "" {
-		name = body.Name
+	// The identity is "username"; unlike erchef, "name" will do for it.
+	body, _ := decoded.(map[string]any)
+	field, _ := userNameField(body)
+	name, password := str(field), str(body["password"])
+	if name == "" || password == "" {
+		writeError(w, http.StatusBadRequest, malformedAuthentication)
+		return
+	}
+
+	// Only the superuser may verify a user's credentials, or a console,
+	// whose requests the webui key signs on a user's behalf. With no actor in
+	// context (authentication disabled, or the API-layer tests) the endpoint
+	// stays open, matching the permissive default the rest of the package
+	// uses.
+	//
+	// Nobody may log in as the platform superuser, which authenticates by key.
+	// Both refusals read the same, so neither says which names are special.
+	actor, ok := actorFromContext(r.Context())
+	if ok && !actor.IsGlobalAdmin && !actor.ViaWebUI || a.superuser != "" && name == a.superuser {
+		writeError(w, http.StatusForbidden, "missing create permission")
+		return
 	}
 
 	global := a.store.Global()
@@ -88,8 +104,8 @@ func (a *API) authenticateUser(w http.ResponseWriter, r *http.Request) {
 	// (rejectPassword), so the time a refusal takes does not reveal which
 	// usernames exist. erchef answers those at once; this deliberately does not.
 	if !ok {
-		rejectPassword(body.Password)
-		writeError(w, http.StatusUnauthorized, "Failed to authenticate. Username and password incorrect.")
+		rejectPassword(password)
+		writeError(w, http.StatusUnauthorized, authenticationFailed)
 		return
 	}
 	stored, ok, err := global.Get(PasswordsCollection, name)
@@ -98,22 +114,43 @@ func (a *API) authenticateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		rejectPassword(body.Password)
-		writeError(w, http.StatusUnauthorized, "Failed to authenticate. Username and password incorrect.")
+		rejectPassword(password)
+		writeError(w, http.StatusUnauthorized, authenticationFailed)
 		return
 	}
-	if !VerifyPassword(stored, body.Password) {
-		writeError(w, http.StatusUnauthorized, "Failed to authenticate. Username and password incorrect.")
+	if !VerifyPassword(stored, password) {
+		writeError(w, http.StatusUnauthorized, authenticationFailed)
 		return
 	}
 
-	var user map[string]any
-	if err := json.Unmarshal(userRaw, &user); err != nil {
+	record, err := chefjson.DecodeObject(userRaw)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "linked",
-		"user":   user,
+		"user":   authenticatedUser(name, record),
 	})
+}
+
+// userProfileFields are the optional members of erchef's user document
+// (chef_user's JSON_SERIALIZABLE).
+var userProfileFields = []string{
+	"display_name", "first_name", "last_name", "middle_name",
+	"city", "country", "twitter_account", "image_file_name",
+}
+
+// authenticatedUser is the user as authenticate_user returns it: the profile
+// erchef keeps (chef_user:assemble_user_ejson, less public_key), and nothing
+// else the stored record holds, such as the superuser flag. A user without an
+// email address has an empty one.
+func authenticatedUser(name string, record map[string]any) map[string]any {
+	user := map[string]any{"username": name, "email": str(record["email"])}
+	for _, field := range userProfileFields {
+		if v, ok := record[field]; ok {
+			user[field] = v
+		}
+	}
+	return user
 }

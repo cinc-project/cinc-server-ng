@@ -167,7 +167,7 @@ func (a *API) principalsByKey(org *store.Org, name string) ([]principalJSON, err
 			return nil, err
 		}
 		for _, k := range keys {
-			out = append(out, principalJSON{name, k, src.typ, name, member})
+			out = append(out, principalJSON{name, k.PublicKey, src.typ, name, member})
 		}
 	}
 	return out, nil

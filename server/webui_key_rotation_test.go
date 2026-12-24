@@ -24,9 +24,10 @@ func TestDefaultWebUIKeyFollowsAdminKeyRotation(t *testing.T) {
 		t.Fatal("AdminKeyCurrent = false before any rotation")
 	}
 
-	// Rotate: add a new key, then delete the bootstrap one.
+	// Rotate: add a new key, then delete the bootstrap one with it (a key
+	// cannot delete itself).
 	newKey := addKey(t, srv, srv.URL()+"/users/pivotal/keys", `{"name":"k2","create_key":true,"expiration_date":"infinity"}`)
-	if code, raw := adminDo(t, srv, "DELETE", srv.URL()+"/users/pivotal/keys/default", ""); code != 200 {
+	if code, raw := statusBody(t, signedAs(t, "pivotal", newKey, "DELETE", srv.URL()+"/users/pivotal/keys/default", "")); code != 200 {
 		t.Fatalf("delete default key = %d: %s", code, raw)
 	}
 
@@ -49,7 +50,7 @@ func TestDefaultWebUIKeyStopsAtExpiry(t *testing.T) {
 	newKey := addKey(t, srv, srv.URL()+"/users/pivotal/keys", `{"name":"k2","create_key":true,"expiration_date":"infinity"}`)
 	past := time.Now().Add(-time.Hour).UTC().Format("2006-01-02T15:04:05Z")
 	body, _ := json.Marshal(map[string]string{"expiration_date": past})
-	if code, raw := adminDo(t, srv, "PUT", srv.URL()+"/users/pivotal/keys/default", string(body)); code != 200 && code != 201 {
+	if code, raw := statusBody(t, signedAs(t, "pivotal", newKey, "PUT", srv.URL()+"/users/pivotal/keys/default", string(body))); code != 200 && code != 201 {
 		t.Fatalf("expire default key = %d: %s", code, raw)
 	}
 
@@ -100,7 +101,7 @@ func TestExplicitWebUIKeyIgnoresAdminKeys(t *testing.T) {
 	wantAuth(t, "web as bob, admin key", statusOf(t, webuiSignedWith(t, adminKey, "bob", "GET", probe, "")), 401)
 
 	newKey := addKey(t, srv, srv.URL()+"/users/pivotal/keys", `{"name":"k2","create_key":true,"expiration_date":"infinity"}`)
-	if code, raw := adminDo(t, srv, "DELETE", srv.URL()+"/users/pivotal/keys/default", ""); code != 200 {
+	if code, raw := statusBody(t, signedAs(t, "pivotal", newKey, "DELETE", srv.URL()+"/users/pivotal/keys/default", "")); code != 200 {
 		t.Fatalf("delete default key = %d: %s", code, raw)
 	}
 	wantAuth(t, "web as bob, webui key after rotation", statusOf(t, webuiSignedWith(t, webuiPriv, "bob", "GET", probe, "")), 200)

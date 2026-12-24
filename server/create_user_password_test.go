@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cinc-project/cinc-server-ng/internal/api"
 )
 
 // A POST /users naming a user that already exists is refused with 409 and
@@ -30,15 +32,26 @@ func TestCreateExistingUserKeepsPassword(t *testing.T) {
 					`{"username":"`+name+`","password":"`+pw+`"}`))
 			}
 
+			// Nobody may log in as the superuser, so its password is looked
+			// for where it would be stored.
+			superuserHasPassword := func() bool {
+				_, ok, err := srv.store.Global().Get(api.PasswordsCollection, "pivotal")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ok
+			}
+
 			// Baseline: bob logs in with his own password only, and the
-			// superuser has no password "taken-pw".
+			// superuser has no password.
 			if got := login("bob", "bob-old-pw"); got != http.StatusOK {
 				t.Fatalf("baseline: bob with his password = %d, want 200", got)
 			}
-			for _, c := range [][2]string{{"bob", "taken-pw"}, {"pivotal", "taken-pw"}} {
-				if got := login(c[0], c[1]); got != http.StatusUnauthorized {
-					t.Fatalf("baseline: %s with password %q = %d, want 401", c[0], c[1], got)
-				}
+			if got := login("bob", "taken-pw"); got != http.StatusUnauthorized {
+				t.Fatalf("baseline: bob with another password = %d, want 401", got)
+			}
+			if superuserHasPassword() {
+				t.Fatal("baseline: the superuser has a password")
 			}
 
 			for _, name := range []string{"bob", "pivotal"} {
@@ -47,12 +60,15 @@ func TestCreateExistingUserKeepsPassword(t *testing.T) {
 				if code != http.StatusConflict {
 					t.Fatalf("server-admin POST /users %s = %d: %s, want 409", name, code, body)
 				}
-				if want := `{"error":["Object already exists"]}`; strings.TrimSpace(body) != want {
+				if want := `{"error":["Username or email address already in use."]}`; strings.TrimSpace(body) != want {
 					t.Errorf("POST /users %s 409 body = %s, want %s", name, body, want)
 				}
-				if got := login(name, "taken-pw"); got != http.StatusUnauthorized {
-					t.Errorf("%s with the password from a refused create = %d, want 401", name, got)
-				}
+			}
+			if got := login("bob", "taken-pw"); got != http.StatusUnauthorized {
+				t.Errorf("bob with the password from a refused create = %d, want 401", got)
+			}
+			if superuserHasPassword() {
+				t.Error("a refused create gave the superuser a password")
 			}
 			if got := login("bob", "bob-old-pw"); got != http.StatusOK {
 				t.Errorf("bob with his own password after the refused create = %d, want 200", got)

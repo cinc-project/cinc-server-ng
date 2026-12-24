@@ -262,7 +262,7 @@ func TestRenameUserViaPut(t *testing.T) {
 			srv.URL()+"/users/robert/association_requests/robert-beta", `{"response":"accept"}`), 200)
 
 		// A new user under the old name inherits nothing.
-		newBobKey := []byte(createUser(t, srv, `{"name":"bob"}`))
+		newBobKey := []byte(createUser(t, srv, `{"name":"bob","email":"bob2@example.test"}`))
 		expectStatus(t, "associate new bob", signed(t, srv, "POST", root+"acme/users", `{"username":"bob"}`), 201)
 		wantAuth(t, "new bob read", statusOf(t, signedAs(t, "bob", newBobKey, "GET", secret, "")), 403)
 		if invites := orgInviteUsers(t, srv, "beta"); slices.Contains(invites, "bob") {
@@ -437,7 +437,7 @@ func TestRenameMovesKeys(t *testing.T) {
 		if names := storedKeyNames(t, srv, "", "users", "bob"); len(names) != 0 {
 			t.Errorf("keys left under bob: %v", names)
 		}
-		createUser(t, srv, `{"name":"bob"}`)
+		createUser(t, srv, `{"name":"bob","email":"bob2@example.test"}`)
 		wantAuth(t, "old default key as new bob", statusOf(t, signedAs(t, "bob", bobKey, "GET", bobURL, "")), 401)
 		wantAuth(t, "old second key as new bob", statusOf(t, signedAs(t, "bob", userSecond, "GET", bobURL, "")), 401)
 	})

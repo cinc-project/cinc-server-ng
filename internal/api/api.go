@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +44,10 @@ type API struct {
 	// refs indexes which ACLs and groups name each actor and group, for
 	// renames (see refindex.go).
 	refs *refIndexCache
+	// emails indexes which users hold an email address, and emailWrites
+	// orders the writes that give a user one; see user_email.go.
+	emails      *emailIndex
+	emailWrites sync.Mutex
 	// searchIdx holds the inverted index for each searched collection, built on
 	// first use and kept current from the store's write stream.
 	searchIdx *searchIndexes
@@ -63,6 +68,8 @@ type API struct {
 	// now is the clock that decides whether an actor's key has expired.
 	// Defaults to time.Now.
 	now func() time.Time
+	// superuser is the platform superuser's name; see WithSuperuser.
+	superuser string
 	// generateKey makes the key pairs the keys API hands out. Defaults to
 	// auth.GenerateKey.
 	generateKey func() (*rsa.PrivateKey, error)
@@ -105,6 +112,12 @@ func WithExternalURL(base string) Option {
 	return func(a *API) { a.externalURL = base }
 }
 
+// WithSuperuser names the platform superuser (erchef's "superusers" setting,
+// pivotal), which POST /authenticate_user refuses to log in.
+func WithSuperuser(name string) Option {
+	return func(a *API) { a.superuser = name }
+}
+
 // WithClock sets the clock used to decide whether an actor's key has expired.
 // The authentication layer must judge expiry by the same clock.
 func WithClock(now func() time.Time) Option {
@@ -122,6 +135,7 @@ func New(st *store.Store, opts ...Option) *API {
 		search:    newSearchCache(),
 		groups:    newGroupIndexCache(),
 		refs:      newRefIndexCache(),
+		emails:    &emailIndex{},
 		searchIdx: newSearchIndexes(),
 		now:       time.Now,
 
@@ -138,6 +152,7 @@ func New(st *store.Store, opts ...Option) *API {
 	st.Watch(a.searchIdx.observe)
 	st.Watch(a.groups.observe)
 	st.Watch(a.refs.observe)
+	st.Watch(a.emails.observe)
 	return a
 }
 

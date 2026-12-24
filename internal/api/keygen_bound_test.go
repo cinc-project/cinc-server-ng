@@ -28,12 +28,12 @@ func countKeygens(a *API) *atomic.Int32 {
 // before spending it. The answer itself is unchanged.
 func TestCreateActorConflictGeneratesNoKey(t *testing.T) {
 	cases := []struct {
-		name, path, version, body string
+		name, path, version, body, conflict string
 	}{
-		{"client at v0", "/organizations/acme/clients", "", `{"name":"web"}`},
-		{"client with create_key", "/organizations/acme/clients", "1", `{"name":"web","create_key":true}`},
-		{"user at v0", "/users", "", userBody(`{"name":"alice"}`)},
-		{"user with create_key", "/users", "1", userBody(`{"name":"alice","create_key":true}`)},
+		{"client at v0", "/organizations/acme/clients", "", `{"name":"web"}`, "Object already exists"},
+		{"client with create_key", "/organizations/acme/clients", "1", `{"name":"web","create_key":true}`, "Object already exists"},
+		{"user at v0", "/users", "", userBody(`{"name":"alice"}`), "Username or email address already in use."},
+		{"user with create_key", "/users", "1", userBody(`{"name":"alice","create_key":true}`), "Username or email address already in use."},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -46,8 +46,8 @@ func TestCreateActorConflictGeneratesNoKey(t *testing.T) {
 				t.Fatalf("first create generated %d keys, want 1", got)
 			}
 			resp, body := doAt(t, tc.version, "POST", srv.URL+tc.path, tc.body)
-			if resp.StatusCode != http.StatusConflict || strings.TrimSpace(body) != `{"error":["Object already exists"]}` {
-				t.Errorf("repeat create = %d %s, want 409 Object already exists", resp.StatusCode, body)
+			if resp.StatusCode != http.StatusConflict || strings.TrimSpace(body) != `{"error":["`+tc.conflict+`"]}` {
+				t.Errorf("repeat create = %d %s, want 409 %s", resp.StatusCode, body, tc.conflict)
 			}
 			if got := n.Load(); got != 1 {
 				t.Errorf("repeat create generated a key (%d in all), want none", got-1)

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -94,6 +95,26 @@ func externalAuthUID(obj, stored map[string]any) any {
 		return v
 	}
 	return nil
+}
+
+// changesExternalAuth reports whether a user update sets how the user
+// authenticates, which only the superuser may do: not the user itself, and not
+// a server-admins member (oc_chef_wm_named_user:auth_type, superuser_only).
+// erchef refuses the fields whatever their value. It never returns them from
+// GET /users/{name}, though, and cinc-server-ng does, so here a value equal to
+// the stored one is let through: otherwise a user holding one could not send
+// back the record it reads, as knife user edit does.
+func changesExternalAuth(body, stored map[string]any) bool {
+	for _, field := range []string{"external_authentication_uid", "recovery_authentication_enabled"} {
+		sent, ok := body[field]
+		if !ok {
+			continue
+		}
+		if held, ok := stored[field]; !ok || !reflect.DeepEqual(sent, held) {
+			return true
+		}
+	}
+	return false
 }
 
 func isString(v any) bool {

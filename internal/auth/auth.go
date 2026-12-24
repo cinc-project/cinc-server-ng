@@ -152,12 +152,18 @@ func (v *Prepared) Verify(pub *rsa.PublicKey) error {
 // outside CheckPublicKey's bounds is passed over, and the same public key
 // listed more than once (under several key names, say) is tried once.
 func (v *Prepared) VerifyAny(pubs []*rsa.PublicKey) bool {
-	for _, pub := range distinctKeys(pubs) {
-		if v.verify(pub) == nil {
-			return true
+	return v.Match(pubs) >= 0
+}
+
+// Match is VerifyAny returning the index in pubs of the key that verified, the
+// first of several equal ones, or -1 when none did.
+func (v *Prepared) Match(pubs []*rsa.PublicKey) int {
+	for _, i := range distinctKeys(pubs) {
+		if v.verify(pubs[i]) == nil {
+			return i
 		}
 	}
-	return false
+	return -1
 }
 
 // verify is Verify for a key already within CheckPublicKey's bounds.
@@ -185,16 +191,16 @@ func (v *Prepared) verify(pub *rsa.PublicKey) error {
 	}
 }
 
-// distinctKeys returns the keys of pubs within CheckPublicKey's bounds, in
-// order, each public key (modulus and exponent) once.
-func distinctKeys(pubs []*rsa.PublicKey) []*rsa.PublicKey {
+// distinctKeys returns the indexes of the keys of pubs within CheckPublicKey's
+// bounds, in order, each public key (modulus and exponent) once.
+func distinctKeys(pubs []*rsa.PublicKey) []int {
 	type id struct {
 		n string
 		e int
 	}
-	out := make([]*rsa.PublicKey, 0, len(pubs))
+	out := make([]int, 0, len(pubs))
 	seen := make(map[id]struct{}, len(pubs))
-	for _, pub := range pubs {
+	for i, pub := range pubs {
 		if CheckPublicKey(pub) != nil {
 			continue
 		}
@@ -203,7 +209,7 @@ func distinctKeys(pubs []*rsa.PublicKey) []*rsa.PublicKey {
 			continue
 		}
 		seen[k] = struct{}{}
-		out = append(out, pub)
+		out = append(out, i)
 	}
 	return out
 }
