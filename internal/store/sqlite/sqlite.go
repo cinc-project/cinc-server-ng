@@ -255,7 +255,11 @@ func (c *coalescer) loop() {
 		batch = append(batch[:0], first)
 		for drained := false; !drained; {
 			select {
-			case j := <-c.ch:
+			case j, open := <-c.ch:
+				if !open {
+					drained = true // closing: finish what was queued
+					break
+				}
 				batch = append(batch, j)
 			default:
 				drained = true
