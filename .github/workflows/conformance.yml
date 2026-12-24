@@ -19,7 +19,7 @@ jobs:
     name: Run knife commands against cinc-server-ng
     runs-on: ubuntu-latest
     env:
-      CINC_WORKSTATION_VERSION: 26.3.0
+      CINC_WORKSTATION_VERSION: 26.4.1
     steps:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
