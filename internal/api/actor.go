@@ -633,6 +633,12 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, msg)
 				return
 			}
+			if a.enforceACL && changesExternalAuth(obj, stored) {
+				if actor, ok := actorFromContext(r.Context()); ok && !actor.IsGlobalAdmin {
+					writeError(w, http.StatusForbidden, "missing update permission")
+					return
+				}
+			}
 			// erchef's chef_user:username_from_ejson: "name", then
 			// "username". An update that gives neither keeps the name.
 			if n, ok := userNameField(obj); ok {
