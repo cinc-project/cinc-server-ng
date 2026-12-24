@@ -69,6 +69,11 @@ type API struct {
 	// membership orders group-membership changes against revocations; see
 	// groupmembers.go.
 	membership membershipLock
+	// policyWrites orders an org's policy and policy group writes. A group's
+	// deployments share one document, so two pushes to a group would each
+	// write back what they read and drop the other's; and a push must not land
+	// between a revision's delete and the cleanup of the groups deploying it.
+	policyWrites membershipLock
 	// blobRefs orders blob GC against the handlers that come to depend on a
 	// stored blob; see blobrefs.go.
 	blobRefs blobRefLocks
