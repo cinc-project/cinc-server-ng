@@ -22,9 +22,26 @@ trap 'rm -rf "$tmp"' EXIT
 # client's trusted_certs. It is limited to 64 characters; the alternative
 # names, which clients check, are not.
 cn=$(printf %.64s "$fqdn")
-openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
-  -subj "/O=cinc-server-ng/CN=$cn" \
-  -addext "subjectAltName=DNS:$fqdn,DNS:$short,DNS:localhost,IP:127.0.0.1" \
+# Not a CA, which openssl would make it by default: a client that trusts this
+# certificate would then accept any other its key signed, for any host. That
+# takes a config file, since -addext leaves the default in place beside it on
+# OpenSSL 1.1.1 (Red Hat 8).
+cat >"$tmp/cnf" <<CNF
+[req]
+prompt = no
+distinguished_name = dn
+x509_extensions = ext
+[dn]
+O = cinc-server-ng
+CN = $cn
+[ext]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+subjectAltName = DNS:$fqdn, DNS:$short, DNS:localhost, IP:127.0.0.1
+CNF
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 -config "$tmp/cnf" \
   -keyout "$tmp/key" -out "$tmp/crt" 2>"$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
 chgrp cinc-server-ng "$tmp/key"
 chmod 0640 "$tmp/key"
