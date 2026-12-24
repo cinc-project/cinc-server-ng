@@ -102,15 +102,17 @@ func (o *writeOrder) done(t ticket) {
 	}
 }
 
-// report delivers ev, a committed write registered as t, to w, reading the
-// key's current value from b if another write may have overtaken this one.
-func (o *writeOrder) report(t ticket, ev Event, b Backend, w *watchers) {
+// report delivers ev, a write registered as t, to w. It reads the key's
+// current value from b instead of trusting ev's if another write may have
+// overtaken this one, or if unsure is set because this one may not have been
+// stored.
+func (o *writeOrder) report(t ticket, ev Event, unsure bool, b Backend, w *watchers) {
 	t.e.report.Lock()
 	defer t.e.report.Unlock()
 	t.org.report.RLock()
 	defer t.org.report.RUnlock()
 	o.mu.Lock()
-	stale := t.e.contended || t.org.gen != t.gen
+	stale := unsure || t.e.contended || t.org.gen != t.gen
 	o.mu.Unlock()
 	if !stale {
 		w.emit(ev)
@@ -118,10 +120,9 @@ func (o *writeOrder) report(t ticket, ev Event, b Backend, w *watchers) {
 	}
 	val, ok, err := current(b, t.k)
 	if err != nil {
-		// What is stored is unknown, so have the org's indexes rebuilt, as
-		// if it had been dropped, rather than leave one wrong unnoticed.
-		w.emit(ev)
-		w.emit(Event{Org: t.k.org, Deleted: true})
+		// What is stored is unknown, so have the org's indexes rebuilt
+		// rather than leave one wrong unnoticed.
+		w.emit(Event{Org: t.k.org, Reset: true})
 		return
 	}
 	ev.Value, ev.Deleted = val, !ok
@@ -155,7 +156,14 @@ type txWrites struct {
 	order   *writeOrder
 	mu      sync.Mutex
 	tickets map[objKey]ticket
-	events  []Event
+	events  []txEvent
+}
+
+// txEvent is a write made in a transaction. unsure marks one that failed and
+// may have been stored regardless.
+type txEvent struct {
+	Event
+	unsure bool
 }
 
 func newTxWrites(o *writeOrder) *txWrites {
@@ -174,22 +182,23 @@ func (t *txWrites) begin(org, coll, key string) {
 	}
 }
 
-func (t *txWrites) add(ev Event) {
+func (t *txWrites) add(ev Event, unsure bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.events = append(t.events, ev)
+	t.events = append(t.events, txEvent{ev, unsure})
 }
 
-// flush reports the transaction's writes, in order, once it has committed.
-func (t *txWrites) flush(b Backend, w *watchers) {
+// flush reports the transaction's writes, in order, once it has committed, or
+// with unsure set, once its commit has failed and may have landed.
+func (t *txWrites) flush(unsure bool, b Backend, w *watchers) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, ev := range t.events {
-		if ev.Collection == "" {
-			t.order.reportOrg(ev, w)
+		if ev.Reset {
+			t.order.reportOrg(ev.Event, w)
 			continue
 		}
-		t.order.report(t.tickets[objKey{ev.Org, ev.Collection, ev.Key}], ev, b, w)
+		t.order.report(t.tickets[objKey{ev.Org, ev.Collection, ev.Key}], ev.Event, unsure || ev.unsure, b, w)
 	}
 }
 

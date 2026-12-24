@@ -95,7 +95,7 @@ func (m *mirror) observe(ev store.Event) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch {
-	case ev.Collection == "":
+	case ev.Reset:
 		m.m = map[string]string{}
 	case ev.Deleted:
 		delete(m.m, ev.Key)

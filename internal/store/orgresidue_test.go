@@ -74,7 +74,7 @@ func TestStoreCreateOrgResetsDerivedIndexes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) == 0 || got[0].Org != "acme" || got[0].Collection != "" || !got[0].Deleted {
+	if len(got) == 0 || got[0].Org != "acme" || !got[0].Reset {
 		t.Fatalf("events = %+v, want an org-wide drop of acme first", got)
 	}
 }

@@ -30,6 +30,15 @@ var (
 	ErrOrgNotFound = errors.New("store: organization not found")
 )
 
+// refused reports whether err, from a write, says the backend stored nothing
+// by the write's own rules. After any other error the outcome is unknown: a
+// commit can land and its answer still be lost. Assuming it did not would
+// leave the derived indexes wrong for good, and for group membership that
+// means a removed member keeps what the group grants.
+func refused(err error) bool {
+	return errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrOrgNotFound)
+}
+
 // Store holds every organization's data plus a global space for server-level
 // objects (users and organization metadata) that live outside any org. It is a
 // facade over a Backend.
@@ -151,18 +160,21 @@ func (s *Store) CreateOrg(name string) (*Org, error) {
 		s.gate.RLock()
 		defer s.gate.RUnlock()
 	}
-	if err := s.backend.CreateOrg(name); err != nil {
+	err := s.backend.CreateOrg(name)
+	if err == nil || !refused(err) {
+		s.reportOrg(name)
+	}
+	if err != nil {
 		return nil, err
 	}
-	s.reportOrg(name)
 	return s.org(name), nil
 }
 
-// reportOrg reports an org dropped or created: an event with no collection.
+// reportOrg reports an org dropped or created, or that may have been.
 func (s *Store) reportOrg(name string) {
-	ev := Event{Org: name, Deleted: true}
+	ev := Event{Org: name, Reset: true}
 	if s.pending != nil {
-		s.pending.add(ev)
+		s.pending.add(ev, false)
 		return
 	}
 	s.order.reportOrg(ev, s.watch)
@@ -187,10 +199,9 @@ func (s *Store) DeleteOrg(name string) (bool, error) {
 		defer s.gate.RUnlock()
 	}
 	existed, err := s.backend.DeleteOrg(name)
-	if err == nil && existed {
-		// An org-wide drop, reported with no collection: derived indexes must
-		// discard everything they hold for this org, or a name that is deleted
-		// and recreated would inherit the old contents.
+	if (err == nil && existed) || (err != nil && !refused(err)) {
+		// Derived indexes must discard everything they hold for this org, or a
+		// name that is deleted and recreated would inherit the old contents.
 		s.reportOrg(name)
 	}
 	return existed, err
@@ -241,14 +252,19 @@ func (s *Store) tx(fn func(tx *Store) error) error {
 	pending := newTxWrites(s.order)
 	defer pending.done()
 	wroteGroups := &orgSet{}
+	// ran is set once fn has asked for a commit. An error before that rolled
+	// the transaction back; one after is the commit's, which may have landed.
+	ran := false
 	err := s.backend.Tx(func(b Backend) error {
-		return fn(&Store{backend: b, groupsGens: s.groupsGens, txGroups: wroteGroups, watch: s.watch, order: s.order, pending: pending, counts: s.counts, now: s.now})
+		err := fn(&Store{backend: b, groupsGens: s.groupsGens, txGroups: wroteGroups, watch: s.watch, order: s.order, pending: pending, counts: s.counts, now: s.now})
+		ran = err == nil
+		return err
 	})
 	for _, name := range wroteGroups.names() {
 		s.groupsGens.get(name).Add(1)
 	}
-	if err == nil {
-		pending.flush(s.backend, s.watch)
+	if err == nil || (ran && !refused(err)) {
+		pending.flush(err != nil, s.backend, s.watch)
 	}
 	return err
 }
@@ -356,7 +372,8 @@ func (o *Org) SetMeta(coll, key string, m Meta) error {
 // write makes one backend write of coll/key, storing val or deleting, and
 // reports it to the observers (see order.go), advancing the groups generation
 // if it is to the groups collection. fn does the write and returns whether it
-// changed anything.
+// changed anything. A write that fails without being refused is reported as
+// one that may have been stored.
 func (o *Org) write(coll, key string, val []byte, deleted bool, fn func() (changed bool, err error)) error {
 	var t ticket
 	if o.pending != nil {
@@ -366,17 +383,18 @@ func (o *Org) write(coll, key string, val []byte, deleted bool, fn func() (chang
 		defer o.order.done(t)
 	}
 	changed, err := fn()
-	if err != nil || !changed {
+	unsure := err != nil && !refused(err)
+	if !unsure && (err != nil || !changed) {
 		return err
 	}
 	o.noteWrite(coll)
 	ev := Event{Org: o.name, Collection: coll, Key: key, Value: val, Deleted: deleted}
 	if o.pending != nil {
-		o.pending.add(ev)
+		o.pending.add(ev, unsure)
 	} else {
-		o.order.report(t, ev, o.backend, o.watch)
+		o.order.report(t, ev, unsure, o.backend, o.watch)
 	}
-	return nil
+	return err
 }
 
 // groupsColl is the collection whose writes advance the groups generation.
@@ -449,17 +467,18 @@ func (o *Org) CreateWith(first Write, rest ...Write) error {
 	for _, w := range writes {
 		pending.begin(o.name, w.Collection, w.Key)
 	}
-	if err := o.backend.CreateAll(o.name, writes, o.stamp()); err != nil {
+	err := o.backend.CreateAll(o.name, writes, o.stamp())
+	if err != nil && refused(err) {
 		return err
 	}
 	for _, w := range writes {
 		o.noteWrite(w.Collection)
-		pending.add(Event{Org: o.name, Collection: w.Collection, Key: w.Key, Value: w.Value})
+		pending.add(Event{Org: o.name, Collection: w.Collection, Key: w.Key, Value: w.Value}, err != nil)
 	}
 	if o.pending == nil {
-		pending.flush(o.backend, o.watch)
+		pending.flush(false, o.backend, o.watch)
 	}
-	return nil
+	return err
 }
 
 // Put stores val under coll/key, overwriting any existing value.

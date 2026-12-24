@@ -252,3 +252,37 @@ func TestEmailIndexRebuilds(t *testing.T) {
 		t.Errorf("current address held by %v", got)
 	}
 }
+
+// A reset of the global space says the index may be wrong, so an address it
+// never heard of is found again.
+func TestEmailIndexReset(t *testing.T) {
+	st := store.New()
+	if err := st.Global().Put("users", "alice", []byte(`{"email":"a@x.test"}`)); err != nil {
+		t.Fatal(err)
+	}
+	x := &emailIndex{} // not watching: it misses the write below
+	if _, err := x.holders(st.Global(), "a@x.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Global().Put("users", "bob", []byte(`{"email":"b@x.test"}`)); err != nil {
+		t.Fatal(err)
+	}
+	holders := func() []string {
+		got, err := x.holders(st.Global(), "b@x.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := holders(); len(got) != 0 {
+		t.Fatalf("holders = %v before the reset; the test proves nothing", got)
+	}
+	x.observe(store.Event{Org: "acme", Reset: true})
+	if got := holders(); len(got) != 0 {
+		t.Errorf("another org's reset rebuilt the index: %v", got)
+	}
+	x.observe(store.Event{Reset: true})
+	if got := holders(); !slices.Equal(got, []string{"bob"}) {
+		t.Errorf("holders = %v after the reset, want bob", got)
+	}
+}

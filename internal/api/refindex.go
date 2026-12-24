@@ -218,8 +218,7 @@ func (c *refIndexCache) candidates(org *store.Org, kind, name string) (refCandid
 // the writer's goroutine: an ACL or group document is decoded only when its
 // space has an index, and outside the lock.
 func (c *refIndexCache) observe(ev store.Event) {
-	if ev.Deleted && ev.Collection == "" {
-		// An org dropped or created afresh: its index describes another org.
+	if ev.Reset {
 		c.mu.Lock()
 		delete(c.m, ev.Org)
 		c.mu.Unlock()
