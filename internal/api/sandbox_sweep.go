@@ -25,9 +25,10 @@ const sandboxTTL = 2 * fileStoreGrantTTL
 // storedSandbox is the stored form of a sandbox, as createSandbox and
 // commitSandbox write it.
 type storedSandbox struct {
-	Checksums  []string `json:"checksums"`
-	CreateTime string   `json:"create_time"`
-	CommitTime string   `json:"commit_time"`
+	Checksums   []string `json:"checksums"`
+	IsCompleted bool     `json:"is_completed"`
+	CreateTime  string   `json:"create_time"`
+	CommitTime  string   `json:"commit_time"`
 }
 
 // expired reports whether the sandbox stopped protecting its files by now. A

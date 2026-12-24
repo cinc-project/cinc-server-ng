@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -217,7 +218,7 @@ func (a *API) createSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := sandboxID(sums)
+	id := newSandboxID()
 	out := map[string]any{}
 	// A file reported as needing no upload must survive until the sandbox is
 	// stored to protect it.
@@ -306,6 +307,18 @@ func (a *API) commitSandbox(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
+	// chef_wm_named_sandbox:validate_request. (Chef Infra Server means to send
+	// this message, "complete" included, but has no clause to render it and
+	// answers 500.)
+	raw, err := decodeObjectBody(r)
+	if err != nil && !errors.Is(err, errNotObject) {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if m, _ := chefjson.DecodeObject(raw); m["is_completed"] != true {
+		writeError(w, http.StatusBadRequest, `JSON body must contain key '"complete"' with value 'true'.`)
+		return
+	}
 	// From reading the sandbox through storing it committed, a sweep must
 	// neither delete it nor the files it checks.
 	a.withBlobRefs(org, func() bool { a.commitSandboxLocked(w, r, org); return true })
@@ -318,16 +331,21 @@ func (a *API) commitSandboxLocked(w http.ResponseWriter, r *http.Request, org *s
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find sandbox "+id)
-		return
-	}
 	var doc storedSandbox
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if ok {
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	// erchef deletes a sandbox when it is committed. Here its record stays, to
+	// protect its files until it expires, but it is gone to clients.
+	if !ok || doc.IsCompleted {
+		writeError(w, http.StatusNotFound, "No such sandbox '"+id+"'.")
 		return
 	}
 
+	var missing []string
 	for _, sum := range doc.Checksums {
 		has, err := org.HasBlob(sum)
 		if err != nil {
@@ -335,44 +353,49 @@ func (a *API) commitSandboxLocked(w http.ResponseWriter, r *http.Request, org *s
 			return
 		}
 		if !has {
-			writeError(w, http.StatusBadRequest, "Checksum "+sum+" was not uploaded before the sandbox was committed")
-			return
+			missing = append(missing, sum)
 		}
 	}
-
-	committed := map[string]any{
-		"guid":         id,
-		"name":         id,
-		"checksums":    doc.Checksums,
-		"is_completed": true,
+	if len(missing) > 0 {
+		writeError(w, http.StatusServiceUnavailable, "Cannot update sandbox "+id+
+			": the following checksums have not been uploaded: "+strings.Join(missing, ", "))
+		return
 	}
+
+	now := a.now().UTC()
 	// The stored form keeps when the sandbox was made and committed, which
-	// decides when SweepSandboxes may reclaim its files; the response is as
-	// before.
+	// decides when SweepSandboxes may reclaim its files.
 	stored := map[string]any{
 		"guid":         id,
 		"name":         id,
 		"checksums":    doc.Checksums,
 		"is_completed": true,
 		"create_time":  doc.CreateTime,
-		"commit_time":  a.now().UTC().Format(time.RFC3339),
+		"commit_time":  now.Format(time.RFC3339),
 	}
 	if err := org.Put("sandboxes", id, mustEncode(stored)); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, committed)
+	// chef_wm_named_sandbox:sandbox_to_ejson, whose create_time is the time of
+	// the commit.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"guid":         id,
+		"name":         id,
+		"checksums":    doc.Checksums,
+		"create_time":  now.Format("2006-01-02T15:04:05") + "+00:00",
+		"is_completed": true,
+	})
 }
 
-// sandboxID derives a deterministic id from the (sorted) checksum set, matching
-// chef-zero's content-addressed sandbox identifiers.
-func sandboxID(sortedSums []string) string {
-	// MD5 here reproduces chef-zero's content-addressed sandbox identifier so
-	// clients see the id they expect; it derives an identifier, not a security
-	// digest.
-	// nosemgrep: go-weak-hash
-	sum := md5.Sum([]byte(strings.Join(sortedSums, "")))
-	return hex.EncodeToString(sum[:])
+// newSandboxID returns a random id of the form erchef gives a sandbox: 32 hex
+// digits. It must not derive from the checksums, or two clients uploading the
+// same files at once would share a sandbox, and the first commit would end it
+// for both.
+func newSandboxID() string {
+	id := make([]byte, 16)
+	_, _ = rand.Read(id) // never fails
+	return hex.EncodeToString(id)
 }
 
 // --- cookbooks ------------------------------------------------------------
