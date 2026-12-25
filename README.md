@@ -60,7 +60,8 @@ embed it directly in Go tests as a library.
 multi-service stack (Erlang, Ruby, PostgreSQL, a search service, a message
 queue, a reverse proxy) built from thousands of dependencies to track and patch.
 cinc-server-ng's **only third-party dependencies are the pure-Go SQLite driver and
-its support libraries**, and those only run when you choose the durable backend;
+its support libraries**, and those only run when you choose the durable backend
+(one of them, `golang.org/x/sys`, also hides the password you type at `setup`);
 everything else is the Go standard library. No extra services to harden, no
 runtime in the image, and the distroless/scratch container has no shell to
 exploit, all while still authenticating with the genuine Mixlib protocol.
@@ -192,7 +193,11 @@ systemd service that serves HTTPS on port 443 and keeps its state in SQLite:
 ```sh
 sudo apt install ./cinc-server-ng_<version>_linux_amd64.deb   # or: sudo dnf install ./<file>.rpm
 sudo systemctl enable --now cinc-server-ng
+sudo cinc-server-ng setup --org myorg --user alice --email alice@example.com
 ```
+
+`setup` creates the first organization and its admin, and prints the commands
+that connect a workstation. The superuser's key stays on the server.
 
 [docs/INSTALL.md](docs/INSTALL.md) goes from the download to a first node.
 

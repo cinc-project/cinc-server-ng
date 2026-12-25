@@ -179,6 +179,8 @@ func run(args []string, out io.Writer) error {
 			return healthcheck(args[1:], out)
 		case "storage":
 			return storageCommand(args[1:], out)
+		case "setup":
+			return setupCommand(args[1:], out)
 		}
 	}
 
@@ -403,11 +405,14 @@ func readPasswordFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s := string(raw)
+	return trimNewline(string(raw)), nil
+}
+
+func trimNewline(s string) string {
 	if t, ok := strings.CutSuffix(s, "\r\n"); ok {
-		return t, nil
+		return t
 	}
-	return strings.TrimSuffix(s, "\n"), nil
+	return strings.TrimSuffix(s, "\n")
 }
 
 // splitCSV returns the non-empty items of a comma-separated list. The result is

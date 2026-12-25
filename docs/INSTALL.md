@@ -55,74 +55,77 @@ a self-signed certificate and the key of the superuser, `pivotal`.
 If a firewall is running, open the port: `sudo ufw allow 443/tcp`, or
 `sudo firewall-cmd --permanent --add-service=https && sudo firewall-cmd --reload`.
 
-## 3. Connect the cinc command line
+## 3. Create an organization and a user
 
-The workstation needs the admin key. Only root can read it on the server, so
-make a copy you can fetch, and print the certificate's fingerprint while you
-are there:
+On the server, with your own names:
 
 ```sh
-# On the server
-sudo install -m 0600 -o "$USER" /etc/cinc-server-ng/keys/pivotal.pem ~/pivotal.pem
-sudo openssl x509 -noout -fingerprint -sha256 -in /etc/cinc-server-ng/tls/server.crt
+sudo cinc-server-ng setup --org myorg --user alice --email alice@example.com
 ```
 
+It asks for a password for `alice`, which only the web console uses, and makes
+`alice` an admin of `myorg` who may also create users and organizations. It
+writes two private keys to the current directory, readable only by you:
+
+- `alice.pem` signs in as `alice`.
+- `myorg-validator.pem` lets new nodes register themselves. You need it only to
+  set nodes up by hand. If you lose it, an admin can replace it, which stops the
+  old one working:
+  `cinc client reregister myorg-validator --key-file myorg-validator.pem`.
+
+Then it prints the commands for the next step, filled in for your server. If it
+stops halfway, run it again: it carries on, and never replaces a key.
+
+If the server does not listen on port 443 with the packaged certificate, say so:
+`--addr 127.0.0.1:8443`, or `--addr 127.0.0.1:8889 --tls-cert ""` behind a proxy
+on the same host. `--url` sets the address to print for workstations, and
+`cinc-server-ng setup --help` lists the rest.
+
+## 4. Connect the cinc command line
+
+Run what `setup` printed on the workstation. It looks like this:
+
 ```sh
-# On the workstation
 mkdir -p ~/.cinc
-scp chef.example.com:pivotal.pem ~/.cinc/pivotal.pem
-ssh chef.example.com rm pivotal.pem
-```
-
-`pivotal` has full control of the server, so treat its key like a root password.
-
-Create a profile for it. The organization in the URL is the one you create next:
-
-```sh
-cinc config create --profile pivotal \
-  --server-url https://chef.example.com/organizations/myorg \
-  --client-name pivotal --client-key ~/.cinc/pivotal.pem
-```
-
-The server's certificate is self-signed, so `cinc` shows you its fingerprint and
-asks whether to trust it. Answer `y` only if it is the one the server printed: a
-different one means something is intercepting the connection. With a certificate
-from a public CA there is no question.
-
-```sh
-cinc org list --profile pivotal
-```
-
-An empty list means you are connected: a new server has no organizations. Until
-you create `myorg`, `cinc config validate` reports `Cannot find org myorg`.
-
-## 4. Create an organization and a user
-
-```sh
-cinc org create myorg "My Organization" --filename myorg-validator.pem --profile pivotal
-cinc user create alice --email alice@example.com --key-file ~/.cinc/alice.pem --profile pivotal
-cinc org member add alice --profile pivotal
-cinc group member add admins alice --profile pivotal
-```
-
-`cinc user create` asks for a password, which only the web console uses. The last
-command makes `alice` an admin of the organization; leave it out for an ordinary
-member. `myorg-validator.pem` lets new nodes register themselves. You need it only
-to set nodes up by hand, and the server does not show it again. If you lose it, an
-admin can replace it, which stops the old one working:
-`cinc client reregister myorg-validator --key-file myorg-validator.pem`.
-
-For everyday work, make `alice` the default profile:
-
-```sh
+scp you@chef.example.com:/home/you/alice.pem ~/.cinc/alice.pem
 cinc config create \
   --server-url https://chef.example.com/organizations/myorg \
   --client-name alice --client-key ~/.cinc/alice.pem
 cinc config validate
 ```
 
-Keep the `pivotal` profile: creating another user or organization takes
-`--profile pivotal`, since an admin of one organization may not.
+The server's certificate is self-signed, so `cinc` shows you its fingerprint and
+asks whether to trust it. Answer `y` only if it is the one `setup` printed: a
+different one means something is intercepting the connection. With a certificate
+from a public CA there is no question.
+
+Then delete `alice.pem` from the server.
+
+### The superuser
+
+The superuser, `pivotal`, has full control of the server. `setup` uses its key,
+`/etc/cinc-server-ng/keys/pivotal.pem`, without it leaving the server, and
+everyday work does not need it. A few things do, such as adding a user to an
+organization without an invitation. For those, copy the key to your workstation,
+treat it like a root password, and make a second profile:
+
+```sh
+ssh -t chef.example.com 'sudo install -m 0600 -o "$USER" /etc/cinc-server-ng/keys/pivotal.pem ~/pivotal.pem'
+scp chef.example.com:pivotal.pem ~/.cinc/pivotal.pem
+ssh chef.example.com rm pivotal.pem
+cinc config create --profile pivotal \
+  --server-url https://chef.example.com/organizations/myorg \
+  --client-name pivotal --client-key ~/.cinc/pivotal.pem
+```
+
+With it, this adds another user. Without the last command they are an ordinary
+member rather than an admin:
+
+```sh
+cinc user create bob --email bob@example.com --key-file bob.pem --profile pivotal
+cinc org member add bob --profile pivotal
+cinc group member add admins bob --profile pivotal
+```
 
 ## 5. Add a node
 
@@ -248,7 +251,7 @@ Give the console `webui_priv.pem` as above. It also needs a copy of
 `/etc/cinc-server-ng/tls/server.crt`, unless you use a certificate from a public
 CA. Then follow [its Compose
 guide](https://github.com/cinc-project/cinc-console/blob/main/deploy/compose/README.md),
-and log in as `alice` with the password from step 4.
+and log in as `alice` with the password from step 3.
 
 If the console refuses a password you know is right, look at
 `journalctl -u cinc-server-ng` for `web UI signature did not verify`: the

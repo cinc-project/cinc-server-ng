@@ -39,6 +39,18 @@ func validOrgFullName(s string) bool {
 	return !strings.Contains(s[1:], "\n")
 }
 
+// ValidateOrganization returns why POST /organizations would refuse an
+// organization of these names, or "".
+func ValidateOrganization(name, fullName string) string {
+	if !orgNameRE.MatchString(name) {
+		return "it must be lowercase letters, digits, '_' and '-', starting with a letter or digit"
+	}
+	if !validOrgFullName(fullName) {
+		return "its full name must be one line of up to 1023 bytes that does not start with a space"
+	}
+	return ""
+}
+
 func (a *API) registerOrganizationRoutes(mux *recordingMux) {
 	mux.HandleFunc("GET /organizations", a.listOrganizations)
 	mux.HandleFunc("POST /organizations", a.createOrganization)

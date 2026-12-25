@@ -85,6 +85,7 @@ done
 step "install"
 out=$(install_pkg 2>&1) || fail "install: $out"
 grep -q 'docs/INSTALL.md' <<<"$out" || fail "no next steps after install: $out"
+grep -q 'cinc-server-ng setup --org' <<<"$out" || fail "the next steps do not name setup: $out"
 cinc-server-ng version
 eq "enabled after install" "$(enabled)" disabled
 eq "active after install" "$(active)" inactive
@@ -121,6 +122,22 @@ step "web console key"
 eq "create user" "$(status POST /users '{"name":"webuser","display_name":"w","email":"w@example.com","password":"correct horse","create_key":true}')" 201
 eq "console with the generated key" "$(web_status $webui/webui_priv.pem)" 200
 eq "console with the superuser's key" "$(web_status "$keys/pivotal.pem")" 401
+
+step "setup"
+home=$(mktemp -d /home/setup.XXXX)
+setup() { (cd "$home" && SUDO_USER=ops SUDO_UID=1234 SUDO_GID=1234 "$svc" setup --org first --user alice --email alice@example.com "$@"); }
+out=$(printf 'correct horse\n' | setup --password-file - 2>&1) || fail "setup: $out"
+grep -qF "$(openssl x509 -noout -fingerprint -sha256 -in $tls/server.crt | cut -d= -f2)" <<<"$out" || fail "setup did not print the fingerprint: $out"
+grep -qF "scp ops@$(uname -n):$home/alice.pem" <<<"$out" || fail "setup did not print the scp command: $out"
+eq "alice's key" "$(stat -c '%a %u %g' "$home/alice.pem")" "600 1234 1234"
+eq "validator key" "$(stat -c '%a %u %g' "$home/first-validator.pem")" "600 1234 1234"
+sums=$(sha256sum "$home"/*)
+out=$(setup </dev/null 2>&1) || fail "second setup: $out"
+eq "keys after a second setup" "$(sha256sum "$home"/*)" "$sums"
+actor=alice actor_key=$home/alice.pem
+eq "alice creates a client" "$(status POST /organizations/first/clients '{"name":"c1","create_key":true}')" 201
+eq "alice in an organization that is not hers" "$(status GET /organizations/acme/nodes)" 403
+actor=pivotal actor_key=$keys/pivotal.pem
 
 step "restart"
 systemctl restart "$svc"
