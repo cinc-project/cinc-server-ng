@@ -308,3 +308,29 @@ func TestTLSMinVersionFlagRejectsOtherValues(t *testing.T) {
 		}
 	}
 }
+
+func TestMinSignVersionFlag(t *testing.T) {
+	min := func(args ...string) string {
+		t.Helper()
+		f, err := parseFlags(args, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.serverOptions(nil).MinSignVersion
+	}
+	if got := min(); got != "1.0" {
+		t.Errorf("default = %q, want 1.0, which refuses nothing", got)
+	}
+	if got := min("--min-sign-version", "1.3"); got != "1.3" {
+		t.Errorf("--min-sign-version 1.3 = %q", got)
+	}
+	t.Setenv("CINC_SERVER_NG_MIN_SIGN_VERSION", "1.3")
+	if got := min(); got != "1.3" {
+		t.Errorf("from the environment = %q, want 1.3", got)
+	}
+	for _, in := range []string{"1.2", "2", ""} {
+		if _, err := parseFlags([]string{"--min-sign-version", in}, io.Discard); err == nil {
+			t.Errorf("--min-sign-version %q parsed, want an error", in)
+		}
+	}
+}

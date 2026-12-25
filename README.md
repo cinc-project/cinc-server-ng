@@ -478,6 +478,7 @@ is keeping up with a fleet:
 | `cinc_server_ng_store_scans_total` | Collection scans. A rising rate means work that grows with the size of your data. |
 | `cinc_server_ng_search_queries_total{resolution}` | `indexed` vs `scanned`. A query the planner cannot handle silently falls back to scanning the whole collection; this is how you find out. |
 | `cinc_server_ng_search_indexed_documents` | Documents held in the inverted search indexes. |
+| `cinc_server_ng_signed_requests_total{version}` | Requests by version of the signing protocol. `1.0` and `1.1` are SHA-1: see [Moving clients to SHA-256](docs/DEPLOYMENT.md#moving-clients-to-sha-256). |
 | `cinc_server_ng_uptime_seconds`, `cinc_server_ng_goroutines`, `cinc_server_ng_heap_bytes` | Process health. |
 
 Instrumentation is measured rather than assumed: it costs about 150ns per

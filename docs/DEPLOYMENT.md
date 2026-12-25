@@ -262,6 +262,52 @@ chef.example.com {
   NLB terminates there instead, which behaves like the ALB case but without
   `X-Forwarded-Proto`, so set `--external-url`.
 
+## Moving clients to SHA-256
+
+Cinc Client, Chef Infra Client and `knife` sign their requests with SHA-1 (versions
+1.0 and 1.1 of the signing protocol) unless told otherwise. All current releases can
+use SHA-256 (version 1.3), with this line in `client.rb`, or in `config.rb` for
+`knife`:
+
+```ruby
+authentication_protocol_version '1.3'
+```
+
+`cinc` and cinc-console always sign with 1.3, and nodes set up by `cinc node
+bootstrap` (cinc-cli 0.34.1 or later) or the console's script (0.19.2 or later) have
+the line. To move the others and then refuse SHA-1:
+
+1. Add the line to `client.rb` on each node, with a cookbook for instance.
+2. See who is left. This lists every client of the organization and every user in it,
+   with the version each last used, for anyone who may list both:
+
+   ```sh
+   knife raw /_cinc/signing
+   ```
+
+   ```json
+   {
+     "since": "2026-12-24T09:00:00Z",
+     "clients": [
+       {"name": "db01"},
+       {"name": "web01", "version": "1.3", "last_signed": "2026-12-24T10:30:12Z", "last_sha1": "2026-12-24T09:30:07Z"}
+     ],
+     "users": []
+   }
+   ```
+
+   `last_sha1` is when it last signed with SHA-1. `db01`, with only a name, has not
+   been heard from since the server started, at `since`: it may still use SHA-1. The
+   list is kept in memory, so give each node time to check in after a restart.
+   `cinc_server_ng_signed_requests_total{version}` on `/_stats` counts requests by
+   version for the whole server, the superuser's included.
+3. When nobody uses SHA-1, start the server with `--min-sign-version 1.3` (or
+   `CINC_SERVER_NG_MIN_SIGN_VERSION=1.3`). Anything older gets a `401` that names the
+   line to add, and an entry in the server's log. The default, `1.0`, refuses nothing.
+
+Do this one server at a time, and check `knife` and any scripts of your own as well as
+the nodes. If something was missed, remove the setting and restart.
+
 ## Running cinc-console against it
 
 [cinc-console](https://github.com/cinc-project/cinc-console) signs every

@@ -248,6 +248,11 @@ func TestClassifyRequest(t *testing.T) {
 		{"GET", "/organizations/acme/roles/web/environments", &authzCheck{aclType: "roles", aclName: "web", perm: "read",
 			existColl: "roles", existKey: "web", existMsg: "Cannot load role web"}},
 		{"GET", "/organizations/acme/universe", &authzCheck{aclType: "containers", aclName: "cookbooks", perm: "read"}},
+		// cinc-server-ng's own list of how clients and users sign names both.
+		{"GET", "/organizations/acme/_cinc/signing", &authzCheck{aclType: "containers", aclName: "clients", perm: "read",
+			also: &authzCheck{aclType: "organizations", aclName: "acme", perm: "read"}}},
+		{"HEAD", "/organizations/acme/_cinc/signing", &authzCheck{aclType: "containers", aclName: "clients", perm: "read",
+			also: &authzCheck{aclType: "organizations", aclName: "acme", perm: "read"}}},
 		// Methods these routes don't serve stay unclassified, keeping their 405.
 		{"PUT", "/organizations/acme/environments/prod/cookbooks", nil},
 		{"GET", "/organizations/acme/environments/prod/cookbook_versions", nil},
