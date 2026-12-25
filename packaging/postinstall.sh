@@ -25,6 +25,9 @@ fi
 # dpkg passes "configure" and the previously configured version, if any; rpm
 # passes how many versions are now installed.
 if { [ "$1" = configure ] && [ -z "$2" ]; } || [ "$1" = 1 ]; then
+  # Lets the first start generate a webui key. Not generated here, or every
+  # machine cloned from an image with the package in it would share one.
+  : >/etc/cinc-server-ng/webui/.first-install
   cat <<'MESSAGE'
 
 cinc-server-ng is installed. To get started:

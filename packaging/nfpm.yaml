@@ -31,6 +31,10 @@ contents:
     dst: /usr/lib/cinc-server-ng/ensure-tls-cert
     file_info:
       mode: 0755
+  - src: packaging/ensure-webui-key.sh
+    dst: /usr/lib/cinc-server-ng/ensure-webui-key
+    file_info:
+      mode: 0755
   - dst: /etc/cinc-server-ng
     type: dir
     file_info:
@@ -45,6 +49,12 @@ contents:
     type: dir
     file_info:
       mode: 0750
+  # The web console's key pair. The service reads the public half; the private
+  # half is readable by root only.
+  - dst: /etc/cinc-server-ng/webui
+    type: dir
+    file_info:
+      mode: 0755
   # Root only: it may hold passwords. systemd reads it before dropping to the
   # service user. An edited copy survives an upgrade.
   - src: packaging/cinc-server-ng.env
