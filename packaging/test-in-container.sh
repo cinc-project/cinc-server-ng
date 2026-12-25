@@ -158,6 +158,9 @@ eq "console with the generated key, overridden" "$(web_status $webui/webui_priv.
 # What a version without webui keys left: a database and nothing in $webui. Its
 # console signs with the superuser's key or with one named in the settings.
 step "upgrade from a version that generated no webui key"
+# systemd refuses a sixth start within ten seconds, which these steps reach on
+# a fast machine.
+systemctl reset-failed "$svc"
 systemctl stop "$svc"
 rm -rf $webui
 out=$(install_pkg 2>&1) || fail "upgrade: $out"
