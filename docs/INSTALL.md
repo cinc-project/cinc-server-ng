@@ -5,11 +5,11 @@ running server with an organization, a user and a first managed node. The packag
 tested on Debian 12 and 13, Ubuntu 22.04 and 24.04, and Rocky Linux 8, 9 and 10.
 
 You need a machine for the server with port 443 free, and a workstation with
-the [`cinc` command line](https://github.com/cinc-project/cinc-cli), v0.32.0 or
-later, a single binary ([how to install
-it](https://github.com/cinc-project/cinc-cli#install)). Nodes and the
-workstation must be able to resolve the server's host name; `chef.example.com` stands for it below. Set that name on the server
-before starting it for the first time (`sudo hostnamectl set-hostname
+the [`cinc` command line](https://github.com/cinc-project/cinc-cli), v0.33.0 or
+later ([how to install it](https://github.com/cinc-project/cinc-cli#install)).
+Nodes and the workstation must be able to resolve the server's host name;
+`chef.example.com` stands for it below. Set that name on the server before
+starting it for the first time (`sudo hostnamectl set-hostname
 chef.example.com`), because the generated certificate is made out to it.
 
 ## 1. Install the package
@@ -130,23 +130,26 @@ cinc group member add admins bob --profile pivotal
 ## 5. Add a node
 
 From the workstation, over SSH. The node needs `curl`, and `<user>` must be able
-to run `sudo` there without a password. Log in once with `ssh` first, which adds
-the node's host key to your `known_hosts`:
+to run `sudo` there without a password:
 
 ```sh
-ssh <user>@node1.example.com sudo -n true
 cinc node bootstrap node1.example.com --ssh-user <user> --node-name node1 \
-  --ssh-identity-file ~/.ssh/id_ed25519
-cinc node list
+  --interval 30m
+cinc node status
 ```
 
 This installs Cinc Client on the node, copies the certificates you trust to it,
-registers it and does a first run. It prints nothing until it is done, which can
-take a few minutes. Unlike `ssh`, it does not try the keys in `~/.ssh` by itself:
-name one as above, or leave the option out if your key is in an SSH agent.
+registers it, does a first run and sets up a systemd timer that runs Cinc Client
+every 30 minutes. It prints each step, and usually takes less than a minute.
+`cinc node status` shows when each node last ran.
 
-If it fails, it has usually already registered the node, and a second try is
-refused with `client "node1" already exists`. Run `cinc client delete node1` first.
+It logs in with your SSH agent or a key in `~/.ssh`, as `ssh` does; name another
+with `--ssh-identity-file`. The first time you connect to a machine, it shows you
+the host key and asks whether to trust it.
+
+If something is wrong, it says what, and you can fix that and run the same
+command again. The exception is if you interrupt it: the retry may then be refused
+with `client "node1" already exists`. Run `cinc client delete node1` first.
 
 To set a node up by hand instead, install Cinc Client on it, copy
 `myorg-validator.pem` to `/etc/cinc/` and the server's certificate,
@@ -159,15 +162,15 @@ validation_client_name 'myorg-validator'
 validation_key         '/etc/cinc/myorg-validator.pem'
 ```
 
-Run `sudo cinc-client` on it. Delete the validator key from the node after that
+Run `sudo cinc-client` on it. It does not run again by itself: see the timer in
+the next step. Delete the validator key from the node after that
 first run. The node is named after its fully qualified host name; to choose
 another, add `node_name 'node1'` to `client.rb` before the first run.
 
 ## 6. Manage the node
 
-The node is registered, but it has nothing to do, and Cinc Client does not run
-again by itself. This cookbook fixes both: it writes a file, and sets up a systemd
-timer that runs Cinc Client every 30 minutes. On the workstation:
+The node checks in, but has nothing to do yet. This cookbook has it write a file.
+On the workstation:
 
 ```sh
 mkdir -p cookbooks/base/recipes
@@ -179,25 +182,29 @@ cat > cookbooks/base/recipes/default.rb <<'EOF'
 file '/etc/motd' do
   content "Managed by Cinc\n"
 end
-
-chef_client_systemd_timer 'cinc-client' do
-  interval '30min'
-end
 EOF
 ```
 
-Upload it, add it to the node's run-list, and run Cinc Client once more:
+Upload it and add it to the node's run-list. The node applies it at its next run,
+or right away with the last command:
 
 ```sh
 cinc cookbook upload cookbooks/base
 cinc node run-list add node1 'recipe[base]'
-cinc node ssh name:node1 'sudo cinc-client' --ssh-user <user> \
-  --ssh-identity-file ~/.ssh/id_ed25519
+cinc node ssh name:node1 'sudo cinc-client' --ssh-user <user>
 ```
 
 From now on the node picks up changes by itself: raise the version in
 `metadata.rb`, upload again, and it applies them at its next run.
-`cinc node status` shows when each node last ran.
+
+To manage the schedule from the cookbook too, add this to the recipe. It takes over
+the timer `--interval` made, and creates one on a node that has none:
+
+```ruby
+chef_client_systemd_timer 'cinc-client' do
+  interval '30min'
+end
+```
 
 **With a Policyfile** instead of a run-list, put this `Policyfile.rb` beside
 `cookbooks`:
@@ -215,7 +222,7 @@ Lock it and push it to a policy group, then bootstrap new nodes into the group:
 cinc policy install
 cinc policy push prod
 cinc node bootstrap node2.example.com --ssh-user <user> --node-name node2 \
-  --ssh-identity-file ~/.ssh/id_ed25519 --policy-name base --policy-group prod
+  --interval 30m --policy-name base --policy-group prod
 ```
 
 To move a node you already have, run `cinc node policy-set node1 prod base`.
