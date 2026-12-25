@@ -199,6 +199,9 @@ sudo cinc-server-ng setup --org myorg --user alice --email alice@example.com
 `setup` creates the first organization and its admin, and prints the commands
 that connect a workstation. The superuser's key stays on the server.
 
+Or have the [`cinc` command line](https://github.com/cinc-project/cinc-cli) do all
+of this from your workstation, over SSH: `cinc server create root@chef.example.com`.
+
 [docs/INSTALL.md](docs/INSTALL.md) goes from the download to a first node.
 
 ## Use as a binary

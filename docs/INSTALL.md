@@ -5,14 +5,37 @@ running server with an organization, a user and a first managed node. The packag
 tested on Debian 12 and 13, Ubuntu 22.04 and 24.04, and Rocky Linux 8, 9 and 10.
 
 You need a machine for the server with port 443 free, and a workstation with
-the [`cinc` command line](https://github.com/cinc-project/cinc-cli), v0.33.0 or
+the [`cinc` command line](https://github.com/cinc-project/cinc-cli), v0.34.0 or
 later ([how to install it](https://github.com/cinc-project/cinc-cli#install)).
 Nodes and the workstation must be able to resolve the server's host name;
-`chef.example.com` stands for it below. Set that name on the server before
-starting it for the first time (`sudo hostnamectl set-hostname
-chef.example.com`), because the generated certificate is made out to it.
+`chef.example.com` stands for it below.
+
+## The short way
+
+If you can log in to the server's machine over SSH, as root or as a user who can
+run `sudo` without a password, run this on the workstation:
+
+```sh
+cinc server create root@chef.example.com
+```
+
+It asks for the names of an organization and a user, and whether you want the
+[web console](https://github.com/cinc-project/cinc-console) too. Then it installs
+the packages, opens the ports if a firewall is running on the machine, creates
+the organization and the user, and makes a profile on the workstation that trusts
+the server's certificate. If something goes wrong, fix it and run the same
+command again.
+
+Open port 443, and 8443 for the console, in your cloud provider's firewall
+yourself. Then go on to [adding a node](#5-add-a-node). The console, if you chose
+it, is at `https://chef.example.com:8443`.
+
+Steps 1 to 4 do the same by hand, and step 7 adds the console.
 
 ## 1. Install the package
+
+First set the machine's name (`sudo hostnamectl set-hostname chef.example.com`),
+because the certificate generated in the next step is made out to it.
 
 Pick a version from the
 [releases page](https://github.com/cinc-project/cinc-server-ng/releases). On an
@@ -148,8 +171,12 @@ with `--ssh-identity-file`. The first time you connect to a machine, it shows yo
 the host key and asks whether to trust it.
 
 If something is wrong, it says what, and you can fix that and run the same
-command again. The exception is if you interrupt it: the retry may then be refused
-with `client "node1" already exists`. Run `cinc client delete node1` first.
+command again. You can also do that after stopping it with Ctrl-C.
+
+For a Windows node, pass `--winrm-user Administrator` instead of `--ssh-user`. It
+then connects over WinRM, asks for the password, and `--interval` sets up a
+scheduled task. On a network you don't trust, add `--winrm-ssl`: see [the cinc
+guide](https://github.com/cinc-project/cinc-cli/blob/main/docs/README.md).
 
 To set a node up by hand instead, install Cinc Client on it, copy
 `myorg-validator.pem` to `/etc/cinc/` and the server's certificate,
@@ -191,7 +218,7 @@ or right away with the last command:
 ```sh
 cinc cookbook upload cookbooks/base
 cinc node run-list add node1 'recipe[base]'
-cinc node ssh name:node1 'sudo cinc-client' --ssh-user <user>
+cinc node run node1 --ssh-user <user>
 ```
 
 From now on the node picks up changes by itself: raise the version in
@@ -230,11 +257,20 @@ To move a node you already have, run `cinc node policy-set node1 prod base`.
 ## 7. Add the web console (optional)
 
 [cinc-console](https://github.com/cinc-project/cinc-console) is a separate web
-application. It needs a key that lets it act for the users who log in. The server
-generated one at its first start, in `/etc/cinc-server-ng/webui`, and trusts its
-public half. Copy the private half, `webui_priv.pem`, which only root can read, to
-the console's host, then delete it from the server: whoever has it can act as any
-user.
+application. Its package, v0.19.1 or later, goes on the server's machine and finds
+the server's address, certificate and key by itself. Follow [its package
+guide](https://github.com/cinc-project/cinc-console/blob/main/docs/PACKAGES.md),
+and log in as `alice` with the password from step 3.
+
+### On another machine
+
+There, run it with [Docker
+Compose](https://github.com/cinc-project/cinc-console/blob/main/deploy/compose/README.md).
+It needs a key that lets it act for the users who log in. The server generated one
+at its first start, in `/etc/cinc-server-ng/webui`, and trusts its public half.
+Copy the private half, `webui_priv.pem`, which only root can read, to the
+console's machine. Then delete it from the server, unless a console runs there
+too: whoever has it can act as any user.
 
 A server first installed with v0.27.0 or older has no such key: its console signs
 with `pivotal`'s, or with one you named with `--webui-key`, and an upgrade leaves
@@ -256,12 +292,11 @@ CINC_SERVER_NG_OPTS="--webui-key /etc/cinc-server-ng/webui_pub.pem"
 
 Give the console `webui_priv.pem` as above. It also needs a copy of
 `/etc/cinc-server-ng/tls/server.crt`, unless you use a certificate from a public
-CA. Then follow [its Compose
-guide](https://github.com/cinc-project/cinc-console/blob/main/deploy/compose/README.md),
-and log in as `alice` with the password from step 3.
+CA.
 
-If the console refuses a password you know is right, look at
-`journalctl -u cinc-server-ng` for `web UI signature did not verify`: the
+### If the console refuses the right password
+
+Look at `journalctl -u cinc-server-ng` for `web UI signature did not verify`: the
 console's private key does not match the server's public one.
 
 ## Files
