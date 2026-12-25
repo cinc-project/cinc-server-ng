@@ -272,7 +272,15 @@ private key can act as any user, the superuser included.
 
 ### Give the console its own key
 
-By default the webui key **is** the bootstrap admin key. That's convenient in
+The Linux packages do this for you on a new installation: the first start
+generates a pair in `/etc/cinc-server-ng/webui`, and the service passes the
+public half as `--webui-key`. A `--webui-key` in `CINC_SERVER_NG_OPTS` wins over
+it. A server that already had a database when it was upgraded gets no such key,
+since its console may be signing with `pivotal`'s; see
+[INSTALL.md](INSTALL.md#7-add-the-web-console-optional). The rest of this section
+is for servers run any other way.
+
+Without `--webui-key`, the webui key **is** the bootstrap admin key. That's convenient in
 development ([DEVELOPMENT.md](DEVELOPMENT.md#connecting-cinc-console)), but it
 hands `pivotal`'s private key to the console. In production, generate a
 dedicated pair and give the server only the public half:

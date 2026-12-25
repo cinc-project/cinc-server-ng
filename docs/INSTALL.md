@@ -220,8 +220,15 @@ To move a node you already have, run `cinc node policy-set node1 prod base`.
 ## 7. Add the web console (optional)
 
 [cinc-console](https://github.com/cinc-project/cinc-console) is a separate web
-application. It needs a key that lets it act for the users who log in. On the
-server, generate a pair for it and give the server the public half:
+application. It needs a key that lets it act for the users who log in. The server
+generated one at its first start, in `/etc/cinc-server-ng/webui`, and trusts its
+public half. Copy the private half, `webui_priv.pem`, which only root can read, to
+the console's host, then delete it from the server: whoever has it can act as any
+user.
+
+A server first installed with v0.27.0 or older has no such key: its console signs
+with `pivotal`'s, or with one you named with `--webui-key`, and an upgrade leaves
+that as it is. To give it one, generate a pair and install the public half:
 
 ```sh
 openssl genrsa -traditional -out webui_priv.pem 2048
@@ -230,14 +237,14 @@ sudo install -m 0644 webui_pub.pem /etc/cinc-server-ng/webui_pub.pem
 ```
 
 In `/etc/cinc-server-ng/cinc-server-ng.env`, set the flag below, beside any others
-you have there, and run `sudo systemctl restart cinc-server-ng`:
+you have there, and run `sudo systemctl restart cinc-server-ng`. A key named this
+way is used instead of the generated one on any server:
 
 ```sh
 CINC_SERVER_NG_OPTS="--webui-key /etc/cinc-server-ng/webui_pub.pem"
 ```
 
-Move `webui_priv.pem` to the console's host, and delete it from the server: whoever
-has it can act as any user. The console also needs a copy of
+Give the console `webui_priv.pem` as above. It also needs a copy of
 `/etc/cinc-server-ng/tls/server.crt`, unless you use a certificate from a public
 CA. Then follow [its Compose
 guide](https://github.com/cinc-project/cinc-console/blob/main/deploy/compose/README.md),
@@ -254,7 +261,8 @@ console's private key does not match the server's public one.
 | `/etc/cinc-server-ng/cinc-server-ng.env` | Settings. Your changes are kept on upgrade. |
 | `/etc/cinc-server-ng/tls/` | `server.crt` and `server.key`. |
 | `/etc/cinc-server-ng/keys/pivotal.pem` | The superuser's private key, written by the server. |
-| `/etc/cinc-server-ng/webui_pub.pem` | The console's public key, if you added one in step 7. |
+| `/etc/cinc-server-ng/webui/` | The web console's key pair, generated at the first start of a new installation, and the setting that uses it. |
+| `/etc/cinc-server-ng/webui_pub.pem` | A console key of your own, if you added one in step 7. |
 | `/var/lib/cinc-server-ng/cinc.db` | All state: a SQLite database, with its `-wal` and `-shm` files. |
 
 The service runs as the unprivileged user `cinc-server-ng`. Its log is in the

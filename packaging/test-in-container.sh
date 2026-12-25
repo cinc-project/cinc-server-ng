@@ -8,6 +8,7 @@ conf=/etc/cinc-server-ng/cinc-server-ng.env
 state=/var/lib/cinc-server-ng
 tls=/etc/cinc-server-ng/tls
 keys=/etc/cinc-server-ng/keys
+webui=/etc/cinc-server-ng/webui
 url=https://localhost
 
 step() { echo "--- $*"; }
@@ -43,26 +44,35 @@ wait_up() {
   fail "no answer from $1/_status"
 }
 
-# request METHOD PATH [BODY]: a request signed as pivotal, as a client signs
-# it (Mixlib::Authentication 1.3). Prints the body, then the status code.
+# request METHOD PATH [BODY]: a request signed as $actor with $actor_key, as a
+# client signs it (Mixlib::Authentication 1.3). Prints the body, then the status
+# code.
+actor=pivotal
+actor_key=$keys/pivotal.pem
 request() {
   local method=$1 path=$2 body=${3:-} ts hash n=0 line
-  local -a headers=()
+  local -a headers=(${request_source:+-H "X-Ops-Request-Source: $request_source"})
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   hash=$(printf %s "$body" | openssl dgst -sha256 -binary | base64 -w0)
   while read -r line; do
     n=$((n + 1))
     headers+=(-H "X-Ops-Authorization-$n: $line")
-  done < <(printf 'Method:%s\nPath:%s\nX-Ops-Content-Hash:%s\nX-Ops-Sign:version=1.3\nX-Ops-Timestamp:%s\nX-Ops-UserId:pivotal\nX-Ops-Server-API-Version:1' \
-    "$method" "${path%%\?*}" "$hash" "$ts" |
-    openssl dgst -sha256 -sign "$keys/pivotal.pem" | base64 -w60)
+  done < <(printf 'Method:%s\nPath:%s\nX-Ops-Content-Hash:%s\nX-Ops-Sign:version=1.3\nX-Ops-Timestamp:%s\nX-Ops-UserId:%s\nX-Ops-Server-API-Version:1' \
+    "$method" "${path%%\?*}" "$hash" "$ts" "$actor" |
+    openssl dgst -sha256 -sign "$actor_key" | base64 -w60)
   curl -ks -X "$method" "$url$path" -w '\n%{http_code}\n' \
-    -H 'X-Ops-Sign: algorithm=sha256;version=1.3;' -H 'X-Ops-Userid: pivotal' \
+    -H 'X-Ops-Sign: algorithm=sha256;version=1.3;' -H "X-Ops-Userid: $actor" \
     -H "X-Ops-Timestamp: $ts" -H "X-Ops-Content-Hash: $hash" \
     -H 'X-Ops-Server-API-Version: 1' -H 'Accept: application/json' \
     -H 'Content-Type: application/json' "${headers[@]}" ${body:+--data-binary "$body"}
 }
 status() { request "$@" | tail -n1; }
+# web_status KEY: the answer to a request the web console makes for the user
+# webuser, signed with KEY.
+web_status() { actor=webuser actor_key=$1 request_source=web status GET /users/webuser; }
+no_webui_key() {
+  [ -z "$(ls -A $webui 2>/dev/null)" ] || fail "$1: a webui key was generated: $(ls -lA $webui)"
+}
 node_kept() {
   grep -q '"pkgtest"' <<<"$(request GET /organizations/acme/nodes/web01)" || fail "$1: node web01 is gone"
 }
@@ -95,6 +105,8 @@ grep -q 'CA:FALSE' <<<"$text" || fail "the certificate is not marked CA:FALSE: $
 if grep -q 'CA:TRUE' <<<"$text"; then fail "the certificate is marked as a CA: $text"; fi
 cinc-server-ng healthcheck --addr 127.0.0.1:443 --tls || fail "healthcheck"
 eq "database" "$(stat -c '%a %U' "$state/cinc.db")" "600 $svc"
+eq "webui private key" "$(stat -c '%a %U' $webui/webui_priv.pem)" "600 root"
+grep -q 'BEGIN RSA PRIVATE KEY' $webui/webui_priv.pem || fail "the webui private key is not in the traditional format"
 
 step "signed requests"
 eq "unsigned request" "$(curl -ks -o /dev/null -w '%{http_code}' "$url/organizations/acme/nodes")" 401
@@ -105,6 +117,11 @@ eq "create node" "$(status POST /organizations/acme/nodes "$node")" 201
 node_kept "after create"
 grep -q '"total":1' <<<"$(request GET '/organizations/acme/search/node?q=name:web01')" || fail "search did not find web01"
 
+step "web console key"
+eq "create user" "$(status POST /users '{"name":"webuser","display_name":"w","email":"w@example.com","password":"correct horse","create_key":true}')" 201
+eq "console with the generated key" "$(web_status $webui/webui_priv.pem)" 200
+eq "console with the superuser's key" "$(web_status "$keys/pivotal.pem")" 401
+
 step "restart"
 systemctl restart "$svc"
 wait_up "$url"
@@ -114,15 +131,48 @@ step "reinstall over a running service and an edited config"
 echo "# edited" >>"$conf"
 pid=$(systemctl show -p MainPID "$svc")
 cert=$(sha256sum $tls/server.crt)
+webui_sum=$(sha256sum $webui/*)
 out=$(install_pkg 2>&1) || fail "reinstall: $out"
 if grep -q 'To get started' <<<"$out"; then fail "first-install message shown again"; fi
 wait_up "$url"
 eq "certificate after reinstall" "$(sha256sum $tls/server.crt)" "$cert"
+eq "webui key after reinstall" "$(sha256sum $webui/*)" "$webui_sum"
+eq "console after reinstall" "$(web_status $webui/webui_priv.pem)" 200
 eq "active after reinstall" "$(active)" active
 eq "enabled after reinstall" "$(enabled)" enabled
 [ "$(systemctl show -p MainPID "$svc")" != "$pid" ] || fail "reinstall did not restart the service"
 grep -q '^# edited' "$conf" || fail "reinstall replaced the edited config"
 node_kept "after reinstall"
+
+step "a webui key of the user's own"
+cp "$conf" /root/conf.bak
+openssl genrsa -out /root/own.pem 2048 2>/dev/null
+openssl rsa -in /root/own.pem -pubout -out /etc/cinc-server-ng/webui_pub.pem 2>/dev/null
+chmod 0644 /etc/cinc-server-ng/webui_pub.pem
+echo 'CINC_SERVER_NG_OPTS="--webui-key /etc/cinc-server-ng/webui_pub.pem"' >>"$conf"
+systemctl restart "$svc"
+wait_up "$url"
+eq "console with the user's key" "$(web_status /root/own.pem)" 200
+eq "console with the generated key, overridden" "$(web_status $webui/webui_priv.pem)" 401
+
+# What a version without webui keys left: a database and nothing in $webui. Its
+# console signs with the superuser's key or with one named in the settings.
+step "upgrade from a version that generated no webui key"
+# systemd refuses a sixth start within ten seconds, which these steps reach on
+# a fast machine.
+systemctl reset-failed "$svc"
+systemctl stop "$svc"
+rm -rf $webui
+out=$(install_pkg 2>&1) || fail "upgrade: $out"
+systemctl start "$svc"
+wait_up "$url"
+no_webui_key "upgrade with the user's key"
+eq "console with the user's key after an upgrade" "$(web_status /root/own.pem)" 200
+cp /root/conf.bak "$conf"
+systemctl restart "$svc"
+wait_up "$url"
+no_webui_key "upgrade"
+eq "console with the superuser's key after an upgrade" "$(web_status "$keys/pivotal.pem")" 200
 
 step "replace the certificate and reload"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=replaced -keyout $tls/server.key -out $tls/server.crt 2>/dev/null
@@ -150,3 +200,10 @@ eq "active after removal" "$(active)" inactive
 [ ! -e /usr/bin/cinc-server-ng ] || fail "binary left behind"
 [ -f "$state/cinc.db" ] || fail "removal deleted the database"
 [ -f "$keys/pivotal.pem" ] || fail "removal deleted the admin key"
+
+# To rpm this is a first installation. The database is the old one.
+step "install again over the data that was left"
+out=$(install_pkg 2>&1) || fail "install again: $out"
+systemctl start "$svc"
+for _ in $(seq 10); do sleep 1; eq "active after installing again" "$(active)" active; done
+no_webui_key "installing again"
