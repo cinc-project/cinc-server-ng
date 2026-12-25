@@ -466,8 +466,8 @@ type setupClient struct {
 var errOtherCertificate = errors.New("it presented another certificate than the one in the file")
 
 // newSetupClient returns a client for the server at addr. It accepts only the
-// certificate in certFile, whoever issued it and whatever it names: a loopback
-// address is not in most certificates.
+// certificate in certFile, whoever issued it, and verifies it by a name of its
+// own rather than by addr: a loopback address is not in most certificates.
 func newSetupClient(addr, certFile string) (*setupClient, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -502,9 +502,17 @@ func newSetupClient(addr, certFile string) (*setupClient, error) {
 	if c.leaf, err = x509.ParseCertificate(block.Bytes); err != nil {
 		return nil, fmt.Errorf("--tls-cert %s: %w", certFile, err)
 	}
+	roots := x509.NewCertPool()
+	roots.AddCert(c.leaf)
+	serverName, err := certificateName(c.leaf, roots)
+	if err != nil {
+		return nil, fmt.Errorf("--tls-cert %s: %w", certFile, err)
+	}
 	transport.TLSClientConfig = &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, //nolint:gosec // VerifyConnection is stricter: this one certificate
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    roots,
+		ServerName: serverName,
+		// If the certificate is itself a CA, RootCAs also allows what it issued.
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 || !bytes.Equal(cs.PeerCertificates[0].Raw, c.leaf.Raw) {
 				return errOtherCertificate
@@ -513,6 +521,33 @@ func newSetupClient(addr, certFile string) (*setupClient, error) {
 		},
 	}
 	return c, nil
+}
+
+// certificateName returns a name that leaf is valid for, to verify it by: it
+// rarely has the loopback address that setup connects to.
+func certificateName(leaf *x509.Certificate, roots *x509.CertPool) (string, error) {
+	var names []string
+	for _, name := range leaf.DNSNames {
+		names = append(names, strings.Replace(name, "*", "setup", 1))
+	}
+	for _, ip := range leaf.IPAddresses {
+		names = append(names, ip.String())
+	}
+	err := errors.New("the certificate has no subject alternative name, so clients will refuse it; replace it with one that names this server")
+	for _, name := range names {
+		if _, err = leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: name}); err == nil {
+			return name, nil
+		}
+	}
+	return "", err
+}
+
+// isOtherCertificate reports whether a request failed because the server
+// presented another certificate. The one in the file was verified beforehand,
+// so any that fails verification is another.
+func isOtherCertificate(err error) bool {
+	_, invalid := errors.AsType[*tls.CertificateVerificationError](err)
+	return invalid || errors.Is(err, errOtherCertificate)
 }
 
 // publicURL is where other machines reach the server: given, or worked out
@@ -554,14 +589,14 @@ func (c *setupClient) waitUp(limit time.Duration) error {
 		} else {
 			err = c.unreachable(err)
 		}
-		if errors.Is(err, errOtherCertificate) || !time.Now().Before(deadline) {
+		if isOtherCertificate(err) || !time.Now().Before(deadline) {
 			return err
 		}
 	}
 }
 
 func (c *setupClient) unreachable(err error) error {
-	if errors.Is(err, errOtherCertificate) {
+	if isOtherCertificate(err) {
 		return fmt.Errorf("the server at %s: %w; if you replaced it, run: sudo systemctl reload cinc-server-ng", c.addr, errOtherCertificate)
 	}
 	return fmt.Errorf("could not reach the server at %s: %w; check that it is running (systemctl status cinc-server-ng), and if it listens elsewhere, name the address with --addr", c.addr, err)
