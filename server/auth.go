@@ -4,6 +4,7 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/url"
@@ -60,6 +61,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		parsed, err := auth.Parse(r.Header)
 		if err != nil {
 			unauthorized(w, err.Error())
+			return
+		}
+		if parsed.Version < s.opts.MinSignVersion {
+			s.refuseSignVersion(w, r, parsed)
 			return
 		}
 		if err := s.checkSkew(parsed); err != nil {
@@ -132,6 +137,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			if own {
 				actor.KeyName = candidates[0].keyName(matched)
 			}
+			s.api.RecordSigning("", actor, parsed.Version)
 			r = r.WithContext(api.WithActor(r.Context(), actor))
 			next.ServeHTTP(w, r)
 			return
@@ -185,11 +191,26 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		s.api.RecordSigning(orgFromPath(r.URL.EscapedPath()), actor, parsed.Version)
+
 		// Carry the verified actor for the authorization layer (a no-op unless
 		// EnforceACL is set).
 		r = r.WithContext(api.WithActor(r.Context(), actor))
 		next.ServeHTTP(w, r)
 	})
+}
+
+// refuseSignVersion answers a request signed with a version of the protocol
+// older than Options.MinSignVersion. It is judged from the headers alone, so
+// the answer can say what is wrong without telling which names exist; the name
+// in the log is only what the caller claimed.
+func (s *Server) refuseSignVersion(w http.ResponseWriter, r *http.Request, parsed *auth.Parsed) {
+	s.opts.Logger.Info("signing version refused",
+		"claimed_actor", clipForLog(parsed.UserID), "path", clipForLog(r.URL.Path),
+		"version", parsed.Version, "minimum", s.opts.MinSignVersion)
+	unauthorized(w, fmt.Sprintf("This server does not accept requests signed with version %s of the signing protocol, only %s or later. "+
+		"Add this line to client.rb, or to config.rb for knife: authentication_protocol_version '1.3'",
+		parsed.Version, s.opts.MinSignVersion))
 }
 
 // verifyAny reports whether the prepared request's signature verifies

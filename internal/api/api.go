@@ -58,6 +58,8 @@ type API struct {
 	// searchTimeout bounds how long one search query is evaluated. Defaults
 	// to maxSearchTime.
 	searchTimeout time.Duration
+	// signing is what each actor last signed with (signing.go).
+	signing *signingLog
 	// stats holds the server's instruments, served by /_stats.
 	stats *instruments
 	// mux is the router, retained so authorization can ask whether a request
@@ -159,11 +161,13 @@ func New(st *store.Store, opts ...Option) *API {
 	// Instruments are registered after the options are applied so they can read
 	// through to whatever the API was configured with.
 	a.stats = newInstruments(a)
+	a.signing = newSigningLog(a.now())
 	// Keep the derived indexes current as data changes beneath us.
 	st.Watch(a.searchIdx.observe)
 	st.Watch(a.groups.observe)
 	st.Watch(a.refs.observe)
 	st.Watch(a.emails.observe)
+	st.Watch(a.signing.observe)
 	return a
 }
 
@@ -196,6 +200,7 @@ func (a *API) Handler() http.Handler {
 	a.registerOrganizationRoutes(mux)
 	a.registerAuthzRoutes(mux)
 	a.registerServerAdminRoutes(mux)
+	a.registerSigningRoutes(mux)
 	a.registerServerEndpoints(mux)
 
 	a.routes = mux.patterns

@@ -187,7 +187,10 @@ To set a node up by hand instead, install Cinc Client on it, copy
 chef_server_url        'https://chef.example.com/organizations/myorg'
 validation_client_name 'myorg-validator'
 validation_key         '/etc/cinc/myorg-validator.pem'
+authentication_protocol_version '1.3'
 ```
+
+The last line makes the node sign its requests with SHA-256 instead of SHA-1.
 
 Run `sudo cinc-client` on it. It does not run again by itself: see the timer in
 the next step. Delete the validator key from the node after that

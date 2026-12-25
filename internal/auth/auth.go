@@ -50,6 +50,11 @@ func Parse(h http.Header) (*Parsed, error) {
 		if algorithm == "" {
 			algorithm = "sha256"
 		}
+		if algorithm != "sha256" {
+			// Mixlib's validate_sign_version_digest!. The digest hashes the
+			// body, so with another 1.3 would be no better than 1.1.
+			return nil, fmt.Errorf("auth: signing version 1.3 requires the sha256 algorithm, not %q", algorithm)
+		}
 	default:
 		return nil, fmt.Errorf("auth: unsupported signing version %q", version)
 	}

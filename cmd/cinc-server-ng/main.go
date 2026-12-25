@@ -62,6 +62,7 @@ type cliFlags struct {
 	tlsCert         string
 	tlsKey          string
 	tlsMinVersion   uint16
+	minSignVersion  string
 	externalURL     string
 	storageWait     time.Duration
 	storageKeyFile  string
@@ -108,6 +109,7 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.StringVar(&f.tlsCert, "tls-cert", os.Getenv("CINC_SERVER_NG_TLS_CERT"), "PEM certificate (chain) to serve HTTPS with; requires --tls-key. Send SIGHUP to reload a renewed pair")
 	fs.StringVar(&f.tlsKey, "tls-key", os.Getenv("CINC_SERVER_NG_TLS_KEY"), "PEM private key for --tls-cert")
 	tlsMin := fs.String("tls-min-version", envOr("CINC_SERVER_NG_TLS_MIN_VERSION", "1.2"), "lowest TLS version accepted with --tls-cert: 1.2 or 1.3. 1.3 guarantees every connection the hybrid post-quantum key exchange, but refuses TLS 1.2-only clients")
+	fs.StringVar(&f.minSignVersion, "min-sign-version", envOr("CINC_SERVER_NG_MIN_SIGN_VERSION", "1.0"), "oldest version of the request signing protocol accepted: 1.0, 1.1 or 1.3. 1.3 refuses SHA-1 signatures, which clients make unless client.rb sets authentication_protocol_version '1.3'")
 	fs.StringVar(&f.externalURL, "external-url", os.Getenv("CINC_SERVER_NG_EXTERNAL_URL"), "public scheme://host[:port] used in every URL the server returns (default: derived from each request's Host and X-Forwarded-Proto)")
 	fs.DurationVar(&f.shutdownDelay, "shutdown-delay", 0, "on SIGTERM/SIGINT, fail /_status with 503 and keep serving for this long before stopping, so a load balancer drains this instance first (a second signal skips the wait)")
 	fs.DurationVar(&f.shutdownTimeout, "shutdown-timeout", 30*time.Second, "how long to wait for in-flight requests when stopping before cutting them off")
@@ -144,6 +146,9 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 		f.tlsMinVersion = tls.VersionTLS13
 	default:
 		return nil, fmt.Errorf("--tls-min-version must be 1.2 or 1.3, not %q", *tlsMin)
+	}
+	if v := f.minSignVersion; v != "1.0" && v != "1.1" && v != "1.3" {
+		return nil, fmt.Errorf("--min-sign-version must be 1.0, 1.1 or 1.3, not %q", v)
 	}
 	if *storageWait == "forever" {
 		f.storageWait = server.WaitForever
@@ -482,7 +487,8 @@ func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
 		TLSCertFile: f.tlsCert,
 		TLSKeyFile:  f.tlsKey,
 
-		TLSMinVersion: f.tlsMinVersion,
+		TLSMinVersion:  f.tlsMinVersion,
+		MinSignVersion: f.minSignVersion,
 
 		MaxBodyBytes:      f.maxRequestSize,
 		MaxFileStoreBytes: f.maxFileSize,

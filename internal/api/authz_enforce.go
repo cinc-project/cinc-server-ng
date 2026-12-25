@@ -401,6 +401,11 @@ func classifyRequest(method, path string) (*authzCheck, bool) {
 		return &authzCheck{aclType: "containers", aclName: "cookbooks", perm: "read"}, true
 	case seg == "sandboxes":
 		return classifySandbox(method, rest)
+	case seg == "_cinc" && len(rest) == 2 && rest[1] == "signing" && read:
+		// cinc-server-ng's own (listSigning). It names the org's clients and
+		// its users, so it takes what GET /clients and GET /users do.
+		return &authzCheck{aclType: "containers", aclName: "clients", perm: "read",
+			also: &authzCheck{aclType: "organizations", aclName: org, perm: "read"}}, true
 	case enforceSegs[seg]:
 		return classifyGeneric(method, seg, rest, read)
 	}

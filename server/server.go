@@ -18,6 +18,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +55,11 @@ type Options struct {
 	// SkewSeconds is the allowed clock skew for request timestamps. Defaults to
 	// 900 (15 minutes).
 	SkewSeconds int
+	// MinSignVersion is the oldest version of the signing protocol accepted:
+	// "1.0", "1.1" or "1.3". Empty means "1.0", which refuses none. Versions
+	// 1.0 and 1.1 sign with SHA-1, and Cinc Client uses 1.1 unless told
+	// otherwise, so "1.3" refuses every client not set to it.
+	MinSignVersion string
 	// Now is the clock used for skew checks. Defaults to time.Now.
 	Now func() time.Time
 	// Repo is an optional path to a chef-repo whose objects (nodes, roles,
@@ -528,6 +535,9 @@ func New(opts Options) (_ *Server, err error) {
 	opts.withDefaults()
 	if opts.DisableAuth && opts.EnforceACL {
 		return nil, errors.New("EnforceACL requires authentication; do not set DisableAuth")
+	}
+	if opts.MinSignVersion != "" && !slices.Contains(api.SigningVersions, opts.MinSignVersion) {
+		return nil, fmt.Errorf("MinSignVersion must be one of %s, not %q", strings.Join(api.SigningVersions, ", "), opts.MinSignVersion)
 	}
 	if opts.Repo != "" && opts.StatePath != "" {
 		return nil, errors.New("options Repo and StatePath are mutually exclusive; a state directory already subsumes a chef-repo")

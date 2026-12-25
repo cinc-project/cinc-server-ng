@@ -55,6 +55,7 @@ type instruments struct {
 	requests *metrics.Counter
 	latency  *metrics.Histogram
 	searches *metrics.Counter
+	signed   *metrics.Counter
 	started  time.Time
 }
 
@@ -72,6 +73,9 @@ func newInstruments(a *API) *instruments {
 		searches: r.Counter("cinc_server_ng_search_queries_total",
 			"Search queries, by how they were resolved", "resolution",
 			searchPlanned, searchScanned),
+		signed: r.Counter("cinc_server_ng_signed_requests_total",
+			"Requests with a valid signature, by version of the signing protocol. 1.0 and 1.1 are SHA-1.",
+			"version", SigningVersions...),
 	}
 
 	counts := a.store.Counts()
