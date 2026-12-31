@@ -278,10 +278,72 @@ func TestExposedIsReported(t *testing.T) {
 	raw, k, told := memory.New(), keys(t, newLine(t)), 0
 	put(t, raw, "", "server_keys", "admin", "PRIVATE")
 	for range 2 {
-		open(t, raw, k, Options{Local: true, Exposed: func() { told++ }})
+		open(t, raw, k, Options{Local: true, Exposed: func(error) { told++ }})
 	}
-	open(t, memory.New(), k, Options{Local: true, Exposed: func() { told++ }})
+	open(t, memory.New(), k, Options{Local: true, Exposed: func(error) { told++ }})
 	if told != 1 {
 		t.Errorf("told %d times, want once, for the store that held one in the clear", told)
+	}
+}
+
+// eraser is a store that can erase what it no longer holds.
+type eraser struct {
+	connector.Backend
+	fail         error
+	erased, inTx int
+}
+
+func (e *eraser) Erase(context.Context) error {
+	e.erased++
+	return e.fail
+}
+
+func (e *eraser) TxErasing(ctx context.Context, fn func(connector.Tx) error) error {
+	e.inTx++
+	return e.Tx(ctx, fn)
+}
+
+// What sealing replaced is erased from the store, once it has worked.
+func TestExposedIsErased(t *testing.T) {
+	k, full := keys(t, newLine(t)), errors.New("disk full")
+	raw := &eraser{Backend: memory.New(), fail: full}
+	put(t, raw, "", "server_keys", "admin", "PRIVATE")
+	var told []error
+	o := Options{Local: true, Exposed: func(err error) { told = append(told, err) }}
+
+	// A failure neither stops the server nor is forgotten.
+	b := open(t, raw, k, o)
+	if got := get(t, b, "", "server_keys", "admin"); got != "PRIVATE" {
+		t.Errorf("the credential reads %q", got)
+	}
+	open(t, raw, k, o)
+	raw.fail = nil
+	open(t, raw, k, o)
+	if len(told) != 3 || !errors.Is(told[0], full) || !errors.Is(told[1], full) || told[2] != nil {
+		t.Errorf("told %v, want two failures and a success", told)
+	}
+	open(t, raw, k, o)
+	if raw.erased != 3 || len(told) != 3 || raw.inTx != 1 {
+		t.Errorf("erased %d times (told %d, sealed erasing %d), want 3, 3 and 1", raw.erased, len(told), raw.inTx)
+	}
+
+	// Nothing was ever in the clear in a new store, nor after a new storage key.
+	fresh := &eraser{Backend: memory.New()}
+	line := newLine(t)
+	open(t, fresh, keys(t, line), o)
+	open(t, fresh, keys(t, newLine(t), line), o)
+	if fresh.erased != 0 {
+		t.Error("a store that never held one in the clear was erased")
+	}
+}
+
+// Without the interface the operator hears that the old values may remain.
+func TestExposedWithoutErasing(t *testing.T) {
+	raw := memory.New()
+	put(t, raw, "", "server_keys", "admin", "PRIVATE")
+	var told error
+	open(t, raw, keys(t, newLine(t)), Options{Local: true, Exposed: func(err error) { told = err }})
+	if told == nil {
+		t.Error("nothing says that the old value may remain")
 	}
 }

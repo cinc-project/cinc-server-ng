@@ -144,3 +144,98 @@ func TestOpenSecuresFileOfPathWithQuery(t *testing.T) {
 		t.Errorf("files next to the database: %v, want it, its two sidecars and its lock", entries)
 	}
 }
+
+// A "file:" URI names a file like any other path does.
+func TestOpenSecuresFileOfURI(t *testing.T) {
+	withUmask(t, 0)
+	dir := t.TempDir()
+	for name, uri := range map[string]string{
+		"plain.db":     "file:" + filepath.Join(dir, "plain.db"),
+		"authority.db": "file://" + filepath.Join(dir, "authority.db"),
+		"host.db":      "file://localhost" + filepath.Join(dir, "host.db"),
+		"params.db":    "file:" + filepath.Join(dir, "params.db") + "?cache=private#fragment",
+		"a b.db":       "file:" + filepath.Join(dir, "a%20b.db"),
+		"100%.db":      "file:" + filepath.Join(dir, "100%.db"),
+	} {
+		b, err := sqlite.Open(uri)
+		if err != nil {
+			t.Fatalf("%s: %v", uri, err)
+		}
+		t.Cleanup(func() { b.Close() })
+		if err := b.CreateOrg(context.Background(), "acme"); err != nil {
+			t.Fatal(err)
+		}
+		db := filepath.Join(dir, name)
+		for _, p := range []string{db, db + "-wal", db + "-shm", db + ".lock"} {
+			assertMode(t, p, 0o600)
+		}
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 6*4 {
+		t.Errorf("files: %v, want only the databases, their sidecars and locks", entries)
+	}
+	if _, err := sqlite.Open("file:" + filepath.Join(dir, "new.db") + "?mode=rw"); err == nil {
+		t.Error("mode=rw created a database")
+	}
+}
+
+// SQLite keeps the sidecars beside the file a link leads to, not beside the link.
+func TestOpenTightensSidecarsBehindALink(t *testing.T) {
+	withUmask(t, 0)
+	dir := t.TempDir()
+	first, db, link := filepath.Join(dir, "first.db"), filepath.Join(dir, "real.db"), filepath.Join(dir, "link.db")
+	b, err := sqlite.Open(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateOrg(context.Background(), "acme"); err != nil {
+		t.Fatal(err)
+	}
+	// What a crash of an older server leaves: a WAL with writes in it.
+	for _, suffix := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(first + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(db+suffix, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(db, link); err != nil {
+		t.Fatal(err)
+	}
+	b, err = sqlite.Open(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	if ok, err := b.HasOrg(context.Background(), "acme"); err != nil || !ok {
+		t.Errorf("the WAL was not used: %v, %v", ok, err)
+	}
+	for _, p := range []string{db, db + "-wal", db + "-shm"} {
+		assertMode(t, p, 0o600)
+	}
+}
+
+// Whoever can write to the database's directory could otherwise have an
+// administrator's command change the mode of any file.
+func TestOpenDoesNotFollowASidecarLink(t *testing.T) {
+	withUmask(t, 0)
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		dir := t.TempDir()
+		db, victim := filepath.Join(dir, "cinc.db"), filepath.Join(dir, "victim")
+		if err := os.WriteFile(victim, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, db+suffix); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := sqlite.Open(db); err == nil {
+			b.Close()
+			t.Errorf("%s: a link was accepted", suffix)
+		}
+		assertMode(t, victim, 0o644)
+	}
+}

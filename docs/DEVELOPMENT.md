@@ -91,6 +91,13 @@ The seed ships these credentials (all members of org **`acme`**):
 | `jack`    | _(none)_   | Regular member of `acme` (in its `users` group): read access, no admin/grant. Has a key but no password, so no console login. |
 | `pivotal` | _(none)_   | Bootstrap **superuser** (key-based). Its private key is `dev-admin.pem`. |
 
+**These credentials are public.** `dev/cinc-dev.db` is in this repository with the
+private keys of `pivotal` and the `acme` validator in it, so anyone can sign as the
+superuser of a server that uses it. Keep such a server on a loopback address, which
+is the default, and never start a real one from this database or a copy of it.
+`make dev-db-reset` makes a database with new keys, but `tim`'s password stays the
+same.
+
 Access levels mirror a real Chef Infra Server. `tim` is a full org admin — the
 seed equivalent of `chef-server-ctl org-user-add acme tim --admin` (membership
 in the org's `admins` group grants every permission on every object). `jack` is

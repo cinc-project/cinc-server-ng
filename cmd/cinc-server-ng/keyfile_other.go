@@ -15,3 +15,9 @@ func openKeyFile(path string, _ []int) (io.ReadCloser, error) {
 	}
 	return nil, fmt.Errorf("%s exists, and who owns it cannot be checked on this system", path)
 }
+
+// openKeyOut opens the file a private key is to be written to, creating it if
+// missing, without touching what it holds.
+func openKeyOut(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o600)
+}

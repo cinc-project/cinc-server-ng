@@ -359,9 +359,11 @@ cinc-server-ng --storage sqlite --db cinc.db --storage-key-file storage.key
 ```
 
 - The credentials are encrypted at the first start with a key, and the store
-  cannot be opened without it afterwards. They may still be readable in older
-  backups and unused parts of the file, so rotate the superuser's and validators'
-  keys then.
+  cannot be opened without it afterwards. That start also rewrites the database to
+  erase what they were from its unused parts, which takes a while for a large one
+  and needs free disk space of about twice its size. If it fails, the server logs a warning,
+  starts, and tries again at the next start. They may still be readable in older
+  backups, so rotate the superuser's and validators' keys then.
 - Keep the key file apart from the database and its backups. A backup needs the
   key it was made with.
 - To change the key, add the new one as the first line and restart. Keep the old
@@ -387,6 +389,9 @@ cinc-server-ng storage copy --from sqlite --from-opt path=cinc.db \
   --to sqlite --to-opt path=copy.db --to-key-file storage.key
 ```
 
+A copy of an encrypted store also needs a key, or `--to-unsealed` to have its
+credentials written in the clear.
+
 **Backups** are delegated to the backend; cinc-server-ng ships no backup subsystem.
 For SQLite, any of these gives a consistent copy:
 
@@ -394,8 +399,11 @@ For SQLite, any of these gives a consistent copy:
   file:
 
   ```sh
-  sqlite3 cinc.db "VACUUM INTO 'backup.db'"
+  (umask 077 && sqlite3 cinc.db "VACUUM INTO 'backup.db'")
   ```
+
+  The `umask` keeps other users from reading the backup, which `sqlite3` would
+  otherwise allow whatever the permissions of the database.
 
   The container image has no shell and no `sqlite3`, so in Docker or
   Kubernetes run this from the host against the volume's files, or from a

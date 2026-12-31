@@ -29,11 +29,31 @@ type CopyResult struct {
 	MissingFiles []string
 }
 
+// ErrCopyUnseals is returned by CopyStore for a source with a storage key and a
+// target without one, unless CopyUnsealed is given.
+var ErrCopyUnseals = errors.New("the source is encrypted, and the target would hold its private keys and password hashes in the clear")
+
+// CopyOption changes what CopyStore does.
+type CopyOption func(*copyConfig)
+
+type copyConfig struct{ unsealed bool }
+
+// CopyUnsealed lets CopyStore copy an encrypted store into one that is not.
+func CopyUnsealed() CopyOption { return func(c *copyConfig) { c.unsealed = true } }
+
 // CopyStore copies the store that from names into the empty one that to names,
 // and compares the two. Only the options about storage matter. No server may be
 // running on either. The source is not changed, other than being brought to the
 // current schema.
-func CopyStore(from, to Options) (res CopyResult, err error) {
+func CopyStore(from, to Options, opts ...CopyOption) (res CopyResult, err error) {
+	var cfg copyConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+	// Before either store is opened, which may create it.
+	if from.StorageKeyFile != "" && to.StorageKeyFile == "" && !cfg.unsealed {
+		return res, ErrCopyUnseals
+	}
 	from.withDefaults()
 	to.withDefaults()
 	conn, connOpts, err := to.storage()
