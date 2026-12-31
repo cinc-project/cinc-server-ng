@@ -344,7 +344,7 @@ Back up the database and `/etc/cinc-server-ng`. Don't copy
 With the `sqlite3` command installed, this makes a consistent copy:
 
 ```sh
-sudo sqlite3 /var/lib/cinc-server-ng/cinc.db "VACUUM INTO '/root/cinc-backup.db'"
+sudo sh -c "umask 077 && sqlite3 /var/lib/cinc-server-ng/cinc.db \"VACUUM INTO '/root/cinc-backup.db'\""
 ```
 
 The database holds private keys and password hashes. To encrypt those in it and in

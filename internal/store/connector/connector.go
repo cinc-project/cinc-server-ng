@@ -212,9 +212,9 @@ type Backend interface {
 	Close() error
 }
 
-// The interfaces below are optional. An optional interface may only make things
-// faster: with it hidden, as an embedding decorator does, the server must
-// behave the same and stay as safe.
+// The interfaces below are optional. Apart from Eraser, an optional interface may
+// only make things faster: with it hidden, as an embedding decorator does, the
+// server must behave the same and stay as safe.
 
 // ObjectViewer is implemented by a Backend, or its Tx, that can lend a stored
 // value without copying it.
@@ -230,4 +230,19 @@ type BlobViewer interface {
 	// once it is done with the bytes (also when ok is false). The bytes stay
 	// valid after a later write replaces or deletes the blob.
 	ViewBlob(ctx context.Context, org, checksum string) (data []byte, release func(), ok bool, err error)
+}
+
+// Eraser is implemented by a Backend whose files keep what was overwritten or
+// deleted until the space is used again. The server uses it when it opens a
+// store and seals credentials that were in the clear. Without it, the operator
+// is told that the old values may still be there.
+type Eraser interface {
+	// TxErasing is Tx, except that what fn overwrites or deletes is not left
+	// behind where it was, as far as the store can tell.
+	TxErasing(ctx context.Context, fn func(tx Tx) error) error
+	// Erase removes every trace of earlier values from the store's own files.
+	// It may take as long as rewriting the store, and is called before the
+	// store is in use. It changes nothing that can be read through the Backend,
+	// whether or not it fails.
+	Erase(ctx context.Context) error
 }

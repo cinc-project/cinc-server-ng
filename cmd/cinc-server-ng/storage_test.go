@@ -114,3 +114,32 @@ func TestStorageStatusMigrateAndCopy(t *testing.T) {
 		t.Error("asking cost the owner its store")
 	}
 }
+
+// A copy without encryption is a key to every node, so it takes a flag, and
+// leaves nothing behind when refused.
+func TestStorageCopyRefusesToUnseal(t *testing.T) {
+	dir := t.TempDir()
+	key, db, copied := filepath.Join(dir, "storage.key"), filepath.Join(dir, "x.db"), filepath.Join(dir, "copy.db")
+	if err := os.WriteFile(key, []byte(strings.Repeat("A", 43)+"=\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--init", "--storage", "sqlite", "--db", db, "--storage-key-file", key}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"storage", "copy", "--from", "sqlite", "--from-opt", "path=" + db, "--from-key-file", key, "--to", "sqlite", "--to-opt", "path=" + copied}
+	if err := run(args, io.Discard); err == nil || !strings.Contains(err.Error(), "--to-unsealed") {
+		t.Errorf("copy without a target key = %v, want a refusal naming --to-unsealed", err)
+	}
+	if _, err := os.Stat(copied); err == nil {
+		t.Fatal("the refused copy created its target")
+	}
+	if err := run(append(args, "--to-unsealed", "--to-key-file", key), io.Discard); err == nil {
+		t.Error("--to-unsealed was accepted together with --to-key-file")
+	}
+	if err := run(append(args, "--to-unsealed"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--init", "--storage", "sqlite", "--db", copied}, io.Discard); err != nil {
+		t.Errorf("the unsealed copy needs a key: %v", err)
+	}
+}

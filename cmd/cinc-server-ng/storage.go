@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"strings"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store/all"
@@ -61,11 +63,22 @@ func resetCredentials(args []string, out io.Writer) error {
 	if f.keyFile == "" {
 		return errors.New("storage reset-credentials: --key-out is required: it is the only copy of the new key you will be given")
 	}
+	// Opened first: the old key stops working with the reset.
+	_, err = os.Lstat(f.keyFile)
+	created := errors.Is(err, fs.ErrNotExist)
+	keyOut, err := openKeyOut(f.keyFile)
+	if err != nil {
+		return fmt.Errorf("open key file: %w", err)
+	}
 	key, err := server.ResetCredentials(f.serverOptions(nil))
 	if err != nil {
+		_ = keyOut.Close() // nothing was written
+		if created {
+			_ = os.Remove(f.keyFile) // an empty file; the reset's error is the one to report
+		}
 		return err
 	}
-	if err := writeKeyFile(f.keyFile, key); err != nil {
+	if err := writeKeyTo(keyOut, key); err != nil {
 		return fmt.Errorf("write key file: %w", err)
 	}
 	fmt.Fprintf(out, "%q has a new key, written to %s; every key it held before has stopped working\n", f.admin, f.keyFile)
@@ -168,6 +181,7 @@ func storageCopy(args []string, out io.Writer) error {
 		}
 	}
 	fromSide, toSide := side("from", "source"), side("to", "target")
+	unsealed := fs.Bool("to-unsealed", false, "write the private keys and password hashes of an encrypted source to the target in the clear, when there is no --to-key-file")
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return nil
 	} else if err != nil {
@@ -184,8 +198,17 @@ func storageCopy(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	res, err := server.CopyStore(from, to)
-	if err != nil {
+	var opts []server.CopyOption
+	if *unsealed {
+		if to.StorageKeyFile != "" {
+			return errors.New("storage copy: --to-unsealed and --to-key-file contradict each other")
+		}
+		opts = append(opts, server.CopyUnsealed())
+	}
+	res, err := server.CopyStore(from, to, opts...)
+	if errors.Is(err, server.ErrCopyUnseals) {
+		return fmt.Errorf("storage copy: %w: name a key for it with --to-key-file, or pass --to-unsealed", err)
+	} else if err != nil {
 		return fmt.Errorf("storage copy: %w", err)
 	}
 	for _, f := range res.MissingFiles {

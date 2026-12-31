@@ -61,8 +61,7 @@ func databaseFile(path string) (string, error) {
 	if isMemory(path) {
 		return "", nil
 	}
-	file := strings.TrimPrefix(path, "file:")
-	file, _, _ = strings.Cut(file, "?")
+	file, _ := fileName(path)
 	real, err := filepath.EvalSymlinks(file)
 	if errors.Is(err, fs.ErrNotExist) {
 		return file, nil

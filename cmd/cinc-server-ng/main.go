@@ -496,31 +496,3 @@ func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
 		MaxConnections:    f.maxConnections,
 	}
 }
-
-// writeKeyFile writes a private key to path, readable by its owner only. The
-// mode given at creation does not apply to a file that already exists, so one
-// that others may read is restricted before the key goes in. A path that is
-// not a regular file (/dev/stdout, a pipe) keeps its mode.
-func writeKeyFile(path string, key []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	err = func() error {
-		fi, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		if fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 != 0 {
-			if err := f.Chmod(0o600); err != nil {
-				return err
-			}
-		}
-		_, err = f.Write(key)
-		return err
-	}()
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}

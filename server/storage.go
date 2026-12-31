@@ -91,9 +91,12 @@ func seal(opts Options, b store.Backend, keys *sealed.Keys, local, reset bool) (
 			}
 			opts.Logger.Error(msg, "org", org, "collection", coll, "name", key, "error", err)
 		},
-		Exposed: func() {
+		Exposed: func(err error) {
 			opts.Logger.Warn("the private keys and password hashes in the store are now sealed. They were stored in the clear until now, " +
-				"and may still be read from backups and from unused parts of the database: rotate the superuser's and validators' keys")
+				"and may still be read from backups: rotate the superuser's and validators' keys")
+			if err != nil {
+				opts.Logger.Warn("they may also still be read from unused parts of the store, which could not be erased", "error", err)
+			}
 		},
 	})
 	if err == nil {

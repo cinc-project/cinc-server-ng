@@ -80,6 +80,12 @@ not create a new store.
 **Optional interfaces** (`ObjectViewer`, `BlobViewer`) may only save copying. The
 conformance suite runs with them hidden as well.
 
+**Erasing.** Implement `Eraser` if the storage keeps overwritten and deleted values
+in its own files until the space is reused. The server calls it once, when it
+encrypts credentials that were stored in the clear. Without it, or if it fails,
+the operator is warned that the old values may remain. SQLite's is `VACUUM` and a
+checkpoint.
+
 ## Testing code that uses the store
 
 `connector/checked` wraps a backend and does everything the contract permits:

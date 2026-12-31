@@ -39,7 +39,14 @@ const (
 	markerColl = Collection
 	markerKey  = "sealed"
 	markerText = "credentials are sealed"
+
+	// eraseKey is there while the store may still hold, in parts it no longer
+	// uses, credentials from before it was sealed. A crash or a full disk then
+	// leaves the rest to the next Open.
+	eraseKey = "erase"
 )
+
+var errCannotErase = errors.New("this storage cannot erase them")
 
 // Options says how to open a store.
 type Options struct {
@@ -52,9 +59,9 @@ type Options struct {
 	// passed over in a listing.
 	Unreadable func(org, coll, key string, err error)
 	// Exposed, if set, is told that credentials stored in the clear have been
-	// sealed. What they were may still be in backups and in unused parts of the
-	// database.
-	Exposed func()
+	// sealed. What they were may still be in backups. If err is not nil, it says
+	// why they may also still be in unused parts of the store.
+	Exposed func(err error)
 }
 
 // Open returns b with its credentials sealed by keys, or b itself if it is a
@@ -83,24 +90,57 @@ func Open(ctx context.Context, b connector.Backend, keys *Keys, o Options) (conn
 			return nil, err
 		}
 		if id, _ := sealedBy(marker); id == keys.ring[0].id {
+			if err := s.eraseExposed(ctx, false, o); err != nil {
+				return nil, err
+			}
 			return s, nil
 		}
+	}
+	run := b.Tx
+	if e, ok := b.(connector.Eraser); ok && !marked {
+		run = e.TxErasing
 	}
 	// Repeated if another writer interferes, which only this process could be.
 	exposed := false
 	for range 5 {
 		exposed = false
-		if err = b.Tx(ctx, func(tx connector.Tx) error { return s.reseal(ctx, tx, marked, &exposed, o) }); !errors.Is(err, connector.ErrRetry) {
+		if err = run(ctx, func(tx connector.Tx) error { return s.reseal(ctx, tx, marked, &exposed, o) }); !errors.Is(err, connector.ErrRetry) {
 			break
 		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("seal the stored credentials: %w", err)
 	}
-	if exposed && o.Exposed != nil {
-		o.Exposed()
+	if err := s.eraseExposed(ctx, exposed, o); err != nil {
+		return nil, err
 	}
 	return s, nil
+}
+
+// eraseExposed erases what the store kept of credentials that were in the clear,
+// if any were now or if an earlier attempt did not finish. That it fails is no
+// reason not to serve: the store is no worse than it was.
+func (s *backend) eraseExposed(ctx context.Context, exposed bool, o Options) error {
+	e, ok := s.Backend.(connector.Eraser)
+	if ok && !exposed {
+		var err error
+		if _, exposed, err = s.Backend.Get(ctx, "", markerColl, eraseKey); err != nil {
+			return err
+		}
+	}
+	if !exposed {
+		return nil
+	}
+	err := errCannotErase
+	if ok {
+		if err = e.Erase(ctx); err == nil {
+			_, _, err = s.Backend.Delete(ctx, "", markerColl, eraseKey)
+		}
+	}
+	if o.Exposed != nil {
+		o.Exposed(err)
+	}
+	return nil
 }
 
 // reseal seals every credential with the first key, and marks the store.
@@ -120,6 +160,11 @@ func (s *backend) reseal(ctx context.Context, tx connector.Tx, marked bool, expo
 					return err
 				}
 			}
+		}
+	}
+	if _, ok := s.Backend.(connector.Eraser); ok && *exposed {
+		if err := tx.Put(ctx, "", markerColl, eraseKey, []byte("{}"), connector.Stamp{}); err != nil {
+			return err
 		}
 	}
 	return tx.Put(ctx, "", markerColl, markerKey, s.keys.seal("", markerColl, markerKey, []byte(markerText)), connector.Stamp{})
