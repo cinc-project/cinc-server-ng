@@ -3,7 +3,9 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 
+	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -149,10 +151,32 @@ func (a *API) getOrgUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	} else if ok {
+		actor, signed := actorFromContext(r.Context())
+		if a.enforceACL && signed && !actor.IsGlobalAdmin && (actor.IsClient || actor.Name != user) {
+			raw = withoutPrivateUserFields(raw)
+		}
 		writeRaw(w, http.StatusOK, raw)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"username": user})
+}
+
+// privateUserFields are the members of a stored user that erchef does not show
+// another member of its org: whether it is a superuser, and how it signs in
+// elsewhere.
+var privateUserFields = []string{adminField, "external_authentication_uid", "recovery_authentication_enabled"}
+
+// withoutPrivateUserFields returns a stored user less privateUserFields.
+func withoutPrivateUserFields(raw []byte) []byte {
+	tree, err := chefjson.Parse(raw)
+	obj, ok := tree.(*chefjson.Object)
+	if err != nil || !ok {
+		return []byte("{}")
+	}
+	obj.Members = slices.DeleteFunc(obj.Members, func(m chefjson.Member) bool {
+		return slices.Contains(privateUserFields, m.Name)
+	})
+	return chefjson.Marshal(tree)
 }
 
 func (a *API) disassociateUser(w http.ResponseWriter, r *http.Request) {

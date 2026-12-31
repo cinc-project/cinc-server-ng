@@ -122,6 +122,8 @@ func (a *API) putArtifactVersion(w http.ResponseWriter, r *http.Request) {
 		writeManifestError(w, err)
 		return
 	}
+	// Taken once the body has been read, which a slow client can draw out.
+	defer a.versionWrites.Lock(org.Name(), "cookbook_artifacts", name)()
 	// Artifacts are content-addressed and immutable: an existing identifier is
 	// never overwritten. This answers the usual repeat before its files are
 	// checked; Create below settles a race between two uploads.
@@ -205,6 +207,7 @@ func (a *API) deleteArtifactVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name, ident := r.PathValue("name"), r.PathValue("identifier")
+	defer a.versionWrites.Lock(org.Name(), "cookbook_artifacts", name)()
 	raw, ok, err := org.Delete("cookbook_artifacts", cookbookKey(name, ident))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

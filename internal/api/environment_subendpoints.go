@@ -4,11 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"sort"
 	"strings"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
+	"github.com/cinc-project/cinc-server-ng/internal/chefobj"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -324,14 +324,24 @@ func (a *API) envCookbookVersions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var unmet []string
+	// Each pinned cookbook's versions are indexed once: a run list may pin one
+	// of many versions in as many ways as fit in a request, and this runs
+	// before the solver's clock starts.
+	pinnable := map[string]map[string]bool{}
 	for _, it := range items {
-		versions := available[it.cookbook]
+		met := len(available[it.cookbook]) > 0
 		if it.version != "" {
-			versions = slices.DeleteFunc(slices.Clone(versions), func(v string) bool {
-				return compareVersions(v, it.version) != 0
-			})
+			versions, ok := pinnable[it.cookbook]
+			if !ok {
+				versions = make(map[string]bool, len(available[it.cookbook]))
+				for _, v := range available[it.cookbook] {
+					versions[chefobj.CanonicalVersion(v)] = true
+				}
+				pinnable[it.cookbook] = versions
+			}
+			met = versions[chefobj.CanonicalVersion(it.version)]
 		}
-		if len(versions) == 0 {
+		if !met {
 			unmet = append(unmet, it.solutionConstraint())
 		}
 	}

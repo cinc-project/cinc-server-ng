@@ -435,21 +435,16 @@ func removeFromACLs(org *store.Org, kind, name string) error {
 // find. A group here stores names, so keeping an unresolved one would make
 // whatever is later created under that name a member from the start.
 func (a *API) knownGroupMembers(org *store.Org, users, clients, groups []string) (u, c, g []string, err error) {
-	// A repeated name is looked up once: the caller holds the membership
-	// lock, and the body sets how many names there are.
+	// The caller holds the membership lock, and the body sets how many names
+	// there are, so they are not looked up one by one (see existingNames).
 	keep := func(space *store.Org, coll string, names []string) ([]string, error) {
 		out := make([]string, 0, len(names))
-		known := make(map[string]bool, len(names))
+		known, err := existingNames(space, coll, names)
+		if err != nil {
+			return nil, err
+		}
 		for _, n := range names {
-			ok, seen := known[n]
-			if !seen {
-				var err error
-				if _, ok, err = space.Get(coll, n); err != nil {
-					return nil, err
-				}
-				known[n] = ok
-			}
-			if ok {
+			if known[n] {
 				out = append(out, n)
 			}
 		}

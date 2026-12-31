@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
@@ -177,10 +178,17 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 		// authenticate_user). Strip the transient/nested fields.
 		delete(obj, "chef_key")
 		delete(obj, "private_key")
-		password, err := takePassword(obj)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+		// Only a user logs in with a password. A client's is dropped unhashed.
+		var password []byte
+		if pw, ok := obj["password"].(string); ok && segment == "users" {
+			var err error
+			if password, err = a.hashPassword(r.Context(), pw); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			delete(obj, "password")
+		} else if ok {
+			delete(obj, "password")
 		}
 
 		raw := mustEncode(obj)
@@ -189,6 +197,9 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 		// row behind (see groupmembers.go).
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
+		if !a.signerCurrent(w, r) {
+			return
+		}
 		release, taken, err := a.claimEmail(email, name)
 		defer release()
 		if err != nil {
@@ -669,12 +680,13 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 				return
 			}
 		}
-		// Hashing takes a while too. A user's password that validateUser refuses
-		// below for its length is not worth it.
+		// Hashing takes a while too. Only a user logs in with a password, so a
+		// client's is dropped below without being hashed, and a user's password
+		// that validateUser refuses below for its length is not worth it.
 		var password []byte
-		if pw, ok := obj["password"].(string); ok && (segment != "users" || len(pw) >= minPasswordLen) {
+		if pw, ok := obj["password"].(string); ok && segment == "users" && len(pw) >= minPasswordLen {
 			var err error
-			if password, err = HashPassword(pw); err != nil {
+			if password, err = a.hashPassword(r.Context(), pw); err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -683,6 +695,9 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 		// with it, so it is read under the actor's lock: a key deleted or a
 		// superuser flag cleared meanwhile must not come back.
 		defer a.actors.Lock(org.Name(), segment, name)()
+		if !a.signerCurrent(w, r) {
+			return
+		}
 		// A user update is validated like erchef's, then merged into the stored
 		// record rather than replacing it: a field the body omits keeps its
 		// value, and only an explicit null removes one.
@@ -955,7 +970,7 @@ func clientDestinationName(obj map[string]any, pathName string) (string, string)
 	cn, hasClientName := obj["clientname"]
 	var dest any
 	switch {
-	case hasName && hasClientName && n != cn:
+	case hasName && hasClientName && !reflect.DeepEqual(n, cn): // != panics on two arrays
 		return "", "name and clientname must match"
 	case hasName:
 		dest = n
@@ -1042,6 +1057,7 @@ func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {
 			// another actor and keeps its grants.
 			cleanup = append(cleanup,
 				func() error { return removeFromACLs(org, "clients", name) },
+				func() error { return voidInvitationsFrom(org, true, name) },
 				func() error { return a.removeActorFromAllGroups(org, memberClients, name) })
 		}
 		cleanup = append(cleanup,
@@ -1095,6 +1111,9 @@ func (a *API) removeUserFromOrgs(user string) error {
 			return err
 		}
 		if _, _, err := org.Delete(assocReqColl, inviteID(user, name)); err != nil {
+			return err
+		}
+		if err := voidInvitationsFrom(org, false, user); err != nil {
 			return err
 		}
 		if err := a.removeActorFromAllGroups(org, memberUsers, user); err != nil {

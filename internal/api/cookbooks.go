@@ -167,6 +167,17 @@ func (a *API) putFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Checksum of uploaded content does not match "+checksum)
 		return
 	}
+	// A file already stored is kept as it is. MD5 collides, and an upload URL
+	// outlives the upload: replacing the file would let whoever made both
+	// halves of a collision swap one in under a cookbook that has since been
+	// reviewed and frozen, with every client's checksum still matching.
+	if has, err := org.HasBlob(checksum); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if has {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if err := org.PutBlob(checksum, body); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -676,6 +687,8 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Taken once the body has been read, which a slow client can draw out.
+	defer a.versionWrites.Lock(org.Name(), "cookbooks", name)()
 	prev, version, existed, err := findVersion(org, name, version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -689,6 +702,9 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+	}
+	if !a.stillPermitted(w, r, org, "cookbooks", name, isNew) {
+		return
 	}
 	// A frozen version is overwritten only with ?force, and stays frozen: erchef
 	// (chef_wm_cookbook_version is_conflict/from_json) never clears "frozen?".
@@ -779,6 +795,7 @@ func (a *API) deleteCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find a cookbook named "+name)
 		return
 	}
+	defer a.versionWrites.Lock(org.Name(), "cookbooks", name)()
 	_, stored, _, err := findVersion(org, name, version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
