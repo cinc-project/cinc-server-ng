@@ -71,27 +71,29 @@ func Plan(q Query, p Postings) (DocIDs, bool) {
 		return p.Match(t.field, t.inRange), true
 
 	case andQ:
-		l, ok := Plan(t.l, p)
+		first, second := costlierFirst(t.l, t.r)
+		l, ok := Plan(first, p)
 		if !ok {
 			return nil, false
 		}
-		// Nothing on the left means nothing overall, so the right side need not
+		// Nothing on one side means nothing overall, so the other side need not
 		// be resolved at all.
 		if len(l) == 0 {
 			return l, true
 		}
-		r, ok := Plan(t.r, p)
+		r, ok := Plan(second, p)
 		if !ok {
 			return nil, false
 		}
 		return intersect(l, r), true
 
 	case orQ:
-		l, ok := Plan(t.l, p)
+		first, second := costlierFirst(t.l, t.r)
+		l, ok := Plan(first, p)
 		if !ok {
 			return nil, false
 		}
-		r, ok := Plan(t.r, p)
+		r, ok := Plan(second, p)
 		if !ok {
 			return nil, false
 		}
@@ -105,6 +107,48 @@ func Plan(q Query, p Postings) (DocIDs, bool) {
 		return difference(p.All(), inner), true
 	}
 	return nil, false
+}
+
+// setsNeeded is how many document sets Plan has to hold at once to resolve q.
+//
+// Resolving one side of an AND or OR while holding the other's set makes a
+// query of a few KiB nested to the right, a:*(a:*(a:*(...))), hold a set of the
+// whole collection per level. Both operators may take their sides in either
+// order, so Plan takes the side that needs more first, holding nothing yet
+// (register allocation's Sethi-Ullman order). A query then needs one more set
+// only where two sides need equally many, so what it holds grows with the
+// logarithm of its clauses rather than with its depth.
+func setsNeeded(q Query) int {
+	switch t := q.(type) {
+	case andQ:
+		return t.sets
+	case orQ:
+		return t.sets
+	case notQ:
+		// The inner set and the whole collection it is taken from.
+		return max(setsNeeded(t.q), 2)
+	}
+	return 1
+}
+
+// pairSets is setsNeeded for an AND or OR of l and r. It is kept on the node
+// when the query is parsed, since working it out at every level of a plan
+// would walk the query once per level.
+func pairSets(l, r Query) int {
+	a, b := setsNeeded(l), setsNeeded(r)
+	if a == b {
+		return a + 1
+	}
+	return max(a, b)
+}
+
+// costlierFirst orders the sides of an AND or OR for Plan (see setsNeeded),
+// leaving them as written when neither needs more.
+func costlierFirst(l, r Query) (first, second Query) {
+	if setsNeeded(r) > setsNeeded(l) {
+		return r, l
+	}
+	return l, r
 }
 
 // intersect keeps the ids present in both sets, iterating the smaller one.

@@ -114,7 +114,7 @@ func TestBareTermFindsEveryField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, ok := planForTest(q, postingsView{context.Background(), ci})
+	got, ok := planForTest(q, postingsView{ctx: context.Background(), c: ci})
 	if !ok || len(got) != 2 {
 		t.Fatalf("bare term matched %v, want a and b", got)
 	}

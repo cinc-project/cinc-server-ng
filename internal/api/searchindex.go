@@ -23,9 +23,15 @@ import (
 // stream, so a write costs one document's worth of work rather than
 // invalidating everything.
 
-// term is one indexed field/value pair, retained per document so a rewrite can
-// retract exactly what that document previously contributed.
-type term struct{ field, value string }
+// docField is one field of an indexed document with the values it holds,
+// retained per document so a rewrite can retract exactly what that document
+// previously contributed. The values are grouped so that a rewrite looks the
+// field up once: hashing a long field name per value would let one document
+// hold the index's lock for the product of the two.
+type docField struct {
+	field  string
+	values []string
+}
 
 // idSet is the set of documents holding one term. Most terms are held by a
 // single document (every attribute only one node carries), so a set of one is
@@ -169,7 +175,7 @@ type collIndex struct {
 	coll     string
 	merge    bool // node-style attribute precedence merge before flattening
 	fields   map[string]*fieldIndex
-	docTerms map[string][]term
+	docTerms map[string][]docField
 	all      map[string]struct{}
 
 	// While the index is built, which holds mu throughout, observe leaves the
@@ -187,7 +193,7 @@ func newCollIndex(coll string, merge bool) *collIndex {
 		coll:     coll,
 		merge:    merge,
 		fields:   map[string]*fieldIndex{},
-		docTerms: map[string][]term{},
+		docTerms: map[string][]docField{},
 		all:      map[string]struct{}{},
 	}
 }
@@ -196,22 +202,32 @@ func newCollIndex(coll string, merge bool) *collIndex {
 // decodable JSON is dropped from the index, matching what the scanning path
 // does with it.
 func (c *collIndex) putRaw(id string, raw []byte) {
-	doc, err := chefjson.DecodeObject(raw)
-	if err != nil {
+	fields, ok := c.flatten(raw)
+	if !ok {
 		c.remove(id)
 		return
+	}
+	c.put(id, fields)
+}
+
+// flatten returns the fields a stored document is indexed under, or false if
+// it is not decodable JSON. It needs no lock.
+func (c *collIndex) flatten(raw []byte) (map[string][]string, bool) {
+	doc, err := chefjson.DecodeObject(raw)
+	if err != nil {
+		return nil, false
 	}
 	searchable := doc
 	if c.merge {
 		searchable = nodeSearchDoc(doc)
 	}
-	c.put(id, searchFields(c.coll, searchable))
+	return searchFields(c.coll, searchable), true
 }
 
 // put replaces a document's entry with the given flattened fields.
 func (c *collIndex) put(id string, fields map[string][]string) {
 	c.retract(id)
-	terms := make([]term, 0, len(fields))
+	terms := make([]docField, 0, len(fields))
 	for field, values := range fields {
 		f, ok := c.fields[field]
 		if !ok {
@@ -220,8 +236,8 @@ func (c *collIndex) put(id string, fields map[string][]string) {
 		}
 		for _, v := range values {
 			f.add(v, id)
-			terms = append(terms, term{field, v})
 		}
+		terms = append(terms, docField{field, values})
 	}
 	c.docTerms[id] = terms
 	c.all[id] = struct{}{}
@@ -239,7 +255,9 @@ func (c *collIndex) remove(id string) {
 func (c *collIndex) retract(id string) {
 	for _, t := range c.docTerms[id] {
 		if f, ok := c.fields[t.field]; ok {
-			f.del(t.value, id)
+			for _, v := range t.values {
+				f.del(v, id)
+			}
 			if f.empty() {
 				delete(c.fields, t.field)
 			}
@@ -259,6 +277,10 @@ func (c *collIndex) size() int { return len(c.all) }
 // of them. Each method returns a fresh set, as the planner requires, so nothing
 // it returns is touched after the lock is released.
 //
+// Nor is a lookup that has to test values, for a wildcard or a range, held
+// under one lock: comparing takes as long as the values are long, and a client
+// chooses both them and the pattern. See match.
+//
 // A plan's lookups can therefore see the index at different moments, with
 // writes landing between them. Each lookup is consistent on its own, and a
 // search is no more a snapshot than Solr's eventually-committed index is.
@@ -269,10 +291,19 @@ func (c *collIndex) size() int { return len(c.all) }
 type postingsView struct {
 	ctx context.Context
 	c   *collIndex
+	// turn, if set, makes a plan that has run for long wait for its turn. It
+	// may block, so it is only consulted (in done) with no lock held.
+	turn *searchTurn
 }
 
-// done reports whether the plan is to be abandoned.
-func (p postingsView) done() bool { return p.ctx.Err() != nil }
+// done reports whether the plan is to be abandoned. The caller must not hold
+// the index's lock, since a long plan may be made to wait here.
+func (p postingsView) done() bool {
+	if p.turn != nil {
+		p.turn.wait(p.ctx)
+	}
+	return p.ctx.Err() != nil
+}
 
 func (p postingsView) All() search.DocIDs {
 	if p.done() {
@@ -326,50 +357,106 @@ func (p postingsView) ExactAny(value string) search.DocIDs {
 // Exists is the union of the field's values' documents: keeping a separate
 // per-field document set would cost a set for every field of every document.
 func (p postingsView) Exists(field string) search.DocIDs {
-	return p.Match(field, func(string) bool { return true })
-}
-
-func (p postingsView) Match(field string, pred func(string) bool) search.DocIDs {
 	out := search.DocIDs{}
-	collect := p.collector(pred, out)
+	if p.done() {
+		return out
+	}
 	p.c.mu.RLock()
 	defer p.c.mu.RUnlock()
 	if f, ok := p.c.fields[field]; ok {
-		f.each(collect)
+		f.each(func(_ string, ids *idSet) bool {
+			ids.addTo(out)
+			return true
+		})
 	}
 	return out
+}
+
+func (p postingsView) Match(field string, pred func(string) bool) search.DocIDs {
+	return p.match([]string{field}, pred)
 }
 
 func (p postingsView) MatchAny(pred func(string) bool) search.DocIDs {
-	out := search.DocIDs{}
-	collect := p.collector(pred, out)
-	p.c.mu.RLock()
-	defer p.c.mu.RUnlock()
-	for _, f := range p.c.fields {
-		if !f.each(collect) {
-			break
-		}
+	if p.done() {
+		return search.DocIDs{}
 	}
-	return out
+	p.c.mu.RLock()
+	fields := make([]string, 0, len(p.c.fields))
+	for field := range p.c.fields {
+		fields = append(fields, field)
+	}
+	p.c.mu.RUnlock()
+	return p.match(fields, pred)
 }
 
-// collector returns a function for fieldIndex.each that adds the documents of
-// the values satisfying pred to out, stopping once the plan is abandoned. It
-// checks that before the first value and every so many after, since a check
-// takes a lock and comparing one value usually costs less.
-func (p postingsView) collector(pred func(string) bool, out search.DocIDs) func(string, *idSet) bool {
-	const checkEvery = 256
-	n := 0
-	return func(value string, ids *idSet) bool {
-		if n%checkEvery == 0 && p.done() {
-			return false
+const (
+	// matchBatch is how many values match reads under one lock, give or take
+	// the last field's: enough that taking the lock costs nothing against
+	// comparing them, few enough to copy in well under a millisecond.
+	matchBatch = 4096
+	// matchCheckBytes is how much of the values match compares between checks
+	// that the plan is still wanted. A count of values would not do, since one
+	// may be as large as a request body.
+	matchCheckBytes = 64 << 10
+	// matchValueCost is what comparing even an empty value is taken to cost,
+	// in bytes.
+	matchValueCost = 64
+)
+
+// match returns the documents with a value satisfying pred in any of fields.
+//
+// pred runs with no lock held. The lock is taken to list a batch of values, and
+// again to look up the documents of those that matched, so a write to the
+// collection waits for neither pred nor the whole walk. A write landing between
+// the two is seen by the second, which finds the documents that hold the value
+// then.
+func (p postingsView) match(fields []string, pred func(string) bool) search.DocIDs {
+	out := search.DocIDs{}
+	type fieldValue struct{ field, value string }
+	var batch []fieldValue
+	unchecked := matchCheckBytes // so that it is checked before the first value
+	for len(fields) > 0 {
+		batch = batch[:0]
+		p.c.mu.RLock()
+		for len(fields) > 0 && len(batch) < matchBatch {
+			field := fields[0]
+			fields = fields[1:]
+			if f, ok := p.c.fields[field]; ok {
+				f.each(func(value string, _ *idSet) bool {
+					batch = append(batch, fieldValue{field, value})
+					return true
+				})
+			}
 		}
-		n++
-		if pred(value) {
-			ids.addTo(out)
+		p.c.mu.RUnlock()
+
+		hits := batch[:0]
+		for _, fv := range batch {
+			if unchecked >= matchCheckBytes {
+				unchecked = 0
+				if p.done() {
+					return out
+				}
+			}
+			unchecked += matchValueCost + len(fv.value)
+			if pred(fv.value) {
+				hits = append(hits, fv)
+			}
 		}
-		return true
+		if len(hits) == 0 {
+			continue
+		}
+		p.c.mu.RLock()
+		for _, fv := range hits {
+			if f, ok := p.c.fields[fv.field]; ok {
+				if ids := f.lookup(fv.value); ids != nil {
+					ids.addTo(out)
+				}
+			}
+		}
+		p.c.mu.RUnlock()
 	}
+	return out
 }
 
 // searchIndexes holds one index per (organization, collection), built on first
@@ -377,10 +464,13 @@ func (p postingsView) collector(pred func(string) bool, out search.DocIDs) func(
 type searchIndexes struct {
 	mu sync.RWMutex
 	m  map[string]*collIndex
+
+	// long bounds how many long queries are evaluated at once; see searchTurn.
+	long longSearches
 }
 
 func newSearchIndexes() *searchIndexes {
-	return &searchIndexes{m: map[string]*collIndex{}}
+	return &searchIndexes{m: map[string]*collIndex{}, long: newLongSearches()}
 }
 
 func indexKey(org, coll string) string { return org + "\x00" + coll }
@@ -516,9 +606,23 @@ func (s *searchIndexes) observe(ev store.Event) {
 	if idx.deferToBuild(ev) {
 		return
 	}
+	// Flattening a large document takes far longer than filing it, so it is
+	// done before the lock that searches and other writes wait for. Two writes
+	// of one key can't be filed out of order for it: the store reports them
+	// one at a time (store.writeOrder), on every backend, and an index is built
+	// only once, so nothing else files a document from here on.
+	var fields map[string][]string
+	ok = false
+	if !ev.Deleted {
+		fields, ok = idx.flatten(ev.Value)
+	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	idx.apply(ev)
+	if !ok {
+		idx.remove(ev.Key)
+		return
+	}
+	idx.put(ev.Key, fields)
 }
 
 // dropOrg discards every index belonging to an organization, so a name that is
