@@ -92,7 +92,7 @@ func TestSearchIndexBuildDoesNotBlockWrites(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			view := postingsView{t.Context(), ci}
+			view := postingsView{ctx: t.Context(), c: ci}
 			want := []string{"created", "node000", fmt.Sprintf("node%03d", nodes-1)}
 			if got := slices.Sorted(maps.Keys(view.Exact("chef_environment", "new"))); !slices.Equal(got, want) {
 				t.Errorf("environment new holds %v, want %v", got, want)

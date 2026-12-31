@@ -48,7 +48,7 @@ func TestSearchIndexTracksWrites(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		set, ok := planForTest(q, postingsView{context.Background(), ci})
+		set, ok := planForTest(q, postingsView{ctx: context.Background(), c: ci})
 		if !ok {
 			t.Fatalf("query %q not plannable", query)
 		}
@@ -183,7 +183,7 @@ func TestSearchIndexFieldValueTransitions(t *testing.T) {
 			t.Fatalf("%s = %v, want %v", what, ids, want)
 		}
 	}
-	p := postingsView{context.Background(), ci}
+	p := postingsView{ctx: context.Background(), c: ci}
 	isB := func(v string) bool { return v == "b" }
 
 	ci.putRaw("1", []byte(`{"f":"a"}`))

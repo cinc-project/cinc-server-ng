@@ -52,7 +52,7 @@ type globSeg struct {
 
 // maxTriedSegment is the longest segment holding a '?' that find places by
 // trying it at each offset.
-const maxTriedSegment = 64
+const maxTriedSegment = 8
 
 // bitGlob finds a segment in one pass over a value (the Shift-And algorithm).
 // Bit i of the running state says that the segment's first i+1 runes end at the

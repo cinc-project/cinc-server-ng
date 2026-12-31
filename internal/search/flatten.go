@@ -6,6 +6,7 @@ package search
 
 import (
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -46,57 +47,116 @@ func Flatten(doc map[string]any) map[string][]string {
 // flatten indexes doc under full paths and own keys (paths) or under own keys
 // alone. With paths it gives up, reporting false, once the path keys it built
 // pass maxFlattenBytes.
+//
+// The values under one key are collected first and filed together, and a value
+// is kept once however often it repeats. Filing them one at a time would hash
+// the key for each, so a client could make a node with one very long key over
+// one very long array cost the product of the two.
 func flatten(doc map[string]any, paths bool) (map[string][]string, bool) {
 	fields := map[string][]string{}
 	budget := maxFlattenBytes
-	add := func(path, key, val string) {
-		val = strings.ToLower(val)
-		fields[key] = append(fields[key], val)
-		if path != key {
-			fields[path] = append(fields[path], val)
+	// again holds the names filed more than once, whose values may repeat
+	// between one place and another.
+	var again map[string]struct{}
+	file := func(name string, vals []string) {
+		if have := fields[name]; have != nil {
+			vals = append(have, vals...)
+			if again == nil {
+				again = map[string]struct{}{}
+			}
+			again[name] = struct{}{}
 		}
+		fields[name] = vals
 	}
-	// walk indexes v, found under key at path; both are already lowercased. The
-	// document itself is at depth 0, where there is no key to index under.
-	var walk func(path, key string, depth int, v any) bool
-	walk = func(path, key string, depth int, v any) bool {
-		switch t := v.(type) {
-		case map[string]any:
-			for k, vv := range t {
-				k = strings.ToLower(k)
-				childPath := k
-				if depth > 0 {
-					add(path, key, k)
-					if paths {
-						// Charge the key before building it, so an
-						// over-budget key is never allocated.
-						budget -= len(path) + 1 + len(k) + flattenEntryCost
-						if budget < 0 {
-							return false
-						}
-						childPath = path + "_" + k
-					}
-				}
-				if !walk(childPath, k, depth+1, vv) {
+	// walk indexes the members of m, found at path (lowercased); the document
+	// itself is at the top, where a member's path is its key.
+	var walk func(path string, top bool, m map[string]any) bool
+	// collect adds to vals what v contributes to the key it is found under,
+	// indexing any objects within it as it goes.
+	var collect func(vals []string, path string, v any) ([]string, bool)
+	walk = func(path string, top bool, m map[string]any) bool {
+		for k, v := range m {
+			k = strings.ToLower(k)
+			childPath := k
+			if !top && paths {
+				// Charge the key before building it, so an
+				// over-budget key is never allocated.
+				budget -= len(path) + 1 + len(k) + flattenEntryCost
+				if budget < 0 {
 					return false
 				}
+				childPath = path + "_" + k
 			}
-		case []any:
-			for _, vv := range t {
-				if !walk(path, key, depth, vv) {
-					return false
-				}
+			vals, ok := collect(nil, childPath, v)
+			if !ok {
+				return false
 			}
-		default:
-			if depth > 0 {
-				// A null is indexed as "", which scalarString gives it.
-				add(path, key, scalarString(t))
+			if len(vals) == 0 {
+				continue
+			}
+			vals = distinct(vals)
+			file(k, vals)
+			if childPath != k {
+				file(childPath, vals)
 			}
 		}
 		return true
 	}
-	ok := walk("", "", 0, doc)
-	return fields, ok
+	collect = func(vals []string, path string, v any) ([]string, bool) {
+		switch t := v.(type) {
+		case map[string]any:
+			for k := range t {
+				vals = append(vals, strings.ToLower(k))
+			}
+			return vals, walk(path, false, t)
+		case []any:
+			for _, vv := range t {
+				var ok bool
+				if vals, ok = collect(vals, path, vv); !ok {
+					return nil, false
+				}
+			}
+			return vals, true
+		default:
+			// A null is indexed as "", which scalarString gives it.
+			return append(vals, strings.ToLower(scalarString(t))), true
+		}
+	}
+	if !walk("", true, doc) {
+		return fields, false
+	}
+	for name := range again {
+		fields[name] = distinct(fields[name])
+	}
+	return fields, true
+}
+
+// distinct returns vals without repeats, in a slice with no room to spare: an
+// index keeps it for as long as the document exists, and callers may append to
+// it without disturbing another key that shares it. vals itself is left as it
+// is, for the same reason.
+func distinct(vals []string) []string {
+	if len(vals) < 2 || slices.IsSortedFunc(vals, ascending) {
+		if cap(vals) > len(vals) {
+			return slices.Clip(slices.Clone(vals))
+		}
+		return vals
+	}
+	sorted := slices.Clone(vals)
+	slices.Sort(sorted)
+	if n := len(slices.Compact(sorted)); n < len(sorted) {
+		sorted = slices.Clone(sorted[:n]) // rather than keep room for the repeats
+	}
+	// A clone may still have some, by how memory is allocated.
+	return slices.Clip(sorted)
+}
+
+// ascending orders strings strictly: a repeat counts as out of order.
+func ascending(a, b string) int {
+	if a == b {
+		return -1
+	}
+	return strings.Compare(a, b)
 }
 
 // scalarString renders a JSON scalar as its searchable string form. A number

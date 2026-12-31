@@ -92,11 +92,17 @@ func IsMatchAll(q Query) bool {
 	return ok
 }
 
-type andQ struct{ l, r Query }
+type andQ struct {
+	l, r Query
+	sets int // see setsNeeded
+}
 
 func (q andQ) Matches(f map[string][]string) bool { return q.l.Matches(f) && q.r.Matches(f) }
 
-type orQ struct{ l, r Query }
+type orQ struct {
+	l, r Query
+	sets int // see setsNeeded
+}
 
 func (q orQ) Matches(f map[string][]string) bool { return q.l.Matches(f) || q.r.Matches(f) }
 
@@ -470,7 +476,7 @@ func (p *parser) parseOr() (Query, error) {
 		if err != nil {
 			return nil, err
 		}
-		left = orQ{left, right}
+		left = orQ{left, right, pairSets(left, right)}
 	}
 	return left, nil
 }
@@ -488,13 +494,13 @@ func (p *parser) parseAnd() (Query, error) {
 			if err != nil {
 				return nil, err
 			}
-			left = andQ{left, right}
+			left = andQ{left, right, pairSets(left, right)}
 		case tWord, tPhrase, tLParen, tNot: // implicit AND
 			right, err := p.parseUnary()
 			if err != nil {
 				return nil, err
 			}
-			left = andQ{left, right}
+			left = andQ{left, right, pairSets(left, right)}
 		default:
 			return left, nil
 		}

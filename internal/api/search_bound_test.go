@@ -91,7 +91,7 @@ func TestPostingsViewLocksPerLookup(t *testing.T) {
 		}
 	}()
 	for range 200 {
-		if _, ok := planForTest(q, postingsView{context.Background(), ci}); !ok {
+		if _, ok := planForTest(q, postingsView{ctx: context.Background(), c: ci}); !ok {
 			t.Fatal("query not plannable")
 		}
 	}
