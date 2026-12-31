@@ -5,6 +5,10 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # These merge without review once the tests pass (see ci.yml), so leave time
+    # for a malicious release to be found. Security updates do not wait.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     commit-message:
       prefix: "deps"
