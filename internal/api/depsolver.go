@@ -149,16 +149,29 @@ candidates:
 	return false, conflict, nil
 }
 
+// maxDeadEndLinks bounds the links describe prints, over all its chains. Each
+// of a cookbook's constraints has a chain back to the run list, so a deep and
+// wide set of dependencies would otherwise make a message of gigabytes, on no
+// clock, for a run list of one item. A real run list's comes nowhere near it.
+const maxDeadEndLinks = 1000
+
 // describe records how name came to be constrained, as dep_selector prints it:
-// "(foo = 1.2.3) -> (bar > 2.0.0)" for each constraint.
+// "(foo = 1.2.3) -> (bar > 2.0.0)" for each constraint. Once the chains hold
+// maxDeadEndLinks links between them, the rest are left out.
 func (s *depSolver) describe(name string) *depDeadEnd {
 	end := &depDeadEnd{name: name}
+	left := maxDeadEndLinks
 	for _, req := range s.reqs[name] {
-		path := constraintString(name, req.constraint)
-		for from := req.from; from != ""; from = s.reqs[from][0].from {
-			path = "(" + from + " = " + s.chosen[from] + ") -> " + path
+		links := []string{constraintString(name, req.constraint)}
+		for from := req.from; from != "" && len(links) <= left; from = s.reqs[from][0].from {
+			links = append(links, "("+from+" = "+s.chosen[from]+")")
 		}
-		end.paths = append(end.paths, path)
+		if len(links) > left {
+			break
+		}
+		left -= len(links)
+		slices.Reverse(links)
+		end.paths = append(end.paths, strings.Join(links, " -> "))
 	}
 	return end
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -65,6 +66,21 @@ func HashPassword(password string) ([]byte, error) {
 	enc := base64.RawStdEncoding
 	return []byte(passwordScheme + "$" + strconv.Itoa(iter) + "$" +
 		enc.EncodeToString(salt) + "$" + enc.EncodeToString(key)), nil
+}
+
+// hashPassword is HashPassword once one of the server's hashing slots is free,
+// waiting for one as long as ctx lasts. A hash is slow by design and any user
+// may ask for one by updating its own record, so without a bound a burst of
+// updates would take every CPU, as key generation would (see newKey, whose
+// rules hold here too).
+func (a *API) hashPassword(ctx context.Context, password string) ([]byte, error) {
+	select {
+	case a.hashSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-a.hashSlots }()
+	return HashPassword(password)
 }
 
 type passwordHash struct {

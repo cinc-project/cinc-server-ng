@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"time"
@@ -296,6 +297,16 @@ func keyObject(name, publicKey string) map[string]any {
 	}
 }
 
+// maxActorKeys is how many keys the keys API lets one actor hold. A request is
+// checked against each key of the actor it names before anything shows that it
+// is genuine, so an actor with thousands would let anyone at all spend the
+// server's CPU with junk signed in its name. erchef has no limit, but tries
+// them all in the same way; no client comes near this one. An actor that
+// already holds more keeps them, and they all still work.
+const maxActorKeys = 100
+
+var tooManyKeysMessage = fmt.Sprintf("An actor may hold at most %d keys. Delete one that is no longer used first.", maxActorKeys)
+
 func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		org := scope(w, r)
@@ -354,6 +365,9 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 		defer a.actors.Lock(org.Name(), segment, name)()
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
+		if !a.signerCurrent(w, r) {
+			return
+		}
 		if actor, ok = loadActor(w, org, segment, name); !ok {
 			return
 		}
@@ -362,6 +376,14 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 		if hasPub && a.refuseSameNameKey(w, segment, name, pub) {
+			return
+		}
+
+		if held, err := org.Keys(keysColl(segment, name)); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		} else if len(held) >= maxActorKeys {
+			writeError(w, http.StatusForbidden, tooManyKeysMessage)
 			return
 		}
 
@@ -453,6 +475,9 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 		defer a.actors.Lock(org.Name(), segment, name)()
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
+		if !a.signerCurrent(w, r) {
+			return
+		}
 		actor, ok := loadActor(w, org, segment, name)
 		if !ok {
 			return

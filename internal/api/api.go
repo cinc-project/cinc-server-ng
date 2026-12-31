@@ -85,6 +85,13 @@ type API struct {
 	// keygenSlots bounds how many key pairs are generated at once, server
 	// wide; see newKey.
 	keygenSlots chan struct{}
+	// hashSlots bounds how many passwords are hashed at once for updates and
+	// creates; see hashPassword.
+	hashSlots chan struct{}
+	// versionWrites orders, by name, the writes of a cookbook's versions, and
+	// of a cookbook artifact's: whether a write is the first (which creates the
+	// cookbook, ACL and all) or a delete the last must hold until it is done.
+	versionWrites actorLock
 	// afterAuthorize, when set, runs once a request has passed authorization
 	// and before its handler: a test seam for what changes in between.
 	afterAuthorize func(*http.Request)
@@ -154,6 +161,7 @@ func New(st *store.Store, opts ...Option) *API {
 
 		generateKey: auth.GenerateKey,
 		keygenSlots: make(chan struct{}, keygenConcurrency()),
+		hashSlots:   make(chan struct{}, keygenConcurrency()),
 	}
 	for _, opt := range opts {
 		opt(a)
@@ -209,7 +217,7 @@ func (a *API) Handler() http.Handler {
 	if a.enforceACL {
 		h = a.authzMiddleware(h)
 	}
-	h = a.withCauseLogging(WithoutTrailingSlash(WithAPIVersion(h)))
+	h = bufferWrites(a.withCauseLogging(WithoutTrailingSlash(WithAPIVersion(h))))
 	if a.externalURL != "" {
 		h = withExternalURL(a.externalURL, h)
 	}

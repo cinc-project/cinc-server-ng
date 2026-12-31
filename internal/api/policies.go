@@ -215,6 +215,9 @@ func (a *API) createPolicyRevision(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if !a.stillPermitted(w, r, org, "policies", name, isNew) {
+		return
+	}
 	if err := org.Create(policyRevColl(name), revID, raw); errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "Policy revision already exists")
 		return
@@ -436,6 +439,16 @@ func (a *API) putGroupPolicy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	groupName := r.PathValue("group")
+	g, ok, err := loadGroup(org, groupName)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !a.stillPermitted(w, r, org, policyGroupsColl, groupName, !ok) ||
+		!a.stillPermitted(w, r, org, "policies", policy, newPolicy) {
+		return
+	}
 	// A revision is immutable once stored. Pushing a revision_id that already
 	// exists (promoting it to another group) links the group to the stored
 	// revision and ignores the body's copy, as erchef's
@@ -451,12 +464,6 @@ func (a *API) putGroupPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	groupName := r.PathValue("group")
-	g, ok, err := loadGroup(org, groupName)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 	if !ok {
 		g = policyGroup{Policies: map[string]groupPolicy{}}
 	}

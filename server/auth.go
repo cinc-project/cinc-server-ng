@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -83,16 +84,17 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// the webui key and run as that user. This mirrors Chef Infra Server's
 		// webui-key mechanism, which a console uses to honor each user's ACLs.
 		if strings.EqualFold(r.Header.Get("X-Ops-Request-Source"), "web") {
-			candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
-			if err != nil {
-				s.serverError(w, r, err)
-				return
-			}
 			// As on the signed path below, the body is read and a signature
 			// checked whether or not a user answers to the name: see
 			// authFailed for why.
 			body, ok := readSignedBody(w, r)
 			if !ok {
+				return
+			}
+			// Only once the body is in, as below.
+			candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
+			if err != nil {
+				s.serverError(w, r, err)
 				return
 			}
 			prepared, err := auth.Prepare(r.Method, wirePath(r.URL), body, parsed, r.Header.Get("X-Ops-Server-API-Version"))
@@ -138,25 +140,33 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				actor.KeyName = candidates[0].keyName(matched)
 			}
 			s.api.RecordSigning("", actor, parsed.Version)
-			r = r.WithContext(api.WithActor(r.Context(), actor))
+			path, pub := r.URL.EscapedPath(), webuiPubs[matched]
+			r = r.WithContext(api.WithSignerCheck(api.WithActor(r.Context(), actor), func() (bool, error) {
+				return s.webUIRequestCurrent(path, actor, pub)
+			}))
 			next.ServeHTTP(w, r)
 			return
 		}
 
+		// The body is read, and a signature checked, whether or not anyone
+		// answers to the name: see authFailed for why.
+		body, ok := readSignedBody(w, r)
+		if !ok {
+			return
+		}
 		// Every actor answering to the name, with every key it may sign with
 		// (its unexpired keys, as the keys API lists them). The actor is the
 		// one whose key verifies the signature, as in erchef's
 		// verify_request_signature: a user and a client may share a name, and
 		// the key, not the name, says which of them signed.
+		//
+		// They are read only once the body is in. The client decides how long
+		// that takes, up to Options.BodyTimeout, and a request held back must
+		// not still count as signed by a key revoked, an actor deleted or a
+		// superuser demoted meanwhile: it could give its sender a new key.
 		candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
 		if err != nil {
 			s.serverError(w, r, err)
-			return
-		}
-		// The body is read, and a signature checked, whether or not anyone
-		// answers to the name: see authFailed for why.
-		body, ok := readSignedBody(w, r)
-		if !ok {
 			return
 		}
 		// The signing string, body hash included, is built once for the
@@ -176,17 +186,17 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		var actor api.Actor
-		verified := false
+		var signedWith *rsa.PublicKey
 		for _, c := range candidates {
 			// Chef Infra Server tries each of the requestor's unexpired keys
 			// in turn; Match tries each distinct one.
 			if i := s.match(prepared, c.pubs); i >= 0 {
-				actor, verified = c.actor, true
+				actor, signedWith = c.actor, c.pubs[i]
 				actor.KeyName = c.keyName(i)
 				break
 			}
 		}
-		if !verified {
+		if signedWith == nil {
 			s.authFailed(w, r, parsed.UserID, "signature did not verify against any of the actor's keys")
 			return
 		}
@@ -195,9 +205,46 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		// Carry the verified actor for the authorization layer (a no-op unless
 		// EnforceACL is set).
-		r = r.WithContext(api.WithActor(r.Context(), actor))
+		path := r.URL.EscapedPath()
+		r = r.WithContext(api.WithSignerCheck(api.WithActor(r.Context(), actor), func() (bool, error) {
+			c, err := s.currentActor(path, actor)
+			return c != nil && holds(c.pubs, signedWith), err
+		}))
 		next.ServeHTTP(w, r)
 	})
+}
+
+// currentActor reads actor again, the user or client it is, with the keys it
+// may sign with now. It returns nil if the actor can no longer sign, or is no
+// longer the superuser it was.
+func (s *Server) currentActor(path string, actor api.Actor) (*authCandidate, error) {
+	candidates, err := s.resolveAuth(path, actor.Name)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range candidates {
+		if c.actor.IsClient == actor.IsClient && (c.actor.IsGlobalAdmin || !actor.IsGlobalAdmin) {
+			return &c, nil
+		}
+	}
+	return nil, nil
+}
+
+// webUIRequestCurrent reports whether a web-UI request run as actor and signed
+// with pub would still be accepted.
+func (s *Server) webUIRequestCurrent(path string, actor api.Actor, pub *rsa.PublicKey) (bool, error) {
+	c, err := s.currentActor(path, actor)
+	if err != nil || c == nil {
+		return false, err
+	}
+	pubs, _, err := s.webuiKeys(*c)
+	return holds(pubs, pub), err
+}
+
+// holds reports whether pub is one of pubs, by value: a key replaced under the
+// same name is another key.
+func holds(pubs []*rsa.PublicKey, pub *rsa.PublicKey) bool {
+	return slices.ContainsFunc(pubs, func(p *rsa.PublicKey) bool { return p.Equal(pub) })
 }
 
 // refuseSignVersion answers a request signed with a version of the protocol
@@ -437,7 +484,7 @@ func (e skewError) Error() string { return e.msg }
 func (s *Server) authFailed(w http.ResponseWriter, r *http.Request, name, reason string) {
 	s.opts.Logger.Info("authentication failed",
 		"actor", clipForLog(name), "method", clipForLog(r.Method), "path", clipForLog(r.URL.Path), "reason", reason)
-	unauthorized(w, "Failed to authenticate as '"+name+"'. Ensure that your node_name and client key are correct.")
+	unauthorized(w, api.AuthenticationFailedMessage(name))
 }
 
 // maxLoggedValue is how many bytes of a value the caller chose go in the log.

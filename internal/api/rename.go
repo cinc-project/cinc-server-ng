@@ -289,9 +289,24 @@ func (a *API) renameRefs(org *store.Org, kind, oldName string) (refCandidates, e
 // by that actor's authority, and not by whoever is later created under its
 // old name.
 func renameInviter(org *store.Org, client bool, oldName, newName string) error {
+	return editInvitationsFrom(org, client, oldName, func(inv map[string]any) { inv["inviter"] = newName })
+}
+
+// voidInvitationsFrom marks org's pending invitations issued by a deleted actor
+// so that they can never be accepted. They name it by bare name, and the next
+// actor given the name must not lend them its authority. They are kept, not
+// deleted, so that the invited user gets erchef's answer for an invitation
+// whose issuer is gone (see respondInvite).
+func voidInvitationsFrom(org *store.Org, client bool, name string) error {
+	return editInvitationsFrom(org, client, name, func(inv map[string]any) { inv["inviter_deleted"] = true })
+}
+
+// editInvitationsFrom applies edit to each of org's pending invitations that
+// the named actor issued.
+func editInvitationsFrom(org *store.Org, client bool, name string, edit func(inv map[string]any)) error {
 	changed := map[string][]byte{}
 	if err := org.Range(assocReqColl, func(key string, raw []byte) bool {
-		if !mayName(raw, oldName) {
+		if !mayName(raw, name) {
 			return true
 		}
 		var inv map[string]any
@@ -299,8 +314,8 @@ func renameInviter(org *store.Org, client bool, oldName, newName string) error {
 			return true
 		}
 		isClient, _ := inv["inviter_client"].(bool)
-		if inv["inviter"] == oldName && isClient == client {
-			inv["inviter"] = newName
+		if inv["inviter"] == name && isClient == client && inv["inviter_deleted"] != true {
+			edit(inv)
 			changed[key] = mustEncode(inv)
 		}
 		return true

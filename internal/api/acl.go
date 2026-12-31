@@ -210,6 +210,32 @@ func (a *API) isNewObject(org *store.Org, typ, name string) (bool, error) {
 	return !ok, err
 }
 
+// stillPermitted reports whether the request's actor may make the write its
+// handler is about to, answering 403 if not. A write that creates its object
+// takes create on the container and one that changes it update on the object
+// (authzCheck.createIn), and authorization decided which before the handler
+// ran: another request may have created or deleted the object since. isNew is
+// the handler's own answer, read under the lock that orders these writes.
+func (a *API) stillPermitted(w http.ResponseWriter, r *http.Request, org *store.Org, typ, name string, isNew bool) bool {
+	actor, ok := actorFromContext(r.Context())
+	if !a.enforceACL || !ok || actor.IsGlobalAdmin {
+		return true
+	}
+	perm := "update"
+	if isNew {
+		typ, name, perm = "containers", typ, "create"
+	}
+	allowed, err := a.actorAllowed(org, actor, typ, name, perm)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	if !allowed {
+		writeError(w, http.StatusForbidden, "missing "+perm+" permission")
+	}
+	return allowed
+}
+
 // grantCreatorIfNew is grantCreator for an object isNewObject found new.
 func (a *API) grantCreatorIfNew(r *http.Request, org *store.Org, typ, name string, isNew bool) error {
 	if !isNew {

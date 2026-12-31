@@ -83,6 +83,15 @@ func (a *API) createInvite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Field 'user' missing")
 		return
 	}
+	// Shared, from finding the user (and the inviter, still able to sign)
+	// through storing the invitation, so that a concurrent delete of either,
+	// which deals with its invitations, cannot run in between and leave this
+	// one for the next user of the name (see groupmembers.go).
+	unlock := a.membership.RLock(org.Name())
+	defer unlock()
+	if !a.signerCurrent(w, r) {
+		return
+	}
 	if _, ok, err := a.global(r).Get("users", user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -279,6 +288,8 @@ func (a *API) respondInvite(w http.ResponseWriter, r *http.Request) {
 		var inv struct {
 			Inviter       string `json:"inviter"`
 			InviterClient bool   `json:"inviter_client"`
+			// Set when the inviter is deleted (voidInvitationsFrom).
+			InviterDeleted bool `json:"inviter_deleted"`
 		}
 		if raw, ok, err := org.Get(assocReqColl, id); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -294,7 +305,7 @@ func (a *API) respondInvite(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if !authorized {
+		if !authorized || inv.InviterDeleted {
 			refuse(http.StatusForbidden, "This invitation is no longer valid. Please notify an administrator and request to be re-invited to the organization.")
 			return
 		}

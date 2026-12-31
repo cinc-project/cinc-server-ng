@@ -43,6 +43,8 @@ type openWrite struct {
 	Reason string
 }
 
+const partialSearchReason = "partial search: a read that uses POST to carry the projection in a body"
+
 // openWrites are the mutating routes that are deliberately not ACL-checked.
 // Each is open because something else governs it; none is open merely because
 // nobody got to it.
@@ -52,7 +54,7 @@ var openWrites = []openWrite{
 	{http.MethodPut, "/organizations/{org}/file_store/",
 		"cookbook file transfer, authorized by the pre-signed URL rather than a signed request"},
 	{http.MethodPost, "/organizations/{org}/search/",
-		"partial search: a read that uses POST to carry the projection in a body"},
+		partialSearchReason},
 	{http.MethodPut, "/users/{user}/association_requests/",
 		"an invitation response, which the handler restricts to the invited user"},
 }
