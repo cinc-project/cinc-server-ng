@@ -210,32 +210,6 @@ func (a *API) isNewObject(org *store.Org, typ, name string) (bool, error) {
 	return !ok, err
 }
 
-// stillPermitted reports whether the request's actor may make the write its
-// handler is about to, answering 403 if not. A write that creates its object
-// takes create on the container and one that changes it update on the object
-// (authzCheck.createIn), and authorization decided which before the handler
-// ran: another request may have created or deleted the object since. isNew is
-// the handler's own answer, read under the lock that orders these writes.
-func (a *API) stillPermitted(w http.ResponseWriter, r *http.Request, org *store.Org, typ, name string, isNew bool) bool {
-	actor, ok := actorFromContext(r.Context())
-	if !a.enforceACL || !ok || actor.IsGlobalAdmin {
-		return true
-	}
-	perm := "update"
-	if isNew {
-		typ, name, perm = "containers", typ, "create"
-	}
-	allowed, err := a.actorAllowed(org, actor, typ, name, perm)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return false
-	}
-	if !allowed {
-		writeError(w, http.StatusForbidden, "missing "+perm+" permission")
-	}
-	return allowed
-}
-
 // grantCreatorIfNew is grantCreator for an object isNewObject found new.
 func (a *API) grantCreatorIfNew(r *http.Request, org *store.Org, typ, name string, isNew bool) error {
 	if !isNew {
@@ -247,6 +221,7 @@ func (a *API) grantCreatorIfNew(r *http.Request, org *store.Org, typ, name strin
 // grantCreator records the creating actor as the owner of a newly created object.
 // It is a no-op unless ACL enforcement is on and a verified actor is present, so
 // the permissive default writes no per-object ACLs and behaves exactly as before.
+// It takes the membership lock.
 func (a *API) grantCreator(r *http.Request, org *store.Org, typ, name string) error {
 	if !a.enforceACL {
 		return nil
@@ -255,7 +230,30 @@ func (a *API) grantCreator(r *http.Request, org *store.Org, typ, name string) er
 	if !ok {
 		return nil
 	}
+	// A delete of the creator takes its name out of every ACL. Ordered against
+	// it, this cannot put the name back for the next actor given it. Without
+	// its own ACL the object has its container's (fallbackACL).
+	unlock := a.membership.RLock(org.Name())
+	defer unlock()
+	if gone, err := a.creatorGone(r, org, actor); err != nil || gone {
+		return err
+	}
 	return writeCreatorACL(org, typ, name, actor)
+}
+
+// creatorGone reports whether the actor that made the request has been deleted.
+// The caller holds the membership lock. Without a signer check nothing was
+// authenticated, and the actor is whoever the caller of the API says.
+func (a *API) creatorGone(r *http.Request, org *store.Org, actor Actor) (bool, error) {
+	if _, ok := signerCheck(r); !ok {
+		return false, nil
+	}
+	space, coll := a.global(r), "users"
+	if actor.IsClient {
+		space, coll = org, "clients"
+	}
+	_, ok, err := space.View(coll, actor.Name)
+	return !ok, err
 }
 
 // grantContainerCreator stores a new container's ACL: full control for its
@@ -274,8 +272,16 @@ func (a *API) grantContainerCreator(r *http.Request, org *store.Org, name string
 	if actor.IsClient {
 		kind = "clients"
 	}
+	unlock := a.membership.RLock(org.Name()) // as in grantCreator
+	defer unlock()
+	gone, err := a.creatorGone(r, org, actor)
+	if err != nil {
+		return err
+	}
 	acl := policyACL()
-	grantAll(acl, kind, actor.Name)
+	if !gone {
+		grantAll(acl, kind, actor.Name)
+	}
 	return org.Put("acls", aclKey("containers", name), mustEncode(acl))
 }
 
@@ -530,6 +536,9 @@ func (a *API) updateACLPermDoc(w http.ResponseWriter, r *http.Request, scope, me
 	// takes its name out of every ACL. Both hold this lock.
 	unlock := a.membership.Lock(scope.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	if !aclObjectFound(w, scope, typ, name) {
 		return
 	}

@@ -160,6 +160,9 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	unlock := a.membership.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	// Rows left by an earlier group of this name go, but only once the name
 	// is known to be free: a conflicting create must not strip an existing
 	// group of the members its rows hold.
@@ -182,9 +185,12 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := a.grantCreator(r, org, "groups", name); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	// Not grantCreator, which takes the lock held here.
+	if actor, ok := actorFromContext(r.Context()); ok && a.enforceACL {
+		if err := writeCreatorACL(org, "groups", name, actor); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{
 		"uri": objectURL(r, org.Name(), "groups", name),
@@ -258,6 +264,9 @@ func (a *API) putGroup(w http.ResponseWriter, r *http.Request) {
 	// so they miss a delete that ran while this request waited on it.
 	unlock := a.membership.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	if _, ok, err := org.View("groups", name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -357,6 +366,9 @@ func (a *API) deleteGroup(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	unlock := a.membership.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	if _, ok, err := org.Get("groups", name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

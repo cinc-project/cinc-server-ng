@@ -97,6 +97,9 @@ func (a *API) associateUser(w http.ResponseWriter, r *http.Request) {
 	// behind (see groupmembers.go).
 	unlock := a.membership.RLock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	// The user must exist globally before it can be associated.
 	if _, ok, err := a.global(r).Get("users", username); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -188,6 +191,9 @@ func (a *API) disassociateUser(w http.ResponseWriter, r *http.Request) {
 	// A revocation (see groupmembers.go).
 	unlock := a.membership.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	if _, ok, err := org.Get(assocColl, user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

@@ -365,7 +365,7 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 		defer a.actors.Lock(org.Name(), segment, name)()
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
-		if !a.signerCurrent(w, r) {
+		if !a.stillAllowed(w, r) {
 			return
 		}
 		if actor, ok = loadActor(w, org, segment, name); !ok {
@@ -475,7 +475,7 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 		defer a.actors.Lock(org.Name(), segment, name)()
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
-		if !a.signerCurrent(w, r) {
+		if !a.stillAllowed(w, r) {
 			return
 		}
 		actor, ok := loadActor(w, org, segment, name)
@@ -663,6 +663,9 @@ func (a *API) deleteKey(segment string, scope scopeFunc) http.HandlerFunc {
 		defer a.actors.Lock(org.Name(), segment, name)()
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
+		if !a.stillAllowed(w, r) {
+			return
+		}
 		actor, ok := loadActor(w, org, segment, name)
 		if !ok {
 			return

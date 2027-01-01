@@ -14,7 +14,7 @@ import (
 // is read first here, because authorization depends on it and may pass it on
 // to the handler, so the check is made once it turns out to be missing.
 func refuseMalformedUpdate(w http.ResponseWriter, r *http.Request, coll, name string) bool {
-	if r.Method != http.MethodPut {
+	if r.Method != http.MethodPut || r.Body == nil { // nil: already judged (stillAllowed)
 		return false
 	}
 	msg := malformedUpdate(r, coll, name)

@@ -197,7 +197,7 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 		// row behind (see groupmembers.go).
 		unlock := a.membership.RLock(org.Name())
 		defer unlock()
-		if !a.signerCurrent(w, r) {
+		if !a.stillAllowed(w, r) {
 			return
 		}
 		release, taken, err := a.claimEmail(email, name)
@@ -695,7 +695,7 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 		// with it, so it is read under the actor's lock: a key deleted or a
 		// superuser flag cleared meanwhile must not come back.
 		defer a.actors.Lock(org.Name(), segment, name)()
-		if !a.signerCurrent(w, r) {
+		if !a.stillAllowed(w, r) {
 			return
 		}
 		// A user update is validated like erchef's, then merged into the stored
@@ -1023,6 +1023,9 @@ func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {
 		// in between (see groupmembers.go).
 		unlock := a.membership.Lock(org.Name())
 		defer unlock()
+		if !a.stillAllowed(w, r) {
+			return
+		}
 		if _, ok, err := org.Get(segment, name); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
