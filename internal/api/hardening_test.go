@@ -190,6 +190,25 @@ func TestGroupUpdateDoesNotLookUpEachName(t *testing.T) {
 	}
 }
 
+// Each repeat would be one more group to look through in every check made for
+// the member.
+func TestGroupUpdateKeepsAMemberOnce(t *testing.T) {
+	a, _, org := hardeningOrg(t)
+	mustPut(t, org, "clients", "web1", `{"name":"web1"}`)
+	mustPut(t, org, "clients", "web2", `{"name":"web2"}`)
+	body := `{"groupname":"admins","actors":{"users":[],"clients":["web2","web1","web2","web2"],"groups":["users","users"]}}`
+	if code, resp := authzReq(t, a.Handler(), root, "PUT", "/organizations/acme/groups/admins", body); code != 200 {
+		t.Fatalf("PUT group = %d %s", code, resp)
+	}
+	raw, _, err := org.Get("groups", "admins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"clients":["web2","web1"],"groups":["users"]`; !strings.Contains(string(raw), want) {
+		t.Errorf("stored %s, want it to hold %s", raw, want)
+	}
+}
+
 func TestKeysPerActorAreLimited(t *testing.T) {
 	a, _, org := hardeningOrg(t)
 	key, err := auth.GenerateKey()
@@ -278,14 +297,14 @@ func TestDepsolverDeadEndMessageIsBounded(t *testing.T) {
 		c, d := fmt.Sprintf("c%03d", i), fmt.Sprintf("d%03d", i)
 		versions[c], versions[d] = []string{"1.0.0"}, []string{"1.0.0"}
 		if i+1 < n {
-			deps[c] = []cookbookDep{{fmt.Sprintf("c%03d", i+1), ""}}
-			deps[d] = []cookbookDep{{"x", ""}}
+			deps[c] = []cookbookDep{{fmt.Sprintf("c%03d", i+1), constraint{}}}
+			deps[d] = []cookbookDep{{"x", constraint{}}}
 			continue
 		}
 		for j := range n {
-			deps[c] = append(deps[c], cookbookDep{fmt.Sprintf("d%03d", j), ""})
+			deps[c] = append(deps[c], cookbookDep{fmt.Sprintf("d%03d", j), constraint{}})
 		}
-		deps[d] = []cookbookDep{{"x", "> 5.0.0"}}
+		deps[d] = []cookbookDep{{"x", parseConstraint("> 5.0.0")}}
 	}
 	s := &depSolver{ctx: t.Context(), deadline: time.Now().Add(time.Minute), versions: versions,
 		deps: func(name, _ string) ([]cookbookDep, error) { return deps[name], nil }}

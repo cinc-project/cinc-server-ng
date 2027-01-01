@@ -10,8 +10,8 @@ import (
 )
 
 // A client that sends a write and never reads the answer must not hold the
-// locks its handler took: with no limit on how long a response may take, it
-// would hold up every other write in the org for as long as it liked.
+// locks its handler took: it has minutes before it is cut off, and would hold
+// up every other write in the org until then.
 func TestUnreadResponseDoesNotHoldUpOtherWrites(t *testing.T) {
 	srv := startServer(t, Options{Orgs: []string{"acme"}, EnforceACL: true})
 	acme := srv.URL() + "/organizations/acme"

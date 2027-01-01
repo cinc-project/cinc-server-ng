@@ -60,6 +60,10 @@ type API struct {
 	// searchTimeout bounds how long one search query is evaluated. Defaults
 	// to maxSearchTime.
 	searchTimeout time.Duration
+	// solveTimeout bounds one dependency solve, by default to depsolverTimeout,
+	// and solves how many long ones go on at once; see turn.
+	solveTimeout time.Duration
+	solves       longWork
 	// signing is what each actor last signed with (signing.go).
 	signing *signingLog
 	// stats holds the server's instruments, served by /_stats.
@@ -160,6 +164,8 @@ func New(st *store.Store, opts ...Option) *API {
 		now:       time.Now,
 
 		searchTimeout: maxSearchTime,
+		solveTimeout:  depsolverTimeout,
+		solves:        newLongWork(),
 
 		generateKey: auth.GenerateKey,
 		keygenSlots: make(chan struct{}, keygenConcurrency()),

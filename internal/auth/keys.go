@@ -47,6 +47,12 @@ const (
 	maxPublicKeyExponent = 1<<31 - 1
 )
 
+// MaxPublicKeyPEM is the most bytes of PEM a public key may take. Every key an
+// actor holds is read for each request naming it, before the signature has shown
+// who sent that, and pem.Decode ignores what follows the block, so without a
+// limit megabytes could be stored in each. A MaxPublicKeyBits key takes 2.8 kB.
+const MaxPublicKeyPEM = 16 << 10
+
 // CheckPublicKey reports whether pub is within the bounds above, without
 // doing any RSA arithmetic.
 func CheckPublicKey(pub *rsa.PublicKey) error {

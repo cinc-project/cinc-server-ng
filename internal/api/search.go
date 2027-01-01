@@ -800,7 +800,7 @@ func clamp(v, lo, hi int) int {
 // query the planner does not recognize falls back to scanning, which is always
 // correct — the index is an optimization of the scan, never a redefinition. It
 // stops once ctx is done or the query has run for searchTimeout, returning the
-// context's error; waiting for a turn (searchTurn) counts towards that.
+// context's error; waiting for a turn (turn) counts towards that.
 //
 // It returns the ids of the matching documents, sorted, and how many documents
 // the collection held.

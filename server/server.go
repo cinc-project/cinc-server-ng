@@ -103,6 +103,11 @@ type Options struct {
 	// (nginx's client_body_timeout). Defaults to DefaultBodyTimeout; a
 	// negative value disables it.
 	BodyTimeout time.Duration
+	// SendTimeout is how long a client may take nothing of a response before
+	// it is cut off (nginx's send_timeout). There is no limit on the whole of
+	// one: a cookbook file may be large and the link slow. Defaults to
+	// DefaultSendTimeout; a negative value disables it.
+	SendTimeout time.Duration
 	// MaxConnections caps how many client connections the server holds at
 	// once. A connection past it waits in the listen backlog until another
 	// closes. Zero or less means no cap.
@@ -213,6 +218,9 @@ const (
 // upload only has to keep sending.
 const DefaultBodyTimeout = 2 * time.Minute
 
+// DefaultSendTimeout is SendTimeout's default.
+const DefaultSendTimeout = 2 * time.Minute
+
 func (o *Options) withDefaults() {
 	if o.Addr == "" {
 		o.Addr = "127.0.0.1:0"
@@ -246,6 +254,9 @@ func (o *Options) withDefaults() {
 	}
 	if o.BodyTimeout == 0 {
 		o.BodyTimeout = DefaultBodyTimeout
+	}
+	if o.SendTimeout == 0 {
+		o.SendTimeout = DefaultSendTimeout
 	}
 	if o.sandboxSweepEvery == 0 {
 		o.sandboxSweepEvery = defaultSandboxSweepEvery
@@ -390,6 +401,7 @@ type Server struct {
 	adminKey      []byte            // PEM-encoded admin private key
 	validatorKeys map[string][]byte // org name -> PEM-encoded validator private key
 	keyCache      *auth.PublicKeyCache
+	oversizedKeys sync.Map       // the actors logged for holding one
 	users         *userNames     // global user names, for resolveAuth
 	adminPub      *rsa.PublicKey // public half of adminKey
 	// webuiPub verifies X-Ops-Request-Source: web requests when a WebUIKey
@@ -878,7 +890,7 @@ func New(opts Options) (_ *Server, err error) {
 	// pre-signed file store) and the router all decide on the same path. The
 	// signature is unaffected: Mixlib's canonical path drops a trailing slash.
 	handler = api.WithoutTrailingSlash(handler)
-	s.handler = handler
+	s.handler = s.boundStreams(handler)
 	return s, nil
 }
 
@@ -938,6 +950,9 @@ func listen(opts *Options, certs *certLoader, handler http.Handler, failed chan<
 	}
 	if opts.MaxConnections > 0 {
 		ln = limitListener(ln, opts.MaxConnections)
+	}
+	if opts.SendTimeout > 0 {
+		ln = sendTimeoutListener{ln, opts.SendTimeout}
 	}
 	url := "http://" + ln.Addr().String()
 	srv := &http.Server{
@@ -1166,7 +1181,8 @@ func (s *Server) Metrics() *metrics.Registry { return s.api.Metrics() }
 // applied per request by limitBody, covers the body). Real chef-client and
 // knife send headers immediately. There is no ReadTimeout or WriteTimeout:
 // they would cap whole bodies and responses and cut off large cookbook
-// transfers on slow links.
+// transfers on slow links. Options.SendTimeout ends only the responses nobody
+// is reading.
 var readHeaderTimeout = 10 * time.Second
 
 // maxHeaderBytes bounds a request's line and headers together; net/http

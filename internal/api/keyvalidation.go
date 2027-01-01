@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/pem"
 	"regexp"
 	"strings"
 	"time"
@@ -46,9 +47,17 @@ func validKeyName(s string) bool {
 // (chef_key_base:valid_public_key): a "PUBLIC KEY" or "RSA PUBLIC KEY" block
 // that parses. Parsing also refuses an RSA key outside auth.CheckPublicKey's
 // modulus and exponent bounds, which could never be used to verify a request
-// and would make every request naming its owner expensive to refuse.
+// and would make every request naming its owner expensive to refuse. So would a
+// long text, hence its limit, and nothing but white space may follow the block:
+// erchef keeps whatever does, but no client sends any.
 func validPublicKey(s string) bool {
 	if !strings.HasPrefix(s, "-----BEGIN PUBLIC KEY") && !strings.HasPrefix(s, "-----BEGIN RSA PUBLIC KEY") {
+		return false
+	}
+	if len(s) > auth.MaxPublicKeyPEM {
+		return false
+	}
+	if _, rest := pem.Decode([]byte(s)); strings.TrimSpace(string(rest)) != "" {
 		return false
 	}
 	_, err := auth.ParsePublicKey([]byte(s))
