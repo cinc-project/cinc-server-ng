@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/cinc-project/cinc-server-ng/internal/api"
 )
 
 // prewarmTimeout bounds the whole pre-warm, which Start waits for. The
@@ -65,6 +67,7 @@ func (s *Server) prewarm() int {
 				continue
 			}
 			req.Header.Set("X-Ops-Server-API-Version", "1")
+			req.Header.Set(api.RequestIDHeader, "prewarm") // to tell them apart in an access log
 			if rq.body != "" {
 				req.Header.Set("Content-Type", "application/json")
 			}

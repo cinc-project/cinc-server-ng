@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -57,20 +58,27 @@ func (a *API) registerSystemRoutes(mux *recordingMux) {
 	mux.HandleFunc("GET "+LivePath, func(w http.ResponseWriter, _ *http.Request) { WriteLive(w) })
 	mux.HandleFunc("GET /_status", func(w http.ResponseWriter, r *http.Request) {
 		if a.draining.Load() {
+			noteNotReady(w, "draining")
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "draining"})
 			return
+		}
+		chefSQL := "pong"
+		pingErr := a.pingStore(r.Context())
+		if pingErr != nil {
+			chefSQL = "fail"
 		}
 		resp := statusResponse{
 			Status: "pong",
 			Upstreams: statusUpstream{
 				ChefSolr:    "pong",
-				ChefSQL:     a.pingStore(r.Context()),
+				ChefSQL:     chefSQL,
 				OcChefAuthz: "pong",
 			},
 			Indexing: statusIndexing{Mode: "inline"},
 		}
 		code := http.StatusOK
-		if resp.Upstreams.ChefSQL != "pong" {
+		if pingErr != nil {
+			noteNotReady(w, "the store did not answer a ping: "+pingErr.Error())
 			resp.Status = "fail"
 			code = http.StatusInternalServerError
 		}
@@ -91,12 +99,16 @@ func WriteLive(w http.ResponseWriter) { writeJSON(w, http.StatusOK, map[string]a
 // A Chef client retries a 503 for a minute or more.
 func WriteUnavailable(w http.ResponseWriter, r *http.Request, state string) {
 	w.Header().Set("Retry-After", "5")
+	message := "the server is not ready (" + state + "), please try again"
+	noteNotReady(w, message)
 	if r.URL.Path == "/_status" {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": state})
 		return
 	}
-	writeError(w, http.StatusServiceUnavailable, "the server is not ready ("+state+"), please try again")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": []string{message}})
 }
+
+var errPingTimeout = errors.New("no answer within " + healthPingTimeout.String())
 
 // pingEvery is how long a health check's result stands for later ones.
 const pingEvery = time.Second
@@ -111,10 +123,10 @@ type storePing struct {
 	err     error         // its result, once it is
 }
 
-// pingStore reports whether the store backend answers within
+// pingStore returns an error unless the store backend answers within
 // healthPingTimeout. The ping runs on its own goroutine so a backend that
 // ignores its context still cannot hold the health check past the timeout.
-func (a *API) pingStore(ctx context.Context) string {
+func (a *API) pingStore(ctx context.Context) error {
 	p := &a.ping
 	p.mu.Lock()
 	idle := p.running == nil
@@ -148,14 +160,12 @@ func (a *API) pingStore(ctx context.Context) string {
 	case <-running:
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.err != nil {
-			return "fail"
-		}
-		return "pong"
+		return p.err
 	case <-timeout.C:
+		return errPingTimeout
 	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return "fail"
 }
 
 // SystemPaths are request paths served without authentication.

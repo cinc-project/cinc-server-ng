@@ -56,6 +56,7 @@ type instruments struct {
 	latency  *metrics.Histogram
 	searches *metrics.Counter
 	signed   *metrics.Counter
+	failures *metrics.Counter // registered with the routes, in Handler
 	started  time.Time
 }
 
@@ -78,6 +79,7 @@ func newInstruments(a *API) *instruments {
 			"version", SigningVersions...),
 	}
 
+	in.failures = &metrics.Counter{}
 	counts := a.store.Counts()
 	if counts != nil {
 		r.CounterFunc("cinc_server_ng_store_reads_total",
@@ -109,42 +111,34 @@ func newInstruments(a *API) *instruments {
 	return in
 }
 
-// statusRecorder captures the status code so the middleware can classify the
-// response without the handlers having to report it.
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusRecorder) WriteHeader(code int) {
-	if w.status == 0 {
-		w.status = code
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *statusRecorder) Write(b []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	return w.ResponseWriter.Write(b)
-}
-
-// Unwrap lets the standard library reach the underlying writer for interfaces
-// this wrapper does not implement (flushing, hijacking).
-func (w *statusRecorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-// Instrument wraps h so every request it serves is counted and timed. It is
-// applied outside authentication, so requests rejected before routing are
-// measured too — an unauthenticated flood is exactly the thing worth seeing.
+// Instrument wraps h so every request it serves is counted, timed and logged
+// (RequestLog). It is applied outside authentication, so requests rejected
+// before routing are measured too — an unauthenticated flood is exactly the
+// thing worth seeing.
 func (a *API) Instrument(h http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w}
-		h.ServeHTTP(rec, r)
-		a.stats.latency.Observe(time.Since(start).Seconds())
-		a.stats.requests.With(outcomeFor(rec.status)).Inc()
-	})
+	l := &RequestLog{Logger: a.logger, Access: a.accessLog, route: a.routeOf}
+	l.done = func(status int, took time.Duration, route string) {
+		a.stats.latency.Observe(took.Seconds())
+		a.stats.requests.With(outcomeFor(status)).Inc()
+		if route != "" {
+			a.stats.failures.With(route).Inc()
+		}
+	}
+	return l.Wrap(h)
+}
+
+// routeUnmatched is the route of every request that matches none.
+const routeUnmatched = "unmatched"
+
+// routeOf names the route r matches by its registered pattern, never by its
+// path, so there are only so many.
+func (a *API) routeOf(r *http.Request) string {
+	if a.mux != nil {
+		if _, pattern := a.mux.Handler(r); pattern != "" {
+			return pattern
+		}
+	}
+	return routeUnmatched
 }
 
 // outcomeFor maps a status to its counter label. 401 is broken out from the

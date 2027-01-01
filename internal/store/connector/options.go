@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"slices"
@@ -102,6 +103,22 @@ func (e *unavailable) Unwrap() error { return e.cause }
 type Options struct {
 	specs  []OptionSpec
 	values map[string]string
+	logger *slog.Logger
+}
+
+// WithLogger returns o with the logger the connector is to use.
+func (o Options) WithLogger(l *slog.Logger) Options {
+	o.logger = l
+	return o
+}
+
+// Logger is where a connector logs what the server cannot know, such as how
+// long a failed write waited for a lock. It is never nil.
+func (o Options) Logger() *slog.Logger {
+	if o.logger == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return o.logger
 }
 
 // fileSuffix makes the name of the option that names a file holding a secret.

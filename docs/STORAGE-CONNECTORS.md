@@ -77,6 +77,12 @@ if nobody but this host's administrators can read the data.
 fails if there is none. The `storage` commands need it so that a mistyped name does
 not create a new store.
 
+**Logging.** Return errors rather than logging them: the server logs the requests
+they fail. `Options.Logger` is for what only the connector knows, such as how long a
+failed write waited for a lock, or that one failed commit took many writes with
+it. Log such a failure once, without keys, values or secrets, and never log
+`ErrConflict`, `ErrNotFound`, `ErrOrgNotFound`, `ErrRetry` or a cancelled context.
+
 **Optional interfaces** (`ObjectViewer`, `BlobViewer`) may only save copying. The
 conformance suite runs with them hidden as well.
 

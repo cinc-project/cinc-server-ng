@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/cinc-project/cinc-server-ng/internal/api"
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
@@ -94,7 +93,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			// Only once the body is in, as below.
 			candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
 			if err != nil {
-				s.serverError(w, r, err)
+				api.WriteInternalError(w, err.Error())
 				return
 			}
 			prepared, err := auth.Prepare(r.Method, wirePath(r.URL), body, parsed, r.Header.Get("X-Ops-Server-API-Version"))
@@ -118,7 +117,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 			webuiPubs, own, err := s.webuiKeys(candidates[0])
 			if err != nil {
-				s.serverError(w, r, err)
+				api.WriteInternalError(w, err.Error())
 				return
 			}
 			if len(webuiPubs) == 0 {
@@ -139,6 +138,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			if own {
 				actor.KeyName = candidates[0].keyName(matched)
 			}
+			api.LogActor(w, actor)
 			s.api.RecordSigning("", actor, parsed.Version)
 			path, pub := r.URL.EscapedPath(), webuiPubs[matched]
 			r = r.WithContext(api.WithSignerCheck(api.WithActor(r.Context(), actor), func() (bool, error) {
@@ -166,7 +166,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// superuser demoted meanwhile: it could give its sender a new key.
 		candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
 		if err != nil {
-			s.serverError(w, r, err)
+			api.WriteInternalError(w, err.Error())
 			return
 		}
 		// The signing string, body hash included, is built once for the
@@ -201,6 +201,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		api.LogActor(w, actor)
 		s.api.RecordSigning(orgFromPath(r.URL.EscapedPath()), actor, parsed.Version)
 
 		// Carry the verified actor for the authorization layer (a no-op unless
@@ -253,8 +254,8 @@ func holds(pubs []*rsa.PublicKey, pub *rsa.PublicKey) bool {
 // in the log is only what the caller claimed.
 func (s *Server) refuseSignVersion(w http.ResponseWriter, r *http.Request, parsed *auth.Parsed) {
 	s.opts.Logger.Info("signing version refused",
-		"claimed_actor", clipForLog(parsed.UserID), "path", clipForLog(r.URL.Path),
-		"version", parsed.Version, "minimum", s.opts.MinSignVersion)
+		"claimed_actor", api.ClipForLog(parsed.UserID), "path", api.ClipForLog(r.URL.Path),
+		"version", parsed.Version, "minimum", s.opts.MinSignVersion, "request_id", api.RequestID(w))
 	unauthorized(w, fmt.Sprintf("This server does not accept requests signed with version %s of the signing protocol, only %s or later. "+
 		"Add this line to client.rb, or to config.rb for knife: authentication_protocol_version '1.3'",
 		parsed.Version, s.opts.MinSignVersion))
@@ -483,42 +484,15 @@ func (e skewError) Error() string { return e.msg }
 // known actor with several keys has each of them tried.
 func (s *Server) authFailed(w http.ResponseWriter, r *http.Request, name, reason string) {
 	s.opts.Logger.Info("authentication failed",
-		"actor", clipForLog(name), "method", clipForLog(r.Method), "path", clipForLog(r.URL.Path), "reason", reason)
+		"actor", api.ClipForLog(name), "method", api.ClipForLog(r.Method), "path", api.ClipForLog(r.URL.Path), "reason", reason,
+		"request_id", api.RequestID(w))
 	unauthorized(w, api.AuthenticationFailedMessage(name))
-}
-
-// maxLoggedValue is how many bytes of a value the caller chose go in the log.
-const maxLoggedValue = 256
-
-// clipForLog shortens s to maxLoggedValue bytes, at a character boundary. A
-// request that fails to authenticate costs its sender nothing, so what it puts
-// in the log is bounded.
-func clipForLog(s string) string {
-	if len(s) <= maxLoggedValue {
-		return s
-	}
-	n := maxLoggedValue
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n] + "..."
 }
 
 func unauthorized(w http.ResponseWriter, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": []string{msg}})
-}
-
-// serverError reports a backend failure (e.g. a store read error during auth
-// resolution) as a JSON 500, so a storage fault is never silently treated as an
-// authentication failure. The caller is not yet authenticated, and the cause is
-// only logged, as the api package does for its own.
-func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
-	s.opts.Logger.Error("internal server error", "method", clipForLog(r.Method), "path", clipForLog(r.URL.Path), "error", err)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusInternalServerError)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": []string{"internal service error"}})
 }
 
 // readSignedBody reads a signed request's body, which the outer limitBody

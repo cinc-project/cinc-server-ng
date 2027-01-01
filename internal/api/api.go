@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,7 +34,8 @@ type API struct {
 	// handler. When clear (the default) every authenticated actor is permitted.
 	enforceACL bool
 	// logger receives the causes of internal server errors (WithLogger).
-	logger *slog.Logger
+	logger    *slog.Logger
+	accessLog bool
 	// fileStoreKey signs the pre-signed cookbook file-store URLs the server
 	// hands to clients. When empty (the default) those URLs carry no grant and
 	// the file store is open, matching the permissive zero value the rest of the
@@ -212,16 +214,20 @@ func (a *API) Handler() http.Handler {
 	a.registerServerEndpoints(mux)
 
 	a.routes = mux.patterns
+	a.stats.failures = a.stats.registry.Counter("cinc_server_ng_http_server_errors_total",
+		"Requests answered with a 5xx, by route. \"unmatched\" is every path that is not one.",
+		"route", append(slices.Clone(a.routes), routeUnmatched)...)
 
 	h := withJSONErrors(mux)
 	if a.enforceACL {
 		h = a.authzMiddleware(h)
 	}
-	h = bufferWrites(a.withCauseLogging(WithoutTrailingSlash(WithAPIVersion(h))))
+	h = bufferWrites(WithoutTrailingSlash(WithAPIVersion(h)))
 	if a.externalURL != "" {
 		h = withExternalURL(a.externalURL, h)
 	}
-	return h
+	// For use without Instrument, which otherwise does this.
+	return (&RequestLog{Logger: a.logger}).Wrap(h)
 }
 
 // WithoutTrailingSlash routes "/users/" as "/users", as Chef Infra Server does

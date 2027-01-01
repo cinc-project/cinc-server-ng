@@ -15,6 +15,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -105,6 +106,9 @@ type Options struct {
 	// request failed to authenticate (the client is told only that it did).
 	// Defaults to slog.Default().
 	Logger *slog.Logger
+	// AccessLog logs every request, at level info, and not only those that the
+	// server fails to serve.
+	AccessLog bool
 	// sandboxSweepEvery is how often the running server reclaims expired
 	// sandboxes and the unreferenced files they announced
 	// (api.SweepSandboxes). Defaults to defaultSandboxSweepEvery; tests
@@ -796,6 +800,7 @@ func New(opts Options) (_ *Server, err error) {
 		api.WithExternalURL(opts.ExternalURL),
 		api.WithSuperuser(opts.AdminName),
 		api.WithLogger(opts.Logger),
+		api.WithAccessLog(opts.AccessLog),
 	)
 	s.api = apiInstance
 	apiInstance.Metrics().Gauge("cinc_server_ng_store_held",
@@ -898,6 +903,7 @@ func listen(opts *Options, certs *certLoader, handler http.Handler, failed chan<
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
+		ErrorLog:          log.New(httpLog{opts.Logger}, "", 0),
 	}
 	serve := srv.Serve
 	if certs != nil {
@@ -915,6 +921,16 @@ func listen(opts *Options, certs *certLoader, handler http.Handler, failed chan<
 		}
 	}()
 	return srv, ln, url, nil
+}
+
+// httpLog is where net/http reports a failed TLS handshake or the like. The text
+// can quote the client, so it is a value, which the logger escapes, and not the
+// message, which it may not.
+type httpLog struct{ logger *slog.Logger }
+
+func (l httpLog) Write(p []byte) (int, error) {
+	l.logger.Warn("http server", "error", api.ClipForLog(strings.TrimSpace(string(p))))
+	return len(p), nil
 }
 
 func (s *Server) startSweep() {

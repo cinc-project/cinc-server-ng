@@ -50,7 +50,7 @@ func buildStore(opts Options, reset bool) (*store.Store, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	b, err := conn.Open(ctx, o)
+	b, err := conn.Open(ctx, o.WithLogger(opts.Logger))
 	if err != nil {
 		return nil, fmt.Errorf("open storage %q (%s): %w", conn.Name, o.Describe(), err)
 	}

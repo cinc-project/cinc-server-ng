@@ -3,6 +3,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"strings"
 )
 
 // internalErrorMessage is erchef's whole answer to a failure of its own
@@ -16,38 +17,35 @@ func WithLogger(l *slog.Logger) Option {
 	return func(a *API) { a.logger = l }
 }
 
-// causeWriter is the response writer handlers get. It carries the request to
-// writeError, which logs the cause of a 500 rather than sending it.
-type causeWriter struct {
-	http.ResponseWriter
-	logger *slog.Logger
-	r      *http.Request
+// WriteInternalError answers 500, keeping the cause for the request's log line.
+func WriteInternalError(w http.ResponseWriter, causes ...string) {
+	noteCause(w, causes...)
+	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": []string{internalErrorMessage}})
 }
 
-// Unwrap lets the standard library reach the underlying writer for interfaces
-// this wrapper does not implement (flushing, hijacking).
-func (w *causeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-// withCauseLogging hands next a writer through which writeError logs.
-func (a *API) withCauseLogging(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		logger := a.log()
-		next.ServeHTTP(&causeWriter{ResponseWriter: w, logger: logger, r: r}, r)
-	})
+// noteCause keeps why the request w answers failed, for the one line its
+// RequestLog writes once the request is over.
+func noteCause(w http.ResponseWriter, causes ...string) {
+	cause := strings.Join(causes, "; ")
+	cw := causeWriterOf(w)
+	if cw == nil { // a handler called on its own
+		slog.Error("internal server error", "error", ClipForLog(cause))
+		return
+	}
+	if cw.cause != "" {
+		// The store was lost while the answer, itself a failure, was made.
+		cause = cw.cause + "; " + cause
+	}
+	cw.cause = cause
 }
 
-// logCause logs why the request w answers failed with a 500. A request whose
-// client has gone fails because it was abandoned, which is not worth a line.
-func logCause(w http.ResponseWriter, causes []string) {
-	cw, ok := w.(*causeWriter)
-	if !ok {
-		slog.Error("internal server error", "error", causes)
-		return
+// noteNotReady is noteCause for a server that refuses every request for now,
+// or fails its health check, which is not worth a line for each.
+func noteNotReady(w http.ResponseWriter, cause string) {
+	if cw := causeWriterOf(w); cw != nil {
+		cw.notReady = cw.cause == ""
+		noteCause(w, cause)
 	}
-	if cw.r.Context().Err() != nil {
-		return
-	}
-	cw.logger.Error("internal server error", "method", cw.r.Method, "path", cw.r.URL.Path, "error", causes)
 }
 
 // log returns the logger, or the default one if none was given.

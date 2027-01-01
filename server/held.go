@@ -54,7 +54,9 @@ func (w *heldWriter) WriteHeader(status int) {
 			w.refused = true
 			h := w.Header()
 			for name := range h {
-				h.Del(name) // they describe the response withheld
+				if name != api.RequestIDHeader {
+					h.Del(name) // they describe the response withheld
+				}
 			}
 			api.WriteUnavailable(w.ResponseWriter, w.r, stateSuspended)
 			return
