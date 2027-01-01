@@ -200,8 +200,8 @@ func constraintString(name string, c constraint) string {
 }
 
 // manifestLoader reads the cookbook versions a solve looks at, each once. The
-// time it takes is not the solver's, so it is given back to the deadline, and
-// does not make a solve long.
+// time it takes is not the solver's, so it is given back to the deadline. Only
+// reading does not make a solve long, though: decoding keeps a CPU busy.
 type manifestLoader struct {
 	org    *store.Org
 	solver *depSolver
@@ -215,12 +215,9 @@ func (l *manifestLoader) deps(name, version string) ([]cookbookDep, error) {
 		return deps, nil
 	}
 	start := time.Now()
-	defer func() {
-		took := time.Since(start)
-		l.solver.deadline = l.solver.deadline.Add(took)
-		l.solver.turn.began = l.solver.turn.began.Add(took)
-	}()
+	defer func() { l.solver.deadline = l.solver.deadline.Add(time.Since(start)) }()
 	raw, ok, err := l.org.Get("cookbooks", key)
+	l.solver.turn.began = l.solver.turn.began.Add(time.Since(start))
 	if err != nil {
 		return nil, err
 	}

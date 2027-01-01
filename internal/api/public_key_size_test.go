@@ -67,17 +67,20 @@ func TestPublicKeySizeIsBounded(t *testing.T) {
 	}
 }
 
+// publicKeyOf returns a key of that many bits, which nothing can sign for.
+func publicKeyOf(t *testing.T, bits int) string {
+	t.Helper()
+	n := new(big.Int).Lsh(big.NewInt(1), uint(bits-1))
+	der, err := x509.MarshalPKIXPublicKey(&rsa.PublicKey{N: n.SetBit(n, 0, 1), E: 65537})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
 // Checking a junk signature against a key of the longest kind takes
 // milliseconds, so an actor may not hold a hundred of them.
 func TestLargeKeysPerActorAreBounded(t *testing.T) {
-	key := func(bits int) string {
-		n := new(big.Int).Lsh(big.NewInt(1), uint(bits-1))
-		der, err := x509.MarshalPKIXPublicKey(&rsa.PublicKey{N: n.SetBit(n, 0, 1), E: 65537})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-	}
 	srv, _ := newTestAPI(t)
 	web1 := srv.URL + "/organizations/acme/clients/web1"
 	send := func(method, url, name, pub string) int {
@@ -85,11 +88,11 @@ func TestLargeKeysPerActorAreBounded(t *testing.T) {
 		resp, _ := doAt(t, "1", method, url, string(raw))
 		return resp.StatusCode
 	}
-	if code := send("POST", srv.URL+"/organizations/acme/clients", "web1", key(2048)); code != 201 {
+	if code := send("POST", srv.URL+"/organizations/acme/clients", "web1", publicKeyOf(t, 2048)); code != 201 {
 		t.Fatalf("create the client = %d", code)
 	}
 	for i := range maxLargeKeys {
-		if code := send("POST", web1+"/keys", fmt.Sprint("big", i), key(8192)); code != 201 {
+		if code := send("POST", web1+"/keys", fmt.Sprint("big", i), publicKeyOf(t, 8192)); code != 201 {
 			t.Fatalf("large key %d = %d, want 201", i, code)
 		}
 	}
@@ -103,8 +106,58 @@ func TestLargeKeysPerActorAreBounded(t *testing.T) {
 		{"a large one replaced", "PUT", "/keys/big0", "big0", 8192, 200},
 		{"the default made large", "PUT", "/keys/default", "default", 8192, 403},
 	} {
-		if code := send(tc.method, web1+tc.path, tc.name, key(tc.bits)); code != tc.want {
+		if code := send(tc.method, web1+tc.path, tc.name, publicKeyOf(t, tc.bits)); code != tc.want {
 			t.Errorf("%s = %d, want %d", tc.what, code, tc.want)
+		}
+	}
+}
+
+// Renaming the default key away leaves room for another, which an API v0
+// update of the client provides, so each step of that is held to the limits.
+func TestKeyLimitsHoldForTheDefaultKey(t *testing.T) {
+	srv, st := newTestAPI(t)
+	clients := srv.URL + "/organizations/acme/clients"
+	small := testPublicKey(t)
+	send := func(v, method, url string, body map[string]string) int {
+		raw, _ := json.Marshal(body)
+		resp, _ := doAt(t, v, method, url, string(raw))
+		return resp.StatusCode
+	}
+	// cycle gives the client the default key first, replaces it with pub once it
+	// is stored as a row, and moves it to another name.
+	cycle := func(client, pub, first string, i int) bool {
+		url := clients + "/" + client
+		return send("0", "PUT", url, map[string]string{"name": client, "public_key": first}) < 300 &&
+			send("1", "PUT", url+"/keys/default", map[string]string{"expiration_date": "infinity"}) < 300 &&
+			send("0", "PUT", url, map[string]string{"name": client, "public_key": pub}) < 300 &&
+			send("1", "PUT", url+"/keys/default", map[string]string{"name": fmt.Sprint("k", i)}) < 300
+	}
+	large := publicKeyOf(t, 8192)
+	for _, tc := range []struct {
+		client, pub, first string
+		most               int
+	}{
+		{"large", large, large, maxLargeKeys},
+		{"swapped", large, small, maxLargeKeys},
+		{"many", small, small, maxActorKeys},
+	} {
+		if code := send("1", "POST", clients, map[string]string{"name": tc.client, "public_key": small}); code != 201 {
+			t.Fatalf("create %s = %d", tc.client, code)
+		}
+		done := 0
+		for done <= tc.most+2 && cycle(tc.client, tc.pub, tc.first, done) {
+			done++
+		}
+		org, _, err := st.Org("acme")
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys, err := org.Keys(keysColl("clients", tc.client))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done != tc.most || len(keys) > tc.most+1 {
+			t.Errorf("%s: %d keys made, %d stored; want %d", tc.client, done, len(keys), tc.most)
 		}
 	}
 }

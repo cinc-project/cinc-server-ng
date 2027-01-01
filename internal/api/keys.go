@@ -323,6 +323,21 @@ const maxActorKeys = 100
 
 var tooManyKeysMessage = fmt.Sprintf("An actor may hold at most %d keys. Delete one that is no longer used first.", maxActorKeys)
 
+// refuseKeyCount writes the 403 and returns true if the actor may not be given
+// another key row. The caller holds the actor's lock.
+func refuseKeyCount(w http.ResponseWriter, org *store.Org, segment, name string) bool {
+	held, err := org.Keys(keysColl(segment, name))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return true
+	}
+	if len(held) < maxActorKeys {
+		return false
+	}
+	writeError(w, http.StatusForbidden, tooManyKeysMessage)
+	return true
+}
+
 // An actor may hold maxLargeKeys keys of more than largeKeyBits. Checking a
 // signature against a key of the longest kind allowed takes milliseconds, so a
 // hundred of those would still cost most of a second for each junk request.
@@ -434,14 +449,7 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 
-		if held, err := org.Keys(keysColl(segment, name)); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		} else if len(held) >= maxActorKeys {
-			writeError(w, http.StatusForbidden, tooManyKeysMessage)
-			return
-		}
-		if refuseLargeKey(w, org, segment, name, keyName, pub) {
+		if refuseKeyCount(w, org, segment, name) || refuseLargeKey(w, org, segment, name, keyName, pub) {
 			return
 		}
 
@@ -547,7 +555,17 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 		if !createKey && a.refuseSameNameKey(w, segment, name, str(body["public_key"])) {
 			return
 		}
-		if refuseLargeKey(w, org, segment, name, keyName, str(body["public_key"])) {
+		limited := str(body["public_key"])
+		if !stored {
+			// The actor's own key becomes a row, as one added would.
+			if refuseKeyCount(w, org, segment, name) {
+				return
+			}
+			if limited == "" {
+				limited = str(actor["public_key"])
+			}
+		}
+		if refuseLargeKey(w, org, segment, name, keyName, limited) {
 			return
 		}
 
