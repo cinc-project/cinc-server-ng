@@ -70,6 +70,9 @@ so they appear under `GET /users/<name>/organizations` and a console's org
 picker. Each entry may be a bare `"username"` or an object shaped
 `{"username":…}` / `{"user":{"username":…}}` (knife-ec-backup style).
 
+On a durable store, users, members, clients, groups and organizations are loaded
+only once, so that a restart does not undo what was changed over the API.
+
 `--state` loads each org's `nodes/ roles/ environments/ clients/ policies/
 policy_groups/ data_bags/ cookbooks/` through the same loader `--repo` uses,
 then layers on `users/` (global) and per-org `groups/`.

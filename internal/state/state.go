@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -30,6 +31,7 @@ import (
 	"github.com/cinc-project/cinc-server-ng/internal/api"
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/repo"
+	"github.com/cinc-project/cinc-server-ng/internal/seeded"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -51,10 +53,17 @@ type OrgSummary struct {
 }
 
 // Load hydrates the entire server from the state directory at root.
-func Load(st *store.Store, root string) (*Summary, error) {
+//
+// Everything is written, over what the store holds. See LoadRecorded.
+func Load(st *store.Store, root string) (*Summary, error) { return LoadRecorded(st, root, nil) }
+
+// LoadRecorded is Load for a store that may hold what an earlier Load put there.
+// Organizations, users, members, clients and groups go through rec, which
+// writes each only once.
+func LoadRecorded(st *store.Store, root string, rec *seeded.Record) (*Summary, error) {
 	sum := &Summary{Orgs: map[string]OrgSummary{}}
 
-	users, err := loadGlobalUsers(st, filepath.Join(root, "users"))
+	users, err := loadGlobalUsers(st, filepath.Join(root, "users"), rec)
 	if err != nil {
 		return nil, err
 	}
@@ -66,21 +75,24 @@ func Load(st *store.Store, root string) (*Summary, error) {
 		return nil, err
 	}
 	for _, name := range orgNames {
-		org, err := orgOrCreate(st, name)
+		org, err := orgOrCreate(st, name, rec)
 		if err != nil {
 			return nil, err
 		}
+		if org == nil {
+			continue // deleted since it was first loaded
+		}
 		orgDir := filepath.Join(orgsRoot, name)
 
-		repoSum, err := repo.Load(org, orgDir)
+		repoSum, err := repo.LoadRecorded(org, orgDir, rec)
 		if err != nil {
 			return nil, fmt.Errorf("org %q: %w", name, err)
 		}
-		groups, err := loadGroups(org, filepath.Join(orgDir, "groups"))
+		groups, err := loadGroups(org, filepath.Join(orgDir, "groups"), rec)
 		if err != nil {
 			return nil, fmt.Errorf("org %q: %w", name, err)
 		}
-		if err := loadMembers(org, filepath.Join(orgDir, "members.json")); err != nil {
+		if err := loadMembers(org, filepath.Join(orgDir, "members.json"), rec); err != nil {
 			return nil, fmt.Errorf("org %q: %w", name, err)
 		}
 		sum.Orgs[name] = OrgSummary{Counts: repoSum.Counts, Groups: groups}
@@ -89,17 +101,24 @@ func Load(st *store.Store, root string) (*Summary, error) {
 }
 
 // orgOrCreate returns the existing org, or creates it (with its _default
-// environment, validator client, and default groups/ACLs) if absent.
-func orgOrCreate(st *store.Store, name string) (*store.Org, error) {
+// environment, validator client, and default groups/ACLs) if absent. It returns
+// nil for one that rec says is not to be created again.
+func orgOrCreate(st *store.Store, name string, rec *seeded.Record) (*store.Org, error) {
 	org, ok, err := st.Org(name)
 	if err != nil {
 		return nil, err
 	}
 	if ok {
-		return org, nil
+		return org, rec.NoteOrg(name)
+	}
+	if may, err := rec.MayCreateOrg(name); err != nil || !may {
+		return nil, err
 	}
 	if _, err := api.CreateOrganization(st, name, name); err != nil {
 		return nil, fmt.Errorf("create org %q: %w", name, err)
+	}
+	if err := rec.CreatedOrg(name); err != nil {
+		return nil, err
 	}
 	org, _, err = st.Org(name)
 	if err != nil {
@@ -110,7 +129,7 @@ func orgOrCreate(st *store.Store, name string) (*store.Org, error) {
 
 // loadGlobalUsers stores every *.json file in dir as a global user, keyed by
 // its "username" field (falling back to the filename).
-func loadGlobalUsers(st *store.Store, dir string) (int, error) {
+func loadGlobalUsers(st *store.Store, dir string, rec *seeded.Record) (int, error) {
 	files, err := jsonFiles(dir)
 	if err != nil {
 		return 0, err
@@ -122,18 +141,22 @@ func loadGlobalUsers(st *store.Store, dir string) (int, error) {
 			return 0, err
 		}
 		name := objectKey(obj, "username", path)
-		// Mirror POST /users: a "password" field is moved out-of-band into the
-		// passwords collection and stripped from the stored (and returned) user.
-		stashed, err := api.StashPassword(st.Global(), name, obj)
-		if err != nil {
-			return 0, err
-		}
-		if stashed {
-			if raw, err = json.Marshal(obj); err != nil {
-				return 0, fmt.Errorf("%s: %w", path, err)
+		if err := rec.Write(st.Global(), "users", name, func(global *store.Org) error {
+			// Mirror POST /users: a "password" field is moved out-of-band into the
+			// passwords collection and stripped from the stored (and returned) user.
+			// From a copy, since a transaction may run this more than once.
+			obj, raw := maps.Clone(obj), raw
+			stashed, err := api.StashPassword(global, name, obj)
+			if err != nil {
+				return err
 			}
-		}
-		if err := st.Global().Put("users", name, raw); err != nil {
+			if stashed {
+				if raw, err = json.Marshal(obj); err != nil {
+					return fmt.Errorf("%s: %w", path, err)
+				}
+			}
+			return global.Put("users", name, raw)
+		}); err != nil {
 			return 0, err
 		}
 		count++
@@ -144,7 +167,7 @@ func loadGlobalUsers(st *store.Store, dir string) (int, error) {
 // loadGroups stores every *.json file in dir as an authz group in the org's
 // "groups" collection, keyed by its "groupname" field (falling back to the
 // filename).
-func loadGroups(org *store.Org, dir string) (int, error) {
+func loadGroups(org *store.Org, dir string, rec *seeded.Record) (int, error) {
 	files, err := jsonFiles(dir)
 	if err != nil {
 		return 0, err
@@ -155,7 +178,8 @@ func loadGroups(org *store.Org, dir string) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if err := org.Put("groups", objectKey(obj, "groupname", path), raw); err != nil {
+		name := objectKey(obj, "groupname", path)
+		if err := rec.Write(org, "groups", name, func(org *store.Org) error { return org.Put("groups", name, raw) }); err != nil {
 			return 0, err
 		}
 		count++
@@ -167,7 +191,7 @@ func loadGroups(org *store.Org, dir string) (int, error) {
 // association_users collection), mirroring POST /organizations/<org>/users.
 // The file is optional; each entry may be a bare "username" string or an object
 // shaped {"username":…} or {"user":{"username":…}} (knife-ec-backup style).
-func loadMembers(org *store.Org, path string) error {
+func loadMembers(org *store.Org, path string, rec *seeded.Record) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -185,13 +209,15 @@ func loadMembers(org *store.Org, path string) error {
 			return fmt.Errorf("%s: member entry has no username", path)
 		}
 		val, _ := json.Marshal(map[string]any{"username": name})
-		if err := org.Put(api.AssociationUsersCollection, name, val); err != nil {
-			return err
-		}
-		// Mirror associateUser: an org member joins the "users" group, so under
-		// ACL enforcement they inherit the default read grant (admins/users/
-		// clients) on the org's objects.
-		if err := api.AddUserToOrgGroup(org, "users", name); err != nil {
+		if err := rec.Write(org, api.AssociationUsersCollection, name, func(org *store.Org) error {
+			if err := org.Put(api.AssociationUsersCollection, name, val); err != nil {
+				return err
+			}
+			// Mirror associateUser: an org member joins the "users" group, so under
+			// ACL enforcement they inherit the default read grant (admins/users/
+			// clients) on the org's objects.
+			return api.AddUserToOrgGroup(org, "users", name)
+		}); err != nil {
 			return err
 		}
 	}

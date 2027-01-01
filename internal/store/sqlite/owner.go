@@ -77,7 +77,7 @@ func databaseFile(path string) (string, error) {
 func lock(path, file string) (*os.File, error) {
 	// Never deleted, not even on Close: a process that is about to lock it has
 	// it open already, and would then hold a lock nobody else sees.
-	f, err := openLockFile(file + ".lock")
+	f, err := createLockFile(file+".lock", file)
 	if err != nil {
 		return nil, fmt.Errorf("open the database's lock file: %w", err)
 	}
@@ -227,6 +227,10 @@ func status(ctx context.Context, path string) (connector.Status, error) {
 	}
 	if _, err := os.Stat(file); err != nil {
 		return st, fmt.Errorf("no database: %w", err)
+	}
+	name, _ := fileName(path)
+	if err := checkLinks(name); err != nil {
+		return st, err
 	}
 	sep := "?"
 	if strings.Contains(path, "?") {

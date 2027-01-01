@@ -97,8 +97,8 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.StringVar(&f.keyFile, "key-out", "", "write the admin private key to this file")
 	fs.BoolVar(&f.noAuth, "no-auth", false, "disable request signature verification (also disables ACL enforcement)")
 	fs.BoolVar(&f.enforceACLs, "enforce-acls", true, "enforce object ACLs and group membership; pass --enforce-acls=false for a permissive server")
-	fs.StringVar(&f.repo, "repo", "", "path to a chef-repo to load into the first org at startup")
-	fs.StringVar(&f.state, "state", "", "path to a full server-state directory to load at startup")
+	fs.StringVar(&f.repo, "repo", "", "path to a chef-repo to load into the first org at startup. On a durable --storage, each client in it is loaded only once, so that a key replaced or a client deleted since stays so; everything else is loaded at every start")
+	fs.StringVar(&f.state, "state", "", "path to a full server-state directory to load at startup. On a durable --storage, each organization, user, member, client and group in it is loaded only once")
 	fs.StringVar(&f.webuiKey, "webui-key", "", "path to a webui public/private key for X-Ops-Request-Source: web impersonation (defaults to the admin user's current keys)")
 	fs.StringVar(&f.storage, "storage", envOr("CINC_SERVER_NG_STORAGE", "memory"), storageUsageText())
 	storageOpts := optFlag{}
@@ -147,6 +147,9 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	}
 
 	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if err := strayArgument(fs, args); err != nil {
 		return nil, err
 	}
 	switch *tlsMin {
@@ -219,6 +222,9 @@ func run(args []string, out io.Writer) error {
 		}
 		return err
 	}
+	for _, w := range unknownEnv(os.Environ()) {
+		fmt.Fprintln(out, w)
+	}
 
 	var webuiKey []byte
 	if f.webuiKey != "" {
@@ -264,6 +270,10 @@ func run(args []string, out io.Writer) error {
 			fmt.Fprintln(out, "initialized in-memory store; nothing persisted (use --storage sqlite --db to pre-bake a database)")
 		}
 		return srv.Stop(context.Background())
+	}
+
+	if f.noAuth && openToNetwork(f.addr) {
+		fmt.Fprintf(out, "WARNING: authentication is off (--no-auth) and the server listens on %s: anyone who can reach it can read and change everything in it\n", f.addr)
 	}
 
 	// The store is opened once the address is bound (see server.Runner), so what

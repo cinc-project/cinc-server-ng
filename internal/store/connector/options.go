@@ -190,19 +190,25 @@ func (s OptionSpec) check(v string) error {
 
 // suggest names the known option closest to a misspelled one, if any is close.
 func suggest(name string, known []string) string {
-	best, dist := "", 3
-	for _, k := range known {
-		if d := editDistance(name, k); d < dist {
-			best, dist = k, d
-		}
-	}
-	if best != "" {
+	if best := Nearest(name, known); best != "" {
 		return fmt.Sprintf(" (did you mean %q?)", best)
 	}
 	if len(known) == 0 {
 		return " (it has none)"
 	}
 	return " (it has " + strings.Join(known, ", ") + ")"
+}
+
+// Nearest returns the one of known that name is most likely a misspelling of, or
+// "" if none is close.
+func Nearest(name string, known []string) string {
+	best, dist := "", 3
+	for _, k := range known {
+		if d := editDistance(name, k); d < dist {
+			best, dist = k, d
+		}
+	}
+	return best
 }
 
 func editDistance(a, b string) int {

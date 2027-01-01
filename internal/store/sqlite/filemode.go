@@ -25,6 +25,9 @@ var sidecarSuffixes = []string{"-wal", "-shm", "-journal"}
 // default is 0644 (less the umask). An existing database and its sidecars
 // have their group and other permission bits removed. Permissions are only
 // ever removed, never added. In-memory databases are left to SQLite.
+//
+// Root may be opening a database in a directory of the service's user, who must
+// not get to choose which file that is: see trust.go.
 func securePath(path string) error {
 	if isMemory(path) {
 		return nil
@@ -34,7 +37,7 @@ func securePath(path string) error {
 	if create {
 		flags |= os.O_CREATE
 	}
-	f, err := os.OpenFile(name, flags, dbFileMode)
+	f, err := openDatabase(name, flags)
 	if err != nil {
 		return fmt.Errorf("open database %s: %w", name, err)
 	}
@@ -152,6 +155,9 @@ func stripGroupOther(f *os.File) error {
 	mode := fi.Mode().Perm()
 	if mode&0o077 == 0 {
 		return nil
+	}
+	if err := mayRestrict(f, fi); err != nil {
+		return err
 	}
 	if err := f.Chmod(mode &^ 0o077); err != nil {
 		return fmt.Errorf("restrict permissions to the owner: %w", err)

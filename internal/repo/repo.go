@@ -18,6 +18,7 @@ import (
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/chefobj"
 	"github.com/cinc-project/cinc-server-ng/internal/runlist"
+	"github.com/cinc-project/cinc-server-ng/internal/seeded"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -54,11 +55,17 @@ var objectDirs = []objectDir{
 
 // Load walks the chef-repo at root, inserting its objects into org. A missing
 // root (or missing subdirectory) is not an error — it simply loads nothing.
-func Load(org *store.Org, root string) (*Summary, error) {
+//
+// Everything is written, over what the org holds. See LoadRecorded.
+func Load(org *store.Org, root string) (*Summary, error) { return LoadRecorded(org, root, nil) }
+
+// LoadRecorded is Load for a store that may hold what an earlier Load put there.
+// Clients hold credentials, so each goes through rec, which writes it only once.
+func LoadRecorded(org *store.Org, root string, rec *seeded.Record) (*Summary, error) {
 	sum := &Summary{Counts: map[string]int{}}
 
 	for _, od := range objectDirs {
-		n, err := loadObjects(org, filepath.Join(root, od.dir), od.collection, od.nameField)
+		n, err := loadObjects(org, filepath.Join(root, od.dir), od.collection, od.nameField, rec)
 		if err != nil {
 			return nil, err
 		}
@@ -96,7 +103,7 @@ func Load(org *store.Org, root string) (*Summary, error) {
 
 // loadObjects stores every *.json file in dir under collection, keyed by the
 // object's nameField (falling back to the filename).
-func loadObjects(org *store.Org, dir, collection, nameField string) (int, error) {
+func loadObjects(org *store.Org, dir, collection, nameField string, rec *seeded.Record) (int, error) {
 	entries, err := jsonFiles(dir)
 	if err != nil {
 		return 0, err
@@ -120,7 +127,12 @@ func loadObjects(org *store.Org, dir, collection, nameField string) (int, error)
 		if err != nil {
 			return 0, fmt.Errorf("%s: %w", path, err)
 		}
-		if err := org.Put(collection, key, raw); err != nil {
+		if collection == "clients" {
+			err = rec.Write(org, collection, key, func(org *store.Org) error { return org.Put(collection, key, raw) })
+		} else {
+			err = org.Put(collection, key, raw)
+		}
+		if err != nil {
 			return 0, err
 		}
 		count++
