@@ -63,7 +63,15 @@ sha256sum -c --ignore-missing SHA256SUMS
 sudo dnf install "./cinc-server-ng_${VERSION}_linux_amd64.rpm"
 ```
 
-The packages are not GPG-signed; the checksum is what verifies the download.
+The packages are not GPG-signed. The checksum shows that the download is intact.
+Releases after v0.29.0 also carry a signed statement that this repository's release
+workflow built them, which the [GitHub CLI](https://cli.github.com) checks:
+
+```sh
+gh attestation verify "cinc-server-ng_${VERSION}_linux_amd64.deb" \
+  --repo cinc-project/cinc-server-ng \
+  --signer-workflow cinc-project/cinc-server-ng/.github/workflows/binaries.yml
+```
 
 ## 2. Start the server
 
