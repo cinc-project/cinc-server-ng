@@ -24,6 +24,9 @@ func healthcheck(args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := strayArgument(fs, args); err != nil {
+		return fmt.Errorf("healthcheck: %w", err)
+	}
 
 	host, port, err := net.SplitHostPort(*addr)
 	if err != nil {

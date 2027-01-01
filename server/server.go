@@ -28,6 +28,7 @@ import (
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
 	"github.com/cinc-project/cinc-server-ng/internal/metrics"
 	"github.com/cinc-project/cinc-server-ng/internal/repo"
+	"github.com/cinc-project/cinc-server-ng/internal/seeded"
 	"github.com/cinc-project/cinc-server-ng/internal/state"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
@@ -64,13 +65,17 @@ type Options struct {
 	Now func() time.Time
 	// Repo is an optional path to a chef-repo whose objects (nodes, roles,
 	// environments, clients, policies, policy_groups, data bags) are loaded
-	// into the first organization at startup, mirroring `knife upload`.
+	// into the first organization at startup, mirroring `knife upload`. They are
+	// loaded at every start, except that each client is loaded only once, so
+	// that a durable store keeps what was changed or removed since.
 	Repo string
 	// StatePath is an optional path to a full server-state directory (global
 	// users, every organization, and each org's chef-objects plus authz
 	// groups), loaded at startup. Unlike Repo it can populate multiple orgs and
 	// the global users/groups the chef-repo format cannot express. It cannot be
-	// combined with Repo, which a state directory already subsumes.
+	// combined with Repo, which a state directory already subsumes. As with
+	// Repo's clients, each user, member, client, group and organization is
+	// loaded only once.
 	StatePath string
 	// WebUIKey is an optional PEM-encoded key (public or private) that a
 	// management console (e.g. cinc-console) uses to sign requests on behalf of
@@ -299,9 +304,22 @@ func requireFresh(st *store.Store) error {
 // way back for a store New refuses with ErrAdminKeyMissing, and serves nothing
 // itself: no server may be running on the store. If the storage key has been
 // lost, StorageKeyFile names a new one, and every credential the old one sealed
-// is discarded and logged.
+// is discarded and logged. The store must exist.
 func ResetCredentials(opts Options) (keyPEM []byte, err error) {
 	opts.withDefaults()
+	if opts.Backend == nil {
+		// Opening one that does not exist would create it, and a mistyped path
+		// would pass for a reset.
+		conn, o, err := opts.storage()
+		if err != nil {
+			return nil, err
+		}
+		if conn.Status != nil {
+			if _, err := conn.Status(context.Background(), o); err != nil {
+				return nil, fmt.Errorf("storage %q (%s): %w", conn.Name, o.Describe(), err)
+			}
+		}
+	}
 	st, err := buildStore(opts, true)
 	if err != nil {
 		return nil, err
@@ -640,6 +658,11 @@ func New(opts Options) (_ *Server, err error) {
 
 	// On a fresh store, write the admin user record and persist its private key.
 	if adminFresh {
+		// First: a store left without it by a crash looks seeded by an older
+		// version, into which seeds are not loaded.
+		if err := seeded.Begin(st); err != nil {
+			return nil, err
+		}
 		if err := writeAdmin(st, opts.AdminName, adminPriv); err != nil {
 			return nil, err
 		}
@@ -698,6 +721,21 @@ func New(opts Options) (_ *Server, err error) {
 		return nil, err
 	}
 
+	// What grants access is loaded from a seed only once (see seeded.Record).
+	var seeds *seeded.Record
+	if opts.Repo != "" || opts.StatePath != "" {
+		if seeds, err = seeded.Open(st, adminFresh); err != nil {
+			return nil, err
+		}
+		for _, p := range plans {
+			if p.create {
+				if err := seeds.CreatedOrg(p.name); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
 	// Load a chef-repo into the first organization, if configured.
 	if opts.Repo != "" {
 		if len(opts.Orgs) == 0 {
@@ -710,7 +748,7 @@ func New(opts Options) (_ *Server, err error) {
 		if !ok {
 			return nil, fmt.Errorf("repo target org %q not found", opts.Orgs[0])
 		}
-		if _, err := repo.Load(org, opts.Repo); err != nil {
+		if _, err := repo.LoadRecorded(org, opts.Repo, seeds); err != nil {
 			return nil, fmt.Errorf("load repo %q: %w", opts.Repo, err)
 		}
 	}
@@ -719,9 +757,13 @@ func New(opts Options) (_ *Server, err error) {
 	// configured. Orgs already bootstrapped above are loaded into; any extra
 	// orgs present in the state directory are created on the fly.
 	if opts.StatePath != "" {
-		if _, err := state.Load(st, opts.StatePath); err != nil {
+		if _, err := state.LoadRecorded(st, opts.StatePath, seeds); err != nil {
 			return nil, fmt.Errorf("load state %q: %w", opts.StatePath, err)
 		}
+	}
+
+	if err := seeds.Done(opts.Logger); err != nil {
+		return nil, err
 	}
 
 	// Under enforcement every object needs the ACL erchef would have created

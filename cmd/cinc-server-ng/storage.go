@@ -31,6 +31,9 @@ func storageCommand(args []string, out io.Writer) error {
 		fmt.Fprintln(out, storageUsage)
 		return errors.New("storage: name a command")
 	}
+	for _, w := range unknownEnv(os.Environ()) {
+		fmt.Fprintln(out, w)
+	}
 	switch args[0] {
 	case "status":
 		return storageStatus(args[1:], out)

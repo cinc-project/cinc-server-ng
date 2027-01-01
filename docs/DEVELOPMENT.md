@@ -57,7 +57,10 @@ Two representations of the same realistic dataset live under `dev/`:
 `make dev-db` bakes the base seed, runs `seedgen`, and bakes the expansion on
 top — **additively**, so re-running preserves the existing `pivotal` key (a
 console's webui key keeps working) and any runtime data. Use `make dev-db-reset`
-for a clean rebuild from scratch (which rotates the key).
+for a clean rebuild from scratch (which rotates the key). A user, member, client
+or group that is already in the database is not loaded again (see
+`internal/seeded`), so an edit to one in the seed needs `make dev-db-reset`, as
+does one added to the seed of a database that an older version made.
 
 ```sh
 make dev-db          # additive rebuild (key-stable)

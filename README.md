@@ -268,6 +268,19 @@ synthesized manifest. As with `knife upload`, directories at a cookbook's root
 whose names begin with a dot (`.git`, `.kitchen`) are left out, as are paths
 matched by the nearest `chefignore` at or above the cookbook directory.
 
+The directory is loaded at every start, over what the store holds, with one
+exception: a client is loaded only once. With `--storage sqlite`, a client that
+was deleted over the API, or given another key, therefore stays so after a
+restart. To change a client that has been loaded, use the API: editing its file
+has no effect. A client that was in the store before it was first seen in the
+directory is not replaced, and the server logs a warning that names it. The
+store remembers the names of what it loaded, and nothing else about it.
+
+A store written by a version that kept no such record cannot say whether a client
+that is missing was deleted or is new. At its first start with `--repo`, no
+missing client is loaded, and a warning names them: create over the API those you
+want. Clients added to the directory after that start are loaded.
+
 ## Persistence and storage
 
 By default cinc-server-ng keeps all state in memory: the ephemeral chef-zero
@@ -283,7 +296,9 @@ SQLite database:
 `--db <path>`. Both flags also read from the environment
 (`CINC_SERVER_NG_STORAGE`, `CINC_SERVER_NG_DB`), which is handy in containers.
 Giving `--db` without `--storage sqlite` is an error, since nothing would be
-written to the file.
+written to the file. A `CINC_SERVER_NG_` variable that the server does not know,
+such as a misspelled one, is reported by a warning at startup. An argument that
+belongs to no flag is an error: write `--no-auth=false`, not `--no-auth false`.
 
 A storage's options, which `--help` lists, are given as `--storage-opt
 name=value` or in the environment as `CINC_SERVER_NG_STORAGE_OPT_<NAME>`; a flag
@@ -299,7 +314,11 @@ created with mode `0600`, whatever the umask. On open, group and other
 permissions are removed from an existing database and its sidecar files, so a
 database created by an earlier version is tightened on upgrade. If the server
 cannot do that (it does not own the file), it refuses to start rather than run
-with a readable database; `chown` the file to the server's user.
+with a readable database; `chown` the file to the server's user. Run the
+`storage` commands as that user too, such as with `sudo -u cinc-server-ng`. Root
+may run them, and leaves the files to the database's owner, but refuses to follow
+a symbolic link to the database that another user controls: that user could point
+it at one of the system's files.
 
 **High write throughput.** Concurrently-pending writes are batched into shared
 transactions (group commit), amortizing SQLite's per-commit cost. Under
@@ -423,6 +442,16 @@ missing rows, or give the superuser a new key:
 ```sh
 cinc-server-ng storage reset-credentials --storage sqlite --db cinc.db \
   --key-out admin.pem
+```
+
+The database must exist. For the service that the packages install, stop it and
+run the command as its user:
+
+```sh
+sudo systemctl stop cinc-server-ng
+sudo -u cinc-server-ng cinc-server-ng storage reset-credentials --storage sqlite \
+  --db /var/lib/cinc-server-ng/cinc.db --key-out /etc/cinc-server-ng/keys/pivotal.pem
+sudo systemctl start cinc-server-ng
 ```
 
 Restoring an old backup also restores the keys and memberships revoked since.
