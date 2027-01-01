@@ -227,6 +227,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Request-Id $request_id;   # one ID in both logs
         proxy_read_timeout 300s;
         proxy_request_buffering off;       # stream cookbook uploads
     }
@@ -261,6 +262,52 @@ chef.example.com {
   and `--tls-key`; health check over HTTPS to `/_status`. A TLS listener on the
   NLB terminates there instead, which behaves like the ALB case but without
   `X-Forwarded-Proto`, so set `--external-url`.
+
+## Logs
+
+The server logs to standard error, and prints its startup banner to standard
+output. `--log-level` (`debug`, `info`, `warn`, `error`) and `--log-format`
+(`text`, `json`) control the log; `CINC_SERVER_NG_LOG_LEVEL` and
+`CINC_SERVER_NG_LOG_FORMAT` are their variables. The banner, and the error of a
+server that cannot start, are plain text in either format.
+
+**Failed requests.** Each request answered with a `5xx` is one line:
+
+| Field | |
+| --- | --- |
+| `method`, `path`, `status`, `duration_ms` | The request. The path is logged without its query, which can hold the signature of a cookbook file's URL. |
+| `error` | The cause. The client is told only `internal service error`. |
+| `actor`, `actor_type` | The user or client whose signature was verified. Until one is, `claimed_actor` is the name that the request gives. |
+| `route` | The route, as in the metric `cinc_server_ng_http_server_errors_total{route}`. |
+| `request_id` | See below. |
+| `remote_request_id` | The ID of the chef-client run, which chef-client prints at log level `debug` as `request_id`. |
+| `stack` | For a bug in the server that made a request panic. |
+
+A `500` is logged at `error` and a `503` at `warn`. While the server refuses every
+request (see [Health checks and draining](#3-health-checks-and-draining)), or its
+health check fails, that is a `warn` at most once a minute and otherwise `debug`:
+watch `cinc_server_ng_http_requests_total{outcome="5xx"}` for how many there are.
+A request whose client hung up first is logged at `debug`, unless it was a write,
+which the server carries on with.
+
+**Request IDs.** Every answer has an `X-Request-Id`, and so has every line logged
+about that request. A proxy can choose it by sending the header, as the nginx
+example above does; an ID longer than 128 characters, or with characters other
+than letters, digits and `-_.:+/=`, is replaced.
+
+**Access log.** `--access-log` (`CINC_SERVER_NG_ACCESS_LOG=true`) logs every other
+request too, with the same fields, at level `info`. The server sends itself a few
+requests when it starts, which have the request ID `prewarm`.
+
+**Storage.** A write that SQLite fails is logged once, as `sqlite write failed`,
+with its `operation`, its `error`, `waited_ms` (how long it waited for its turn to
+write) and `took_ms` (how long it then ran). `SQLITE_BUSY` means that another
+process, such as a backup, held the database's write lock. With group commit,
+`batch` is how many writes shared the commit. The requests that failed because of
+it have their own lines.
+
+Request bodies, `Authorization` headers, keys and passwords are never logged, and
+long values are cut short.
 
 ## Moving clients to SHA-256
 

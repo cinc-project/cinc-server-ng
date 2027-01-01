@@ -18,7 +18,7 @@ func TestCloseDrainsQueuedWrites(t *testing.T) {
 	const queued = 5
 	results := make(chan error, queued+1)
 	go func() {
-		results <- b.cw.submit(func(*Backend) error {
+		results <- b.cw.submit("put", func(*Backend) error {
 			close(running)
 			<-release
 			return nil
@@ -26,7 +26,7 @@ func TestCloseDrainsQueuedWrites(t *testing.T) {
 	}()
 	<-running
 	for range queued {
-		go func() { results <- b.cw.submit(func(*Backend) error { return nil }) }()
+		go func() { results <- b.cw.submit("put", func(*Backend) error { return nil }) }()
 	}
 	for len(b.cw.ch) < queued {
 		time.Sleep(time.Millisecond)

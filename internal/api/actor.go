@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
@@ -814,7 +815,9 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 		if rename {
 			// The move rewrites group membership, so it is ordered against
 			// revocations like any membership write (see groupmembers.go).
-			unlock := a.membership.Lock(org.Name())
+			// Released before the answer is made, or by a panic.
+			unlock := sync.OnceFunc(a.membership.Lock(org.Name()))
+			defer unlock()
 			// Recheck under the lock: a racing rename onto the same name
 			// passed the check above too, and the loser should be refused
 			// here rather than by a failed transaction.
@@ -826,6 +829,8 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			release := func() {}
 			if err == nil && !taken {
 				release, taken, err = a.claimEmail(newEmail, name)
+				release = sync.OnceFunc(release)
+				defer release()
 			}
 			switch {
 			case err != nil:

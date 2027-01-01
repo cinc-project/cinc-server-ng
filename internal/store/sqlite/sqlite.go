@@ -9,15 +9,17 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store/connector"
-	_ "modernc.org/sqlite"
+	driver "modernc.org/sqlite"
 )
 
 // A migration is a single, ordered, forward-only schema change. The migrations
@@ -129,6 +131,8 @@ type Backend struct {
 	cw *coalescer
 
 	own *owner // set only on the top-level Backend
+
+	logger *slog.Logger // set only on the top-level Backend
 }
 
 // Option configures an optional Backend behavior at Open time.
@@ -137,6 +141,7 @@ type Option func(*config)
 // config holds the resolved Open options.
 type config struct {
 	groupCommit bool
+	logger      *slog.Logger
 	noLock      bool // set by tests: behave as where file locks do not work
 }
 
@@ -152,10 +157,16 @@ func WithGroupCommit() Option {
 	return func(c *config) { c.groupCommit = true }
 }
 
+// WithLogger sets where writes that SQLite fails are logged. The default is
+// nowhere.
+func WithLogger(l *slog.Logger) Option {
+	return func(c *config) { c.logger = l }
+}
+
 // Open opens (creating if needed) a SQLite database at path and applies migrations.
 // path is a file path; ":memory:" yields an ephemeral database (mainly for tests).
 func Open(path string, opts ...Option) (*Backend, error) {
-	var cfg config
+	cfg := config{logger: slog.New(slog.DiscardHandler)}
 	for _, o := range opts {
 		o(&cfg)
 	}
@@ -188,7 +199,7 @@ func Open(path string, opts ...Option) (*Backend, error) {
 	// a single connection turns that into a cheap in-process queue: writes serialize
 	// on Go's connection mutex instead of spinning inside SQLite.
 	db.SetMaxOpenConns(1)
-	b := &Backend{db: db, q: db, rdb: db, rq: db, own: own}
+	b := &Backend{db: db, q: db, rdb: db, rq: db, own: own, logger: cfg.logger}
 
 	// WAL admits many readers concurrently with the single writer. Capping the
 	// writer pool to one connection is right for writes, but forcing reads through
@@ -237,6 +248,8 @@ func Open(path string, opts ...Option) (*Backend, error) {
 // the ordinary tx-fallback code path); done receives the write's result once the
 // batch the job rode commits.
 type writeJob struct {
+	op    string    // the name of the write, for the log
+	at    time.Time // when it was submitted
 	apply func(tb *Backend) error
 	done  chan error
 }
@@ -270,11 +283,12 @@ func newCoalescer(b *Backend) *coalescer {
 
 // submit enqueues apply and blocks until its batch commits, returning the write's
 // result (including the commit error, if the batch failed to commit).
-func (c *coalescer) submit(apply func(tb *Backend) error) error {
-	j := &writeJob{apply: apply, done: make(chan error, 1)}
+func (c *coalescer) submit(op string, apply func(tb *Backend) error) error {
+	j := &writeJob{op: op, at: time.Now(), apply: apply, done: make(chan error, 1)}
 	c.mu.RLock()
 	if c.closed {
 		c.mu.RUnlock()
+		c.b.logFailed(failedWrite{op: op, err: errClosed})
 		return connector.NotApplied(errClosed)
 	}
 	c.ch <- j
@@ -322,7 +336,12 @@ func (c *coalescer) txView(tx *sql.Tx) *Backend {
 // a job run again would answer for the second run (a delete would find nothing to delete).
 func (c *coalescer) runBatch(batch []*writeJob) {
 	tx, err := c.b.begin(context.Background())
+	began := time.Now()
+	failed := func(err error) {
+		c.b.logFailed(failedWrite{op: opsOf(batch), err: err, waited: began.Sub(batch[0].at), took: time.Since(began), batch: len(batch)})
+	}
 	if err != nil {
+		failed(err)
 		c.fail(batch, err)
 		return
 	}
@@ -337,6 +356,7 @@ func (c *coalescer) runBatch(batch []*writeJob) {
 		}
 	}
 	if err := tx.Commit(); err != nil {
+		failed(err)
 		c.fail(batch, err)
 		return
 	}
@@ -352,17 +372,24 @@ func (c *coalescer) runBatch(batch []*writeJob) {
 func (c *coalescer) runIsolated(batch []*writeJob) {
 	for _, j := range batch {
 		tx, err := c.b.begin(context.Background())
+		began := time.Now()
+		failed := func(err error) {
+			c.b.logFailed(failedWrite{op: j.op, err: err, waited: began.Sub(j.at), took: time.Since(began), batch: len(batch)})
+		}
 		if err != nil {
+			failed(err)
 			j.done <- err
 			continue
 		}
 		err = j.apply(c.txView(tx))
 		if err != nil && !noOp(err) {
 			tx.Rollback()
+			failed(err)
 			j.done <- connector.NotApplied(err)
 			continue
 		}
 		if cerr := tx.Commit(); cerr != nil {
+			failed(cerr)
 			j.done <- cerr
 		} else {
 			j.done <- err
@@ -465,11 +492,12 @@ func (b *Backend) queryRow(st *sql.Stmt, query string, args ...any) *sql.Row {
 // may run more than once if a job in its batch fails and the rest are retried,
 // so it must be safe to repeat: every write method here is (it only issues SQL
 // and overwrites any captured result).
-func (b *Backend) coalesce(fn func(tb *Backend) error) error {
+// op names the write in the log.
+func (b *Backend) coalesce(op string, fn func(tb *Backend) error) error {
 	if b.cw != nil {
-		return b.cw.submit(fn)
+		return b.cw.submit(op, fn)
 	}
-	return b.atomically(fn)
+	return b.atomically(op, fn)
 }
 
 // Connector describes the SQLite store.
@@ -483,7 +511,7 @@ var Connector = connector.Connector{
 		{Name: "group_commit", Type: connector.Bool, Default: "true", Public: true, Doc: "batch concurrent writes into shared commits: much higher write throughput and far better tail latency under fleet load, at a few microseconds more for a lone write"},
 	},
 	Open: func(_ context.Context, o connector.Options) (connector.Backend, error) {
-		var opts []Option
+		opts := []Option{WithLogger(o.Logger())}
 		if o.Bool("group_commit") {
 			opts = append(opts, WithGroupCommit())
 		}
@@ -610,7 +638,7 @@ func (b *Backend) Get(ctx context.Context, org, coll, key string) ([]byte, bool,
 
 func (b *Backend) Put(ctx context.Context, org, coll, key string, val []byte, st connector.Stamp) error {
 	at, by := nanos(st.At), text(st.By)
-	return b.coalesce(func(tb *Backend) error {
+	return b.coalesce("put", func(tb *Backend) error {
 		res, err := tb.q.Exec(sqlObjPut, org, coll, key, val, at, at, by)
 		return orgWritten(res, err)
 	})
@@ -634,7 +662,7 @@ func orgWritten(res sql.Result, err error) error {
 
 func (b *Backend) Create(ctx context.Context, org, coll, key string, val []byte, st connector.Stamp) error {
 	at, by := nanos(st.At), text(st.By)
-	return b.coalesce(func(tb *Backend) error {
+	return b.coalesce("create", func(tb *Backend) error {
 		res, err := tb.q.Exec(sqlObjCreate, org, coll, key, val, at, at, by)
 		if err != nil {
 			return err
@@ -661,8 +689,8 @@ func (b *Backend) Create(ctx context.Context, org, coll, key string, val []byte,
 // conflict (or a missing org) is found before anything is stored, as a batch
 // needs of a job it does not roll back for (see noOp).
 func (b *Backend) CreateAll(ctx context.Context, org string, writes []connector.Write, st connector.Stamp) error {
-	return b.coalesce(func(tb *Backend) error {
-		return tb.atomically(func(tb *Backend) error {
+	return b.coalesce("create_all", func(tb *Backend) error {
+		return tb.atomically("create_all", func(tb *Backend) error {
 			if err := tb.Create(ctx, org, writes[0].Collection, writes[0].Key, writes[0].Value, st); err != nil {
 				return err
 			}
@@ -678,7 +706,7 @@ func (b *Backend) CreateAll(ctx context.Context, org string, writes []connector.
 
 func (b *Backend) Update(ctx context.Context, org, coll, key string, val []byte, st connector.Stamp) error {
 	at, by := nanos(st.At), text(st.By)
-	return b.coalesce(func(tb *Backend) error {
+	return b.coalesce("update", func(tb *Backend) error {
 		res, err := tb.q.Exec(sqlObjUpdate, val, at, by, org, coll, key)
 		return objectWritten(res, err)
 	})
@@ -728,7 +756,7 @@ func (b *Backend) Meta(ctx context.Context, org, coll, key string) (connector.Me
 }
 
 func (b *Backend) SetMeta(ctx context.Context, org, coll, key string, m connector.Meta) error {
-	return b.coalesce(func(tb *Backend) error {
+	return b.coalesce("set_meta", func(tb *Backend) error {
 		res, err := tb.q.Exec(sqlObjSetMeta, nanos(m.CreatedAt), nanos(m.UpdatedAt), text(m.UpdatedBy), org, coll, key)
 		return objectWritten(res, err)
 	})
@@ -760,7 +788,7 @@ func text(s string) any {
 func (b *Backend) Delete(ctx context.Context, org, coll, key string) ([]byte, bool, error) {
 	var old []byte
 	var existed bool
-	err := b.coalesce(func(tb *Backend) error {
+	err := b.coalesce("delete", func(tb *Backend) error {
 		old, existed = nil, false
 		var body []byte
 		err := tb.q.QueryRow(sqlObjDelete, org, coll, key).Scan(&body)
@@ -833,7 +861,7 @@ func (b *Backend) Collections(ctx context.Context, org string) ([]string, error)
 }
 
 func (b *Backend) PutBlob(ctx context.Context, org, checksum string, data []byte) error {
-	return b.coalesce(func(tb *Backend) error {
+	return b.coalesce("put_blob", func(tb *Backend) error {
 		return orgWritten(tb.q.Exec(sqlBlobPut, org, checksum, data))
 	})
 }
@@ -860,7 +888,7 @@ func (b *Backend) HasBlob(ctx context.Context, org, checksum string) (bool, erro
 }
 
 func (b *Backend) DeleteBlob(ctx context.Context, org, checksum string) error {
-	return b.coalesce(func(tb *Backend) error {
+	return b.coalesce("delete_blob", func(tb *Backend) error {
 		_, err := tb.q.Exec(sqlBlobDelete, org, checksum)
 		return err
 	})
@@ -869,8 +897,8 @@ func (b *Backend) DeleteBlob(ctx context.Context, org, checksum string) error {
 // CreateOrg records the org and, in the same transaction, discards any rows
 // held under its name, so the new org starts empty.
 func (b *Backend) CreateOrg(ctx context.Context, name string) error {
-	return b.coalesce(func(tb *Backend) error {
-		return tb.atomically(func(tb *Backend) error {
+	return b.coalesce("create_org", func(tb *Backend) error {
+		return tb.atomically("create_org", func(tb *Backend) error {
 			res, err := tb.q.Exec(`INSERT INTO orgs(name) VALUES(?) ON CONFLICT(name) DO NOTHING`, name)
 			if err != nil {
 				return err
@@ -889,11 +917,11 @@ func (b *Backend) CreateOrg(ctx context.Context, name string) error {
 
 // atomically runs fn in a transaction: the one b is already bound to, or a
 // new one on the writer pool.
-func (b *Backend) atomically(fn func(tb *Backend) error) error {
+func (b *Backend) atomically(op string, fn func(tb *Backend) error) error {
 	if _, pool := b.q.(*sql.DB); !pool {
 		return fn(b)
 	}
-	return b.Tx(context.Background(), func(tx connector.Tx) error { return fn(tx.(*Backend)) })
+	return b.transact(context.Background(), op, func(tx connector.Tx) error { return fn(tx.(*Backend)) })
 }
 
 // dropRows deletes every object and blob held under org.
@@ -907,8 +935,8 @@ func (b *Backend) dropRows(org string) error {
 
 func (b *Backend) DeleteOrg(ctx context.Context, name string) (bool, error) {
 	var existed bool
-	err := b.coalesce(func(tb *Backend) error {
-		return tb.atomically(func(tb *Backend) error {
+	err := b.coalesce("delete_org", func(tb *Backend) error {
+		return tb.atomically("delete_org", func(tb *Backend) error {
 			res, err := tb.q.Exec(`DELETE FROM orgs WHERE name=?`, name)
 			if err != nil {
 				return err
@@ -958,18 +986,78 @@ func (b *Backend) HasOrg(ctx context.Context, name string) (bool, error) {
 // queries through the transaction, so it observes its own writes and nothing is
 // visible to other connections until commit.
 func (b *Backend) Tx(ctx context.Context, fn func(tx connector.Tx) error) error {
+	return b.transact(ctx, "transaction", fn)
+}
+
+// transact is Tx for the write op.
+func (b *Backend) transact(ctx context.Context, op string, fn func(tx connector.Tx) error) error {
+	asked := time.Now()
 	sqlTx, err := b.begin(ctx)
+	began := time.Now()
+	failed := func(err error) {
+		b.logFailed(failedWrite{op: op, err: err, waited: began.Sub(asked), took: time.Since(began)})
+	}
 	if err != nil {
+		failed(err)
 		return err
 	}
+	// For an fn that panics, too: the writer pool's one connection would
+	// otherwise never come back, and every write would wait for it. After a
+	// commit this does nothing.
+	defer sqlTx.Rollback()
 	// Inside the transaction both reads and writes use the tx connection so it
 	// observes its own uncommitted writes (the reader pool would only see the last
 	// committed snapshot).
 	if err := fn(&Backend{db: b.db, rdb: b.rdb, q: sqlTx, rq: sqlTx}); err != nil {
-		_ = sqlTx.Rollback()
+		// Any other error is the caller's way to call the transaction off.
+		if _, ok := errors.AsType[*driver.Error](err); ok {
+			failed(err)
+		}
 		return err
 	}
-	return sqlTx.Commit()
+	if err := sqlTx.Commit(); err != nil {
+		failed(err)
+		return err
+	}
+	return nil
+}
+
+// failedWrite is a write, or a batch of them, that SQLite did not carry out.
+type failedWrite struct {
+	op  string
+	err error
+	// waited is the time until the write had the one connection that writes,
+	// and took the time after that, in which SQLite may wait for a lock that
+	// another process holds.
+	waited, took time.Duration
+	batch        int // how many writes shared the commit; 0 without group commit
+}
+
+// logFailed logs f, here where its timing and batch are known, unless its error
+// is one that the server expects. The error that says another process owns the
+// database is one of those: losing the store is reported through Lost.
+func (b *Backend) logFailed(f failedWrite) {
+	if noOp(f.err) || errors.Is(f.err, connector.ErrRetry) || errors.Is(f.err, connector.ErrNotOwner) ||
+		errors.Is(f.err, context.Canceled) {
+		return
+	}
+	attrs := []any{"operation", f.op, "error", f.err,
+		"waited_ms", float64(f.waited.Microseconds()) / 1000, "took_ms", float64(f.took.Microseconds()) / 1000}
+	if f.batch > 0 {
+		attrs = append(attrs, "batch", f.batch)
+	}
+	b.logger.Error("sqlite write failed", attrs...)
+}
+
+// opsOf names the distinct writes in batch.
+func opsOf(batch []*writeJob) string {
+	var ops []string
+	for _, j := range batch {
+		if !slices.Contains(ops, j.op) {
+			ops = append(ops, j.op)
+		}
+	}
+	return strings.Join(ops, ",")
 }
 
 // Ping implements connector.Backend: the writer pool must reach the database, and a

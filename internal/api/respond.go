@@ -86,8 +86,11 @@ func writeError(w http.ResponseWriter, status int, messages ...string) {
 		status, messages = http.StatusBadRequest, []string{nameTooLongMessage}
 	}
 	if status == http.StatusInternalServerError {
-		logCause(w, messages)
-		messages = []string{internalErrorMessage}
+		WriteInternalError(w, messages...)
+		return
+	}
+	if status > http.StatusInternalServerError {
+		noteCause(w, messages...)
 	}
 	writeJSON(w, status, map[string]any{"error": messages})
 }

@@ -112,7 +112,7 @@ func (a *API) authenticateUser(w http.ResponseWriter, r *http.Request) {
 	stored, ok, err := global.Get(PasswordsCollection, name)
 	if errors.Is(err, sealed.ErrUnreadable) {
 		// Only this user is out, until their password is set again.
-		a.log().Error("a user cannot log in", "user", name, "error", err)
+		a.log().Error("a user cannot log in", "user", ClipForLog(name), "error", err, "request_id", RequestID(w))
 		ok, err = false, nil
 	}
 	if err != nil {

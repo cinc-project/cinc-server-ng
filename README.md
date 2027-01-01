@@ -481,6 +481,7 @@ is keeping up with a fleet:
 | Metric | Why it matters |
 | --- | --- |
 | `cinc_server_ng_http_requests_total{outcome}` | Request rate split by `2xx`/`3xx`/`4xx`/`5xx`, with `401` broken out, because rejected credentials mean something different from bad requests. |
+| `cinc_server_ng_http_server_errors_total{route}` | Which endpoint the `5xx` answers come from. The route is the pattern, such as `GET /organizations/{org}/nodes/{name}`, and never the path, so there are only so many. |
 | `cinc_server_ng_http_request_duration_seconds` | Latency as a histogram. A mean hides the stalls; the buckets do not. |
 | `cinc_server_ng_store_reads_total` / `_writes_total` / `_deletes_total` | Read amplification is what limits throughput on a durable backend: the check-in path costs several reads per write, so watch the ratio, not just the totals. |
 | `cinc_server_ng_store_scans_total` | Collection scans. A rising rate means work that grows with the size of your data. |
@@ -495,6 +496,25 @@ is not measurable on a realistic authenticated one.
 
 Embedding programs can read the same numbers directly with `srv.Metrics()`
 instead of going through HTTP.
+
+## Logging
+
+The server logs to standard error. Every request that it fails to serve is one
+line, with the cause that the client is not told, who made the request, and a
+request ID that the client was sent too, as `X-Request-Id`:
+
+```
+2026/12/31 10:15:02 ERROR internal server error method=PUT path=/organizations/acme/nodes/web1 status=500 error="database is locked (5) (SQLITE_BUSY)" duration_ms=3.637 actor=web1 actor_type=client route="PUT /organizations/{org}/nodes/{name}" request_id=6f1c0a4be2d94b0f8c5f2a7d1e3b9a60
+```
+
+| Flag | Environment | |
+| --- | --- | --- |
+| `--log-level` | `CINC_SERVER_NG_LOG_LEVEL` | `debug`, `info` (default), `warn` or `error` |
+| `--log-format` | `CINC_SERVER_NG_LOG_FORMAT` | `text` (default), or `json` for one object per line |
+| `--access-log` | `CINC_SERVER_NG_ACCESS_LOG` | also log every other request, at level `info` |
+
+[Logs](docs/DEPLOYMENT.md#logs) says more about what is logged. Embedding
+programs set `Options.Logger` and `Options.AccessLog`.
 
 ## Docker
 

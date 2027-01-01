@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -72,6 +74,10 @@ type cliFlags struct {
 	maxFileSize     int64
 	bodyTimeout     time.Duration
 	maxConnections  int
+
+	logLevel  slog.Level
+	logFormat string
+	accessLog bool
 }
 
 // hiddenFlags are registered and functional but omitted from usage/help output
@@ -117,6 +123,10 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.Int64Var(&f.maxFileSize, "max-file-size", server.DefaultMaxFileStoreBytes, "largest cookbook file, in bytes, accepted at the file store (413 above it); negative for no limit")
 	fs.DurationVar(&f.bodyTimeout, "body-timeout", server.DefaultBodyTimeout, "how long a client may take to send an API request body, which is read before its signature is checked; a cookbook file upload is instead cut off only after sending nothing for this long. Negative for no limit")
 	fs.IntVar(&f.maxConnections, "max-connections", 0, "most client connections held open at once; more wait to be accepted until one closes. 0 for no limit")
+	logLevel := fs.String("log-level", envOr("CINC_SERVER_NG_LOG_LEVEL", "info"), "least severe messages to log: debug, info, warn or error")
+	fs.StringVar(&f.logFormat, "log-format", envOr("CINC_SERVER_NG_LOG_FORMAT", "text"), "format of the log, which goes to standard error: text, or json for one JSON object per line")
+	accessLog, accessLogErr := strconv.ParseBool(envOr("CINC_SERVER_NG_ACCESS_LOG", "false"))
+	fs.BoolVar(&f.accessLog, "access-log", accessLog, "log every request, at level info, and not only those the server fails to serve")
 	fs.StringVar(&f.bootstrapUser, "bootstrap-user", "", "create this user at startup as the first console admin: a password user in server-admins and a member and admin of every --orgs org. Its password comes from --bootstrap-password-file or CINC_SERVER_NG_BOOTSTRAP_PASSWORD. If the user already exists (a restart on --storage sqlite), its password and profile are left unchanged and only its memberships are ensured, and only if it is the user the bootstrap created")
 	fs.StringVar(&f.bootstrapPasswordFile, "bootstrap-password-file", "", "file holding the --bootstrap-user password (one trailing newline is dropped); takes precedence over CINC_SERVER_NG_BOOTSTRAP_PASSWORD")
 	fs.StringVar(&f.bootstrapEmail, "bootstrap-email", "", "email address for --bootstrap-user (default \"<user>@localhost.localdomain\")")
@@ -149,6 +159,18 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	}
 	if v := f.minSignVersion; v != "1.0" && v != "1.1" && v != "1.3" {
 		return nil, fmt.Errorf("--min-sign-version must be 1.0, 1.1 or 1.3, not %q", v)
+	}
+	switch *logLevel {
+	case "debug", "info", "warn", "error":
+		_ = f.logLevel.UnmarshalText([]byte(*logLevel)) // it knows these four
+	default:
+		return nil, fmt.Errorf("--log-level must be debug, info, warn or error, not %q", *logLevel)
+	}
+	if f.logFormat != "text" && f.logFormat != "json" {
+		return nil, fmt.Errorf("--log-format must be text or json, not %q", f.logFormat)
+	}
+	if accessLogErr != nil {
+		return nil, fmt.Errorf("CINC_SERVER_NG_ACCESS_LOG must be true or false, not %q", os.Getenv("CINC_SERVER_NG_ACCESS_LOG"))
 	}
 	if *storageWait == "forever" {
 		f.storageWait = server.WaitForever
@@ -223,6 +245,7 @@ func run(args []string, out io.Writer) error {
 	}
 
 	opts := f.serverOptions(webuiKey)
+	opts.Logger = newLogger(f.logLevel, f.logFormat, os.Stderr)
 
 	// --init seeds the store (bootstrap plus any --state/--repo load happened in
 	// server.New) and exits without serving, leaving a populated database behind.
@@ -262,6 +285,16 @@ func run(args []string, out io.Writer) error {
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
 	return serveUntilSignal(run, sigs, f.shutdownDelay, f.shutdownTimeout, out)
+}
+
+// newLogger returns the server's log. Text is the format of the log package,
+// which goes wherever that one does: to standard error.
+func newLogger(level slog.Level, format string, w io.Writer) *slog.Logger {
+	if format == "json" {
+		return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level}))
+	}
+	slog.SetLogLoggerLevel(level)
+	return slog.Default()
 }
 
 // saveAdminKey writes the superuser's private key to --key-out, if given.
@@ -494,5 +527,7 @@ func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
 		MaxFileStoreBytes: f.maxFileSize,
 		BodyTimeout:       f.bodyTimeout,
 		MaxConnections:    f.maxConnections,
+
+		AccessLog: f.accessLog,
 	}
 }
