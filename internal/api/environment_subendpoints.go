@@ -69,10 +69,10 @@ func filteredCookbookVersions(org *store.Org, constraints map[string]string) (ma
 	}
 	out := map[string][]string{}
 	for name, versions := range cv {
-		constraint := constraints[name]
+		allowed := parseConstraint(constraints[name])
 		var kept []string
 		for _, v := range versions {
-			if satisfiesConstraint(v, constraint) {
+			if allowed.ver == nil || allowed.allows(parseVersion(v)) {
 				kept = append(kept, v)
 			}
 		}
@@ -350,7 +350,7 @@ func (a *API) envCookbookVersions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	manifests, failure, err := solveRunList(r.Context(), org, available, items)
+	manifests, failure, err := a.solveRunList(r.Context(), org, available, items)
 	switch {
 	case errors.Is(err, errDepsolverTimeout):
 		// The timeout message has no unsatisfiable item to name.

@@ -73,6 +73,7 @@ type cliFlags struct {
 	maxRequestSize  int64
 	maxFileSize     int64
 	bodyTimeout     time.Duration
+	sendTimeout     time.Duration
 	maxConnections  int
 
 	logLevel  slog.Level
@@ -122,6 +123,7 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.Int64Var(&f.maxRequestSize, "max-request-size", server.DefaultMaxBodyBytes, "largest API request body, in bytes, accepted (413 above it, as opscode_erchef['max_request_size']); negative for no limit")
 	fs.Int64Var(&f.maxFileSize, "max-file-size", server.DefaultMaxFileStoreBytes, "largest cookbook file, in bytes, accepted at the file store (413 above it); negative for no limit")
 	fs.DurationVar(&f.bodyTimeout, "body-timeout", server.DefaultBodyTimeout, "how long a client may take to send an API request body, which is read before its signature is checked; a cookbook file upload is instead cut off only after sending nothing for this long. Negative for no limit")
+	fs.DurationVar(&f.sendTimeout, "send-timeout", server.DefaultSendTimeout, "how long a client may take nothing of a response before it is cut off; the whole of one may take any time. Negative for no limit")
 	fs.IntVar(&f.maxConnections, "max-connections", 0, "most client connections held open at once; more wait to be accepted until one closes. 0 for no limit")
 	logLevel := fs.String("log-level", envOr("CINC_SERVER_NG_LOG_LEVEL", "info"), "least severe messages to log: debug, info, warn or error")
 	fs.StringVar(&f.logFormat, "log-format", envOr("CINC_SERVER_NG_LOG_FORMAT", "text"), "format of the log, which goes to standard error: text, or json for one JSON object per line")
@@ -536,6 +538,7 @@ func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
 		MaxBodyBytes:      f.maxRequestSize,
 		MaxFileStoreBytes: f.maxFileSize,
 		BodyTimeout:       f.bodyTimeout,
+		SendTimeout:       f.sendTimeout,
 		MaxConnections:    f.maxConnections,
 
 		AccessLog: f.accessLog,

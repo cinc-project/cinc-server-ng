@@ -128,7 +128,7 @@ func (g depGraph) valid(items []depsolverItem, chosen map[string]string) bool {
 	}
 	for name, version := range chosen {
 		for _, dep := range g[name][version] {
-			if v, ok := chosen[dep.name]; !ok || !satisfiesConstraint(v, dep.constraint) {
+			if v, ok := chosen[dep.name]; !ok || !dep.constraint.allows(parseVersion(v)) {
 				return false
 			}
 		}
@@ -176,7 +176,7 @@ func TestDepsolverAgreesWithExhaustiveSearch(t *testing.T) {
 				for d := range 5 {
 					if d != c && rng.Intn(3) == 0 {
 						op := []string{"=", ">=", "<=", "<", ">", "~>"}[rng.Intn(6)]
-						deps = append(deps, cookbookDep{fmt.Sprintf("c%d", d), fmt.Sprintf("%s %d.0", op, 1+rng.Intn(3))})
+						deps = append(deps, cookbookDep{fmt.Sprintf("c%d", d), parseConstraint(fmt.Sprintf("%s %d.0", op, 1+rng.Intn(3)))})
 					}
 				}
 				vs[fmt.Sprintf("%d.0.0", v+1)] = deps
@@ -206,7 +206,7 @@ func TestDepsolverAgreesWithExhaustiveSearch(t *testing.T) {
 // An unsatisfiable cookbook behind many unrelated ones, each with many
 // versions, is found without trying every combination of them.
 func TestDepsolverSkipsIrrelevantChoices(t *testing.T) {
-	g := depGraph{"bad": {"1.0.0": {{"missing", ">= 0.0.0"}}}}
+	g := depGraph{"bad": {"1.0.0": {{"missing", parseConstraint(">= 0.0.0")}}}}
 	var items []depsolverItem
 	for i := range 40 {
 		name := fmt.Sprintf("c%02d", i)

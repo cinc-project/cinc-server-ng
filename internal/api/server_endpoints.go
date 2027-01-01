@@ -155,7 +155,7 @@ func (a *API) principalsByKey(org *store.Org, name string) ([]principalJSON, err
 			continue
 		}
 		pub, _ := chefjson.String(raw, "public_key")
-		keys, err := SigningKeys(src.scope, src.coll, name, pub, now)
+		keys, _, err := SigningKeys(src.scope, src.coll, name, pub, now)
 		if err != nil {
 			return nil, err
 		}

@@ -761,7 +761,7 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 		pub := bodyPublicKey(obj)
 		if regenerate {
 			pub = regenerated
-		} else if a.refuseSameNameKey(w, segment, newName, pub) {
+		} else if a.refuseSameNameKey(w, segment, newName, pub) || refuseLargeKey(w, org, segment, name, defaultKeyName, pub) {
 			return
 		}
 		// A rename takes the actor's keys to the new name, where they must

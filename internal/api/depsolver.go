@@ -15,7 +15,7 @@ import (
 // depsolverTimeout is erchef's default limit on one solve
 // (chef_depsolver's DEFAULT_DEPSOLVER_TIMEOUT). Version solving is
 // exponential in the worst case, so it needs one.
-var depsolverTimeout = 2 * time.Second
+const depsolverTimeout = 2 * time.Second
 
 // errDepsolverTimeout is a solve that ran out of time.
 var errDepsolverTimeout = errors.New("unable to solve dependencies in alotted time")
@@ -24,11 +24,17 @@ var errDepsolverTimeout = errors.New("unable to solve dependencies in alotted ti
 var errCookbookGone = errors.New("cookbook deleted during the solve")
 
 // cookbookDep is one entry of a cookbook's metadata.dependencies.
-type cookbookDep struct{ name, constraint string }
+type cookbookDep struct {
+	name       string
+	constraint constraint
+}
 
 // cookbookReq is one constraint put on a cookbook: by the chosen version of
 // another cookbook (from), or by a run list item when from is "".
-type cookbookReq struct{ constraint, from string }
+type cookbookReq struct {
+	constraint constraint
+	from       string
+}
 
 // depSolver picks one version of every cookbook a run list needs, so that each
 // satisfies every constraint the others' metadata puts on it. It prefers the
@@ -42,6 +48,9 @@ type cookbookReq struct{ constraint, from string }
 type depSolver struct {
 	ctx      context.Context
 	deadline time.Time
+	// turn, if set, makes a solve that goes on for long wait for its turn, no
+	// longer than until the deadline.
+	turn *turn
 	// versions holds each cookbook's candidates, newest first.
 	versions map[string][]string
 	// deps returns the dependencies of one cookbook version.
@@ -68,11 +77,11 @@ type depDeadEnd struct {
 func (s *depSolver) solve(items []depsolverItem) (chosen map[string]string, ok bool, err error) {
 	s.queue, s.reqs, s.chosen, s.deadEnd = nil, map[string][]cookbookReq{}, map[string]string{}, nil
 	for _, it := range items {
-		constraint := ""
+		var pin constraint
 		if it.version != "" {
-			constraint = "= " + it.version
+			pin = parseConstraint("= " + it.version)
 		}
-		s.require(it.cookbook, cookbookReq{constraint: constraint})
+		s.require(it.cookbook, cookbookReq{constraint: pin})
 	}
 	ok, _, err = s.search(0)
 	return s.chosen, ok, err
@@ -95,14 +104,20 @@ func (s *depSolver) search(i int) (ok bool, conflict map[string]bool, err error)
 	conflict = map[string]bool{}
 candidates:
 	for _, version := range s.versions[name] {
+		if s.turn != nil && s.turn.due() {
+			ctx, cancel := context.WithDeadline(s.ctx, s.deadline)
+			s.turn.wait(ctx)
+			cancel()
+		}
 		if s.ctx.Err() != nil {
 			return false, nil, s.ctx.Err()
 		}
 		if time.Now().After(s.deadline) {
 			return false, nil, errDepsolverTimeout
 		}
+		parsed := parseVersion(version)
 		for _, req := range s.reqs[name] {
-			if !satisfiesConstraint(version, req.constraint) {
+			if !req.constraint.allows(parsed) {
 				conflict[req.from] = true
 				continue candidates
 			}
@@ -113,7 +128,7 @@ candidates:
 		}
 		s.chosen[name] = version
 		for _, dep := range deps {
-			if v, ok := s.chosen[dep.name]; ok && !satisfiesConstraint(v, dep.constraint) {
+			if v, ok := s.chosen[dep.name]; ok && !dep.constraint.allows(parseVersion(v)) {
 				conflict[dep.name] = true
 				delete(s.chosen, name)
 				continue candidates
@@ -177,19 +192,16 @@ func (s *depSolver) describe(name string) *depDeadEnd {
 }
 
 // constraintString prints a constraint on a cookbook as dep_selector does.
-func constraintString(name, constraint string) string {
-	switch op, ver := splitConstraint(strings.TrimSpace(constraint)); {
-	case ver == "":
+func constraintString(name string, c constraint) string {
+	if c.ver.String() == "" {
 		return "(" + name + " >= 0.0.0)"
-	case op == "":
-		return "(" + name + " = " + ver + ")"
-	default:
-		return "(" + name + " " + op + " " + ver + ")"
 	}
+	return "(" + name + " " + c.String() + ")"
 }
 
 // manifestLoader reads the cookbook versions a solve looks at, each once. The
-// time it takes is not the solver's, so it is given back to the deadline.
+// time it takes is not the solver's, so it is given back to the deadline. Only
+// reading does not make a solve long, though: decoding keeps a CPU busy.
 type manifestLoader struct {
 	org    *store.Org
 	solver *depSolver
@@ -205,6 +217,7 @@ func (l *manifestLoader) deps(name, version string) ([]cookbookDep, error) {
 	start := time.Now()
 	defer func() { l.solver.deadline = l.solver.deadline.Add(time.Since(start)) }()
 	raw, ok, err := l.org.Get("cookbooks", key)
+	l.solver.turn.began = l.solver.turn.began.Add(time.Since(start))
 	if err != nil {
 		return nil, err
 	}
@@ -217,8 +230,8 @@ func (l *manifestLoader) deps(name, version string) ([]cookbookDep, error) {
 	}
 	var deps []cookbookDep
 	for dep, c := range manifestDependencies(m) {
-		constraint, _ := c.(string)
-		deps = append(deps, cookbookDep{name: dep, constraint: constraint})
+		text, _ := c.(string)
+		deps = append(deps, cookbookDep{dep, parseConstraint(text)})
 	}
 	// Map order would make the choice between equal solutions random.
 	slices.SortFunc(deps, func(a, b cookbookDep) int { return strings.Compare(a.name, b.name) })
@@ -228,8 +241,9 @@ func (l *manifestLoader) deps(name, version string) ([]cookbookDep, error) {
 
 // solveRunList solves items over the versions available in org. When there is
 // no solution it returns the failure to answer with instead.
-func solveRunList(ctx context.Context, org *store.Org, available map[string][]string, items []depsolverItem) (map[string][]byte, any, error) {
-	s := &depSolver{ctx: ctx, deadline: time.Now().Add(depsolverTimeout), versions: available}
+func (a *API) solveRunList(ctx context.Context, org *store.Org, available map[string][]string, items []depsolverItem) (map[string][]byte, any, error) {
+	s := &depSolver{ctx: ctx, deadline: time.Now().Add(a.solveTimeout), versions: available, turn: a.solves.start()}
+	defer s.turn.end()
 	l := &manifestLoader{org: org, solver: s, raw: map[string][]byte{}, parsed: map[string][]cookbookDep{}}
 	s.deps = l.deps
 	chosen, ok, err := s.solve(items)

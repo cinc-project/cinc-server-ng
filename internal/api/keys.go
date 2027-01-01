@@ -65,12 +65,28 @@ type SigningKey struct{ Name, PublicKey string }
 // at now: every key the keys API lists for it, minus the expired ones.
 // actorPublicKey is the public_key on the actor's record, which is the default
 // key unless a stored "default" row takes its place.
-func SigningKeys(org *store.Org, segment, name, actorPublicKey string, now time.Time) ([]SigningKey, error) {
-	var keys []SigningKey
+//
+// A key longer than auth.MaxPublicKeyPEM, which an older version may have
+// stored, is left out, since this is read for requests nobody has yet signed;
+// oversized names those.
+func SigningKeys(org *store.Org, segment, name, actorPublicKey string, now time.Time) (keys []SigningKey, oversized []string, err error) {
+	add := func(keyName, pub string) {
+		if len(pub) > auth.MaxPublicKeyPEM {
+			oversized = append(oversized, keyName)
+			return
+		}
+		keys = append(keys, SigningKey{keyName, pub})
+	}
 	storedDefault := false
-	err := org.Range(keysColl(segment, name), func(keyName string, raw []byte) bool {
+	err = org.Range(keysColl(segment, name), func(keyName string, raw []byte) bool {
 		if keyName == defaultKeyName {
 			storedDefault = true
+		}
+		// Judged undecoded, as decoding is most of the cost. Escaping makes a
+		// key at most six times as long.
+		if len(raw) > 8*auth.MaxPublicKeyPEM {
+			oversized = append(oversized, keyName)
+			return true
 		}
 		// Exact names, as parseActorRecord reads the actor record: a
 		// struct-tag decode would match them in any case.
@@ -86,16 +102,16 @@ func SigningKeys(org *store.Org, segment, name, actorPublicKey string, now time.
 		if pub == "" || keyExpired(expiration, now) {
 			return true
 		}
-		keys = append(keys, SigningKey{keyName, pub})
+		add(keyName, pub)
 		return true
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !storedDefault && actorPublicKey != "" {
-		keys = append(keys, SigningKey{defaultKeyName, actorPublicKey})
+		add(defaultKeyName, actorPublicKey)
 	}
-	return keys, nil
+	return keys, oversized, nil
 }
 
 // setActorPublicKey records pub as the actor's public_key (the default key's
@@ -307,6 +323,60 @@ const maxActorKeys = 100
 
 var tooManyKeysMessage = fmt.Sprintf("An actor may hold at most %d keys. Delete one that is no longer used first.", maxActorKeys)
 
+// refuseKeyCount writes the 403 and returns true if the actor may not be given
+// another key row. The caller holds the actor's lock.
+func refuseKeyCount(w http.ResponseWriter, org *store.Org, segment, name string) bool {
+	held, err := org.Keys(keysColl(segment, name))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return true
+	}
+	if len(held) < maxActorKeys {
+		return false
+	}
+	writeError(w, http.StatusForbidden, tooManyKeysMessage)
+	return true
+}
+
+// An actor may hold maxLargeKeys keys of more than largeKeyBits. Checking a
+// signature against a key of the longest kind allowed takes milliseconds, so a
+// hundred of those would still cost most of a second for each junk request.
+const (
+	largeKeyBits = 4096
+	maxLargeKeys = 10
+)
+
+var tooManyLargeKeysMessage = fmt.Sprintf("An actor may hold at most %d keys of more than %d bits. Delete one that is no longer used first, or use a shorter key.", maxLargeKeys, largeKeyBits)
+
+func isLargeKey(pub string) bool {
+	key, err := auth.ParsePublicKey([]byte(pub))
+	return err == nil && key.N.BitLen() > largeKeyBits
+}
+
+// refuseLargeKey writes the 403 and returns true if pub, to be stored as the
+// actor's key keyName, is one large key too many. The caller holds the actor's
+// lock.
+func refuseLargeKey(w http.ResponseWriter, org *store.Org, segment, name, keyName, pub string) bool {
+	if !isLargeKey(pub) {
+		return false
+	}
+	others := 0
+	if err := org.Range(keysColl(segment, name), func(other string, raw []byte) bool {
+		if held, _ := chefjson.String(raw, "public_key"); other != keyName && isLargeKey(held) {
+			others++
+		}
+		return others < maxLargeKeys
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return true
+	}
+	if others < maxLargeKeys {
+		return false
+	}
+	writeError(w, http.StatusForbidden, tooManyLargeKeysMessage)
+	return true
+}
+
 func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		org := scope(w, r)
@@ -379,11 +449,7 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 
-		if held, err := org.Keys(keysColl(segment, name)); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		} else if len(held) >= maxActorKeys {
-			writeError(w, http.StatusForbidden, tooManyKeysMessage)
+		if refuseKeyCount(w, org, segment, name) || refuseLargeKey(w, org, segment, name, keyName, pub) {
 			return
 		}
 
@@ -487,6 +553,19 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 		if !createKey && a.refuseSameNameKey(w, segment, name, str(body["public_key"])) {
+			return
+		}
+		limited := str(body["public_key"])
+		if !stored {
+			// The actor's own key becomes a row, as one added would.
+			if refuseKeyCount(w, org, segment, name) {
+				return
+			}
+			if limited == "" {
+				limited = str(actor["public_key"])
+			}
+		}
+		if refuseLargeKey(w, org, segment, name, keyName, limited) {
 			return
 		}
 

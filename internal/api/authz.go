@@ -458,6 +458,7 @@ func (a *API) knownGroupMembers(org *store.Org, users, clients, groups []string)
 		for _, n := range names {
 			if known[n] {
 				out = append(out, n)
+				known[n] = false // named again, it is no second member
 			}
 		}
 		return out, nil

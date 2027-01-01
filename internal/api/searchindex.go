@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"iter"
 	"sync"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
@@ -113,24 +114,24 @@ func (f *fieldIndex) add(value, id string) {
 	ids.add(id)
 }
 
-// del removes id from value's documents, returning the field to its inline
-// form once it holds a single value again.
+// del removes id from value's documents, and leaves the value in place even if
+// that was the last: see prune.
 func (f *fieldIndex) del(value, id string) {
+	if ids := f.lookup(value); ids != nil {
+		ids.del(id)
+	}
+}
+
+// prune drops value if no document holds it, returning the field to its inline
+// form once it holds a single value again.
+func (f *fieldIndex) prune(value string) {
 	if f.values == nil {
-		if f.value == value {
-			f.ids.del(id)
-			if f.ids.empty() {
-				f.value = ""
-			}
+		if f.value == value && f.ids.empty() {
+			f.value = ""
 		}
 		return
 	}
-	ids, ok := f.values[value]
-	if !ok {
-		return
-	}
-	ids.del(id)
-	if ids.empty() {
+	if ids, ok := f.values[value]; ok && ids.empty() {
 		delete(f.values, value)
 	}
 	if len(f.values) == 1 {
@@ -225,8 +226,13 @@ func (c *collIndex) flatten(raw []byte) (map[string][]string, bool) {
 }
 
 // put replaces a document's entry with the given flattened fields.
+//
+// What the document held before is pruned only once the new fields are in. A
+// value or field it keeps then never leaves its map, which is what has a walk
+// under way (see walk) come to it: one removed and put back may be passed over.
 func (c *collIndex) put(id string, fields map[string][]string) {
-	c.retract(id)
+	old := c.docTerms[id]
+	c.retract(id, old)
 	terms := make([]docField, 0, len(fields))
 	for field, values := range fields {
 		f, ok := c.fields[field]
@@ -241,29 +247,81 @@ func (c *collIndex) put(id string, fields map[string][]string) {
 	}
 	c.docTerms[id] = terms
 	c.all[id] = struct{}{}
+	c.prune(old)
 }
 
 // remove drops a document from the index entirely.
 func (c *collIndex) remove(id string) {
-	c.retract(id)
+	old := c.docTerms[id]
+	c.retract(id, old)
+	c.prune(old)
 	delete(c.docTerms, id)
 	delete(c.all, id)
 }
 
-// retract removes a document's contributions, pruning values and fields that
-// become empty so a long-lived index does not accumulate dead ones.
-func (c *collIndex) retract(id string) {
-	for _, t := range c.docTerms[id] {
+// retract removes a document's contributions. The caller prunes what it leaves
+// empty.
+func (c *collIndex) retract(id string, terms []docField) {
+	for _, t := range terms {
 		if f, ok := c.fields[t.field]; ok {
 			for _, v := range t.values {
 				f.del(v, id)
+			}
+		}
+	}
+}
+
+// prune drops the values and fields of terms that no document holds any more,
+// so a long-lived index does not accumulate dead ones.
+func (c *collIndex) prune(terms []docField) {
+	for _, t := range terms {
+		if f, ok := c.fields[t.field]; ok {
+			for _, v := range t.values {
+				f.prune(v)
 			}
 			if f.empty() {
 				delete(c.fields, t.field)
 			}
 		}
 	}
-	c.docTerms[id] = nil
+}
+
+// fieldValue is a value some document holds for a field.
+type fieldValue struct{ field, value string }
+
+// walk returns the values of a field, or of every field if all is set, in
+// batches of up to matchBatch. It is for iter.Pull: each batch must be asked
+// for with c.mu held, and the lock can be let go until the next, since a map
+// may be changed between two steps of ranging over it. An entry there
+// throughout is then still met exactly once, and nothing need be copied up
+// front to come back to. A batch is good until the next is asked for.
+func (c *collIndex) walk(field string, all bool) iter.Seq[[]fieldValue] {
+	return func(yield func([]fieldValue) bool) {
+		var batch []fieldValue
+		list := func(field string, f *fieldIndex) bool {
+			return f.each(func(value string, _ *idSet) bool {
+				batch = append(batch, fieldValue{field, value})
+				if len(batch) < matchBatch {
+					return true
+				}
+				more := yield(batch)
+				batch = batch[:0]
+				return more
+			})
+		}
+		if all {
+			for field, f := range c.fields {
+				if !list(field, f) {
+					return
+				}
+			}
+		} else if f, ok := c.fields[field]; ok && !list(field, f) {
+			return
+		}
+		if len(batch) > 0 {
+			yield(batch)
+		}
+	}
 }
 
 // size reports how many documents are indexed. Callers hold at least a read
@@ -293,7 +351,7 @@ type postingsView struct {
 	c   *collIndex
 	// turn, if set, makes a plan that has run for long wait for its turn. It
 	// may block, so it is only consulted (in done) with no lock held.
-	turn *searchTurn
+	turn *turn
 }
 
 // done reports whether the plan is to be abandoned. The caller must not hold
@@ -373,26 +431,19 @@ func (p postingsView) Exists(field string) search.DocIDs {
 }
 
 func (p postingsView) Match(field string, pred func(string) bool) search.DocIDs {
-	return p.match([]string{field}, pred)
+	return p.match(field, false, pred)
 }
 
 func (p postingsView) MatchAny(pred func(string) bool) search.DocIDs {
-	if p.done() {
-		return search.DocIDs{}
-	}
-	p.c.mu.RLock()
-	fields := make([]string, 0, len(p.c.fields))
-	for field := range p.c.fields {
-		fields = append(fields, field)
-	}
-	p.c.mu.RUnlock()
-	return p.match(fields, pred)
+	return p.match("", true, pred)
 }
 
 const (
-	// matchBatch is how many values match reads under one lock, give or take
-	// the last field's: enough that taking the lock costs nothing against
-	// comparing them, few enough to copy in well under a millisecond.
+	// matchBatch is how many values match reads under one lock: enough that
+	// taking the lock costs nothing against comparing them, few enough to copy
+	// in well under a millisecond. It is also all a query holds of them, 128 kB
+	// of string headers, however many there are and however long it waits for
+	// its turn.
 	matchBatch = 4096
 	// matchCheckBytes is how much of the values match compares between checks
 	// that the plan is still wanted. A count of values would not do, since one
@@ -403,32 +454,29 @@ const (
 	matchValueCost = 64
 )
 
-// match returns the documents with a value satisfying pred in any of fields.
+// match returns the documents with a value satisfying pred in field, or in any
+// field if all is set.
 //
 // pred runs with no lock held. The lock is taken to list a batch of values, and
 // again to look up the documents of those that matched, so a write to the
 // collection waits for neither pred nor the whole walk. A write landing between
 // the two is seen by the second, which finds the documents that hold the value
 // then.
-func (p postingsView) match(fields []string, pred func(string) bool) search.DocIDs {
+func (p postingsView) match(field string, all bool, pred func(string) bool) search.DocIDs {
 	out := search.DocIDs{}
-	type fieldValue struct{ field, value string }
-	var batch []fieldValue
-	unchecked := matchCheckBytes // so that it is checked before the first value
-	for len(fields) > 0 {
-		batch = batch[:0]
+	if p.done() {
+		return out
+	}
+	next, stop := iter.Pull(p.c.walk(field, all))
+	defer stop()
+	unchecked := 0
+	for {
 		p.c.mu.RLock()
-		for len(fields) > 0 && len(batch) < matchBatch {
-			field := fields[0]
-			fields = fields[1:]
-			if f, ok := p.c.fields[field]; ok {
-				f.each(func(value string, _ *idSet) bool {
-					batch = append(batch, fieldValue{field, value})
-					return true
-				})
-			}
-		}
+		batch, ok := next()
 		p.c.mu.RUnlock()
+		if !ok {
+			return out
+		}
 
 		hits := batch[:0]
 		for _, fv := range batch {
@@ -456,7 +504,6 @@ func (p postingsView) match(fields []string, pred func(string) bool) search.DocI
 		}
 		p.c.mu.RUnlock()
 	}
-	return out
 }
 
 // searchIndexes holds one index per (organization, collection), built on first
@@ -465,12 +512,12 @@ type searchIndexes struct {
 	mu sync.RWMutex
 	m  map[string]*collIndex
 
-	// long bounds how many long queries are evaluated at once; see searchTurn.
-	long longSearches
+	// long bounds how many long queries are evaluated at once; see turn.
+	long longWork
 }
 
 func newSearchIndexes() *searchIndexes {
-	return &searchIndexes{m: map[string]*collIndex{}, long: newLongSearches()}
+	return &searchIndexes{m: map[string]*collIndex{}, long: newLongWork()}
 }
 
 func indexKey(org, coll string) string { return org + "\x00" + coll }

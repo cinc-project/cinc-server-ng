@@ -432,9 +432,16 @@ func (s *Server) parseActorRecord(org *store.Org, collection, name string) (pubs
 	}
 	publicKey, _ := rec["public_key"].(string)
 	admin = rec["admin"] == true
-	keys, err := api.SigningKeys(org, collection, name, publicKey, s.opts.Now())
+	keys, oversized, err := api.SigningKeys(org, collection, name, publicKey, s.opts.Now())
 	if err != nil {
 		return nil, nil, false, false, err
+	}
+	if len(oversized) > 0 {
+		// Once for each actor: anyone may name it, as often as they like.
+		if _, logged := s.oversizedKeys.LoadOrStore([3]string{org.Name(), collection, name}, true); !logged {
+			s.opts.Logger.Warn("public keys too long to be real are ignored; delete them",
+				"org", org.Name(), "collection", collection, "actor", name, "count", len(oversized), "first", oversized[0], "limit", auth.MaxPublicKeyPEM)
+		}
 	}
 	for _, k := range keys {
 		if key, err := s.keyCache.Parse(k.PublicKey); err == nil {

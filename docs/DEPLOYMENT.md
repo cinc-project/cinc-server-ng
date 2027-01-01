@@ -192,6 +192,10 @@ server's clock synchronized.
   130 kbit/s. A cookbook file upload has no overall limit and is closed only
   after it sends nothing for that long, like nginx's `client_body_timeout`.
   A negative value turns this off.
+- A response has no overall limit either. It is ended, with its connection, only
+  once the client has taken nothing at all of it for `--send-timeout` (default
+  `2m`), like nginx's `send_timeout`, so a slow download of a large cookbook
+  file completes. A negative value turns this off.
 - `--max-connections` (default `0`, no limit) caps the client connections held
   open at once; more wait in the listen backlog until one closes. If you set
   it, leave room for your fleet's concurrent chef-client runs plus the load

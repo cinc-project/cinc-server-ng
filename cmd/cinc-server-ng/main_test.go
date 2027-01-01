@@ -280,27 +280,27 @@ func TestBodyCapFlagsSet(t *testing.T) {
 	}
 }
 
-// --body-timeout defaults to the server's own default, and --max-connections
-// to no cap, so neither changes a normal chef-client or knife run.
+// --body-timeout and --send-timeout default to the server's own defaults, and
+// --max-connections to no cap, so none changes a normal chef-client or knife run.
 func TestConnectionFlagsDefault(t *testing.T) {
 	f, err := parseFlags(nil, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
 	opts := f.serverOptions(nil)
-	if opts.BodyTimeout != server.DefaultBodyTimeout || opts.MaxConnections != 0 {
-		t.Errorf("defaults = %v, %d, want %v, 0", opts.BodyTimeout, opts.MaxConnections, server.DefaultBodyTimeout)
+	if opts.BodyTimeout != server.DefaultBodyTimeout || opts.SendTimeout != server.DefaultSendTimeout || opts.MaxConnections != 0 {
+		t.Errorf("defaults = %v, %v, %d, want %v, %v, 0", opts.BodyTimeout, opts.SendTimeout, opts.MaxConnections, server.DefaultBodyTimeout, server.DefaultSendTimeout)
 	}
 }
 
 func TestConnectionFlagsSet(t *testing.T) {
-	f, err := parseFlags([]string{"--body-timeout", "30s", "--max-connections", "500"}, io.Discard)
+	f, err := parseFlags([]string{"--body-timeout", "30s", "--send-timeout", "40s", "--max-connections", "500"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
 	opts := f.serverOptions(nil)
-	if opts.BodyTimeout != 30*time.Second || opts.MaxConnections != 500 {
-		t.Errorf("options = %v, %d, want 30s, 500", opts.BodyTimeout, opts.MaxConnections)
+	if opts.BodyTimeout != 30*time.Second || opts.SendTimeout != 40*time.Second || opts.MaxConnections != 500 {
+		t.Errorf("options = %v, %v, %d, want 30s, 40s, 500", opts.BodyTimeout, opts.SendTimeout, opts.MaxConnections)
 	}
 }
 

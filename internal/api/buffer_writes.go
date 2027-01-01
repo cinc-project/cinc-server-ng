@@ -11,9 +11,9 @@ import (
 // Many such handlers answer while they hold a lock that other writes in the
 // org, or on the server, wait for (policyWrites, membership, actors, blobRefs).
 // Sending can take as long as the client likes: one that stops reading fills
-// the connection's buffers, and there is deliberately no limit on how long a
-// response may take (see readHeaderTimeout in the server package). Sent under
-// the lock, one unread answer would stop every such write for good.
+// the connection's buffers, and is cut off only after minutes, or never if it
+// takes a little now and then (Options.SendTimeout in the server package). Sent
+// under the lock, one such answer would stop every other write for as long.
 //
 // An answer to a write is about as large as its request, or a solved run list,
 // which is encoded in memory anyway. A read holds no such lock and is sent as

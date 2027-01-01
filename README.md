@@ -229,8 +229,9 @@ a request's signing headers, clock skew, declared length and actor before it
 reads the body, so a request it refuses from its headers costs no body read.
 A body must also arrive in time: `--body-timeout` (default `2m`) is the most an
 API request body may take, and the longest a cookbook file upload may go
-without sending data. `--max-connections` (default no limit) caps the
-connections held open at once. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+without sending data. In the other direction, `--send-timeout` (default `2m`)
+is the longest a client may go without taking any of a response.
+`--max-connections` (default no limit) caps the connections held open at once. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 A fresh server has only the key-based superuser (`pivotal`), so nobody can log
 in to a web console such as
