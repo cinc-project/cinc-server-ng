@@ -225,9 +225,6 @@ func (a *API) createOrganization(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !a.signerCurrent(w, r) {
-		return
-	}
 	// A user other than the superuser got here as a server-admin (see
 	// classifyRequest). It holds nothing in the new org, and could not join it
 	// afterwards: direct association is the superuser's and an invitation
@@ -247,6 +244,9 @@ func (a *API) createOrganization(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "missing create permission")
 			return
 		}
+	}
+	if !a.stillAllowed(w, r) {
+		return
 	}
 	priv, err := createOrganization(a.store, name, fullName, key, actorID(r), member, false)
 	if errors.Is(err, store.ErrConflict) {

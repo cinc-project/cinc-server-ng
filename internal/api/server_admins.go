@@ -117,6 +117,9 @@ func (a *API) addServerAdmin(w http.ResponseWriter, r *http.Request) {
 	// written for a user that is already gone (see scopedDelete).
 	unlock := a.membership.Lock("")
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	if _, ok, err := global.Get("users", name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

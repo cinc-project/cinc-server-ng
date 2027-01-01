@@ -689,6 +689,9 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 
 	// Taken once the body has been read, which a slow client can draw out.
 	defer a.versionWrites.Lock(org.Name(), "cookbooks", name)()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	prev, version, existed, err := findVersion(org, name, version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -702,9 +705,6 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-	}
-	if !a.stillPermitted(w, r, org, "cookbooks", name, isNew) {
-		return
 	}
 	// A frozen version is overwritten only with ?force, and stays frozen: erchef
 	// (chef_wm_cookbook_version is_conflict/from_json) never clears "frozen?".
@@ -796,6 +796,9 @@ func (a *API) deleteCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer a.versionWrites.Lock(org.Name(), "cookbooks", name)()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	_, stored, _, err := findVersion(org, name, version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

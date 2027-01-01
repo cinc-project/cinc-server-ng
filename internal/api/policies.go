@@ -115,6 +115,9 @@ func (a *API) deletePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	unlock := a.policyWrites.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	name := r.PathValue("name")
 	coll := policyRevColl(name)
 	revIDs, err := org.Keys(coll)
@@ -209,13 +212,13 @@ func (a *API) createPolicyRevision(w http.ResponseWriter, r *http.Request) {
 	// Taken once the body has been read, which a slow client can draw out.
 	unlock := a.policyWrites.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	// The first revision creates the policy.
 	isNew, err := a.isNewObject(org, "policies", name)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !a.stillPermitted(w, r, org, "policies", name, isNew) {
 		return
 	}
 	if err := org.Create(policyRevColl(name), revID, raw); errors.Is(err, store.ErrConflict) {
@@ -239,6 +242,9 @@ func (a *API) deletePolicyRevision(w http.ResponseWriter, r *http.Request) {
 	}
 	unlock := a.policyWrites.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	name, rev := r.PathValue("name"), r.PathValue("rev")
 	raw, ok, err := org.Delete(policyRevColl(name), rev)
 	if err != nil {
@@ -367,6 +373,9 @@ func (a *API) deletePolicyGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	unlock := a.policyWrites.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	group := r.PathValue("group")
 	raw, ok, err := org.Delete(policyGroupsColl, group)
 	if err != nil {
@@ -432,6 +441,9 @@ func (a *API) putGroupPolicy(w http.ResponseWriter, r *http.Request) {
 	// Taken once the body has been read, which a slow client can draw out.
 	unlock := a.policyWrites.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	// A push may create the policy, the group or both, and each new one takes
 	// its container's ACL (oc_chef_wm_policy_group_policy_rev).
 	newPolicy, err := a.isNewObject(org, "policies", policy)
@@ -443,10 +455,6 @@ func (a *API) putGroupPolicy(w http.ResponseWriter, r *http.Request) {
 	g, ok, err := loadGroup(org, groupName)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !a.stillPermitted(w, r, org, policyGroupsColl, groupName, !ok) ||
-		!a.stillPermitted(w, r, org, "policies", policy, newPolicy) {
 		return
 	}
 	// A revision is immutable once stored. Pushing a revision_id that already
@@ -487,6 +495,9 @@ func (a *API) deleteGroupPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	unlock := a.policyWrites.Lock(org.Name())
 	defer unlock()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	groupName := r.PathValue("group")
 	g, ok, err := loadGroup(org, groupName)
 	if err != nil {

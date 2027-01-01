@@ -89,7 +89,7 @@ func (a *API) createInvite(w http.ResponseWriter, r *http.Request) {
 	// one for the next user of the name (see groupmembers.go).
 	unlock := a.membership.RLock(org.Name())
 	defer unlock()
-	if !a.signerCurrent(w, r) {
+	if !a.stillAllowed(w, r) {
 		return
 	}
 	if _, ok, err := a.global(r).Get("users", user); err != nil {

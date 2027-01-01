@@ -134,6 +134,9 @@ func (a *API) putArtifactVersion(w http.ResponseWriter, r *http.Request) {
 		writeArtifactExists(w)
 		return
 	}
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	// The first identifier of a name creates the artifact, whose ACL every
 	// later identifier shares (erchef keeps one authz id per name).
 	isNew, err := a.isNewObject(org, "cookbook_artifacts", name)
@@ -208,6 +211,9 @@ func (a *API) deleteArtifactVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	name, ident := r.PathValue("name"), r.PathValue("identifier")
 	defer a.versionWrites.Lock(org.Name(), "cookbook_artifacts", name)()
+	if !a.stillAllowed(w, r) {
+		return
+	}
 	raw, ok, err := org.Delete("cookbook_artifacts", cookbookKey(name, ident))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
